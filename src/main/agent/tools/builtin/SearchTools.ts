@@ -1,4 +1,4 @@
-import { promises as fs } from 'node:fs'
+import { promises as fs, type Dirent } from 'node:fs'
 import { swallow } from '@shared/swallow'
 import path from 'node:path'
 import os from 'node:os'
@@ -123,7 +123,7 @@ export function createSearchTools(
 
       async function walk(dir: string): Promise<void> {
         if (signal.aborted || hits.length >= cap) return
-        let entries: import('node:fs').Dirent[]
+        let entries: Dirent[]
         try {
           entries = await fs.readdir(dir, { withFileTypes: true })
         } catch (err) {

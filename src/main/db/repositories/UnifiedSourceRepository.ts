@@ -75,10 +75,10 @@ export class UnifiedSourceRepository {
   /** Lookup by stored path — the pre-send hash check's read path (Item 3). */
   private readonly getAssetByStorageRefStmt: Statement
   private readonly listAssetsByScopeStmt: Statement
-  private readonly upsertIndexStmt: Statement
-  private readonly listIndexStmt: Statement
-  private readonly deleteIndexStmt: Statement
-  private readonly deleteIndexScopeStmt: Statement
+  private readonly upsertIndexStmt: Statement | null
+  private readonly listIndexStmt: Statement | null
+  private readonly deleteIndexStmt: Statement | null
+  private readonly deleteIndexScopeStmt: Statement | null
   private readonly countSourcesStmt: Statement
   private readonly countSourcesLast24hStmt: Statement
   private readonly assetsExtractionStmt: Statement
@@ -126,22 +126,31 @@ export class UnifiedSourceRepository {
     this.listAssetsByScopeStmt = raw.prepare(
       `SELECT * FROM ukg_assets WHERE contact_id = ? OR group_id = ? OR asset_id LIKE 'asset:wa:' || ? || ':%' ORDER BY captured_at DESC, updated_at DESC LIMIT ?`
     )
-    this.upsertIndexStmt = raw.prepare(
-      `INSERT INTO ukg_memory_index
-         (id, scope, category, title, record_kind, record_ref, provenance, confidence, verified_at, created_at, updated_at)
-       VALUES
-         (@id, @scope, @category, @title, @recordKind, @recordRef, @provenance, @confidence, @verifiedAt, @createdAt, @updatedAt)
-       ON CONFLICT(id) DO UPDATE SET title = excluded.title, record_ref = excluded.record_ref,
-         provenance = excluded.provenance, confidence = excluded.confidence,
-         verified_at = excluded.verified_at, updated_at = excluded.updated_at`
-    )
-    this.listIndexStmt = raw.prepare(
-      `SELECT id, scope, category, title, record_kind AS recordKind, record_ref AS recordRef,
-              provenance, confidence, verified_at AS verifiedAt, created_at AS createdAt, updated_at AS updatedAt
-         FROM ukg_memory_index WHERE scope = ? ORDER BY updated_at DESC LIMIT ?`
-    )
-    this.deleteIndexStmt = raw.prepare(`DELETE FROM ukg_memory_index WHERE id = ?`)
-    this.deleteIndexScopeStmt = raw.prepare(`DELETE FROM ukg_memory_index WHERE scope = ?`)
+    const hasLegacyMemoryIndex =
+      raw.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='ukg_memory_index'`).get() !== undefined
+    if (hasLegacyMemoryIndex) {
+      this.upsertIndexStmt = raw.prepare(
+        `INSERT INTO ukg_memory_index
+           (id, scope, category, title, record_kind, record_ref, provenance, confidence, verified_at, created_at, updated_at)
+         VALUES
+           (@id, @scope, @category, @title, @recordKind, @recordRef, @provenance, @confidence, @verifiedAt, @createdAt, @updatedAt)
+         ON CONFLICT(id) DO UPDATE SET title = excluded.title, record_ref = excluded.record_ref,
+           provenance = excluded.provenance, confidence = excluded.confidence,
+           verified_at = excluded.verified_at, updated_at = excluded.updated_at`
+      )
+      this.listIndexStmt = raw.prepare(
+        `SELECT id, scope, category, title, record_kind AS recordKind, record_ref AS recordRef,
+                provenance, confidence, verified_at AS verifiedAt, created_at AS createdAt, updated_at AS updatedAt
+           FROM ukg_memory_index WHERE scope = ? ORDER BY updated_at DESC LIMIT ?`
+      )
+      this.deleteIndexStmt = raw.prepare(`DELETE FROM ukg_memory_index WHERE id = ?`)
+      this.deleteIndexScopeStmt = raw.prepare(`DELETE FROM ukg_memory_index WHERE scope = ?`)
+    } else {
+      this.upsertIndexStmt = null
+      this.listIndexStmt = null
+      this.deleteIndexStmt = null
+      this.deleteIndexScopeStmt = null
+    }
     this.countSourcesStmt = raw.prepare('SELECT COUNT(*) AS n FROM ukg_sources')
     this.countSourcesLast24hStmt = raw.prepare('SELECT COUNT(*) AS n FROM ukg_sources WHERE created_at >= ?')
     this.assetsExtractionStmt = raw.prepare(
@@ -281,11 +290,12 @@ export class UnifiedSourceRepository {
   }
 
   upsertIndexEntry(e: Record<string, unknown>): void {
-    this.upsertIndexStmt.run(e)
+    this.upsertIndexStmt?.run(e)
   }
 
   /** List memory-book index entries for a scope (most-recent-first, bounded). */
   listIndexEntries(scope: string, limit = 500): MemoryIndexRow[] {
+    if (!this.listIndexStmt) return []
     const rows = this.listIndexStmt.all(scope, limit) as Array<{
       id: string; scope: string; category: string; title: string
       recordKind: string; recordRef: string; provenance: string | null
@@ -309,12 +319,12 @@ export class UnifiedSourceRepository {
 
   /** Delete one memory-book index entry. */
   deleteIndexEntry(id: string): void {
-    this.deleteIndexStmt.run(id)
+    this.deleteIndexStmt?.run(id)
   }
 
   /** Delete ALL memory-book index entries for a scope (privacy wipe). */
   deleteIndexScope(scope: string): void {
-    this.deleteIndexScopeStmt.run(scope)
+    this.deleteIndexScopeStmt?.run(scope)
   }
 
 }

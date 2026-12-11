@@ -29,6 +29,10 @@ export interface AnthropicBuildContext {
   contextWindow: number
   /** The registry-reported context length (undefined when unknown). */
   rawContextLength: number | undefined
+  /** The model's resolved maximum single-response output tokens. */
+  maxOutputTokens?: number
+  /** Request the model's full maxOutputTokens ceiling on this call (compaction/subagents). */
+  requestMaxOutput?: boolean
   /**
    * WhatsApp compaction-only context (non-privileged): the wire fitter must
    * never drop oldest turns to fit — see {@link fitToContext}. Absent ⇒ the
@@ -87,7 +91,7 @@ export function buildAnthropicBody(
   // window; a reasoning turn still reserves its thinking budget + reply headroom
   // BEFORE fitting, so native-Anthropic thinking can't push input past the
   // window. This reservation carries NO artificial ceiling into generation.
-  const reserveBase = effectiveMaxTokens('anthropic', maxTokens, ctx.contextWindow)
+  const reserveBase = effectiveMaxTokens('anthropic', maxTokens, ctx.contextWindow, ctx.maxOutputTokens)
   const thinkBudget = reasoningOn && nativeAnthropic ? Math.max(1024, thinkingBudget(reasoningEffort)) : 0
   const fitReserve = thinkBudget > 0 ? Math.max(reserveBase, thinkBudget + 1024) : reserveBase
 
@@ -98,26 +102,26 @@ export function buildAnthropicBody(
   })
   const convo = fitted.map((m) => toAnthropicMessage(m, stripImages))
 
-  // Wire `max_tokens`. Anthropic REQUIRES a positive value — it can NOT be
-  // omitted the way the OpenAI-compatible path drops the field to let the model
-  // run to its own ceiling — so "no artificial limit" is expressed as "as much
-  // as the window physically allows after the fitted input", not a fixed number:
-  //   • an explicit user setting (maxTokens > 0) is honored as-is, plus any
-  //     native reasoning headroom (`fitReserve`);
-  //   • on AUTO (0) over a proxy/gateway (non-native), the turn may generate ALL
-  //     the remaining window room, so a long reasoning/agentic turn runs until
-  //     the model itself stops instead of being cut off mid-step. This value is
-  //     derived from the model's own window — there is no hardcoded ceiling.
-  //     Proxies/gateways CLAMP an over-large max_tokens to the model's real
-  //     limit; only native anthropic.com hard-REJECTS one, so on that endpoint
-  //     AUTO keeps the model-safe reservation rather than risking a 400.
+  // Wire `max_tokens`. Anthropic REQUIRES a positive value:
+  //  • Explicit maxTokens > 0 is honored (plus any native thinking headroom).
+  //  • On AUTO (0) or requestMaxOutput: use the model's full resolved maxOutputTokens
+  //    (e.g. 64K for Claude 4/4.5, 128K for Opus 4.6+/Claude 5), clamped to the
+  //    remaining context window room so neither native Anthropic nor strict
+  //    gateways reject the request with 400.
+  const inputTokens =
+    systemTokens + toolTokens + fitted.reduce((n, m) => n + estimateMessageTokens(m), 0)
+  const windowRemaining = Math.max(fitReserve, ctx.contextWindow - inputTokens - 1024)
   let maxOut = fitReserve
-  if (maxTokens <= 0 && !nativeAnthropic) {
-    const inputTokens =
-      systemTokens + toolTokens + fitted.reduce((n, m) => n + estimateMessageTokens(m), 0)
-    // Leave a small margin below the window; floor at the reservation so this is
-    // never SMALLER than the old behavior, only larger.
-    maxOut = Math.max(fitReserve, ctx.contextWindow - inputTokens - 1024)
+  if (maxTokens <= 0 || ctx.requestMaxOutput) {
+    if (ctx.maxOutputTokens && ctx.maxOutputTokens > 0) {
+      maxOut = Math.max(fitReserve, Math.min(ctx.maxOutputTokens, windowRemaining))
+    } else if (!nativeAnthropic) {
+      // Unknown model maxOutput on a proxy: allow up to 64K (never 990K which
+      // causes strict gateways to 400), floored at fitReserve.
+      maxOut = Math.max(fitReserve, Math.min(64_000, windowRemaining))
+    }
+  } else if (ctx.maxOutputTokens && ctx.maxOutputTokens > 0) {
+    maxOut = Math.min(maxOut, ctx.maxOutputTokens)
   }
 
   const body: Record<string, unknown> = {
@@ -127,30 +131,23 @@ export function buildAnthropicBody(
     messages: convo
   }
 
-  // Prompt caching: the cache_control breakpoint caches everything up to and
-  // including it, so it goes on the STABLE system block and the LAST tool only.
-  // The volatile system block follows, uncached. Gated by the promptCache setting.
+  // Prompt caching (max 4 breakpoints allowed by Anthropic):
+  //   1. stableSystem (if non-empty)
+  //   2. last tool definition (if tools.length > 0)
+  //   3. prior conversation anchor (convo.length - 3) — guarantees incremental
+  //      prefix cache hits across multi-step tool loops even on retries/edits
+  //   4. latest conversation message (convo.length - 1) — extends cache for next step
   const useCache = p.promptCache !== false
-  // Also cache the conversation TAIL, not just the system+tools prefix. Within a
-  // single task the system + tools + earlier-messages prefix is byte-stable step
-  // to step (fitToContext only rewrites the head once it must TRIM history), so a
-  // breakpoint on the newest message turns the large re-sent conversation from
-  // full-price fresh input into a ~90%-discounted cache READ on every subsequent
-  // ReAct step — the dominant token drain on long, tool-heavy tasks. Anthropic
-  // reads the longest cached prefix ≤ any breakpoint, so marking the newest
-  // message extends the cache incrementally; total breakpoints stay within the
-  // 4-breakpoint limit (stable system + last tool + this = 3). Off ⇒ untouched.
-  // Cache LIFETIME. The provider default is 5 minutes; '1h' trades a higher write
-  // multiplier for a 12x longer life, which wins as soon as the entry is reused a
-  // few times — and with the compaction hysteresis holding a LARGE warm prefix,
-  // any pause longer than 5 minutes otherwise re-writes that whole prefix. '5m'
-  // omits the field entirely, so it is byte-identical to the previous behavior.
   const cacheControl = cacheControlFor(p.promptCacheTtl)
-  if (useCache) cacheLastMessage(convo, cacheControl)
+  if (useCache) {
+    const fixedBreakpoints = (fullSystem && stableSystem ? 1 : 0) + (tools.length > 0 ? 1 : 0)
+    const convoBudget = Math.max(1, 4 - fixedBreakpoints)
+    cacheConversationMessages(convo, cacheControl, convoBudget)
+  }
   if (fullSystem) {
     body.system = useCache
       ? [
-          { type: 'text', text: stableSystem, cache_control: cacheControl },
+          ...(stableSystem ? [{ type: 'text', text: stableSystem, cache_control: cacheControl }] : []),
           ...(volatileSystem ? [{ type: 'text', text: volatileSystem }] : [])
         ]
       : fullSystem
@@ -201,23 +198,42 @@ function cacheControlFor(ttl: ProviderSettings['promptCacheTtl'] | undefined): C
  * Mutates the freshly-mapped `convo` in place — never the caller's persisted
  * history, which `toAnthropicMessage` already cloned away from.
  */
-function cacheLastMessage(
-  convo: { role: string; content: string | AnthropicContentBlock[] }[],
+function markMessageCached(
+  msg: { role: string; content: string | AnthropicContentBlock[] } | undefined,
   cacheControl: CacheControl
-): void {
-  const last = convo[convo.length - 1]
-  if (!last) return
+): boolean {
+  if (!msg) return false
   const ephemeral = { cache_control: cacheControl }
-  if (typeof last.content === 'string') {
-    // Don't cache an empty block — it buys nothing and some backends reject it.
-    if (!last.content.trim()) return
-    last.content = [{ type: 'text', text: last.content, ...ephemeral } as unknown as AnthropicContentBlock]
-    return
+  if (typeof msg.content === 'string') {
+    if (!msg.content.trim()) return false
+    msg.content = [{ type: 'text', text: msg.content, ...ephemeral } as unknown as AnthropicContentBlock]
+    return true
   }
-  const blocks = last.content
+  const blocks = msg.content
   const i = blocks.length - 1
-  if (i < 0) return
+  if (i < 0) return false
   blocks[i] = { ...blocks[i], ...ephemeral } as unknown as AnthropicContentBlock
+  return true
+}
+
+/**
+ * Add prompt-cache breakpoints to the conversation tail (within Anthropic's
+ * 4-breakpoint ceiling):
+ *  - Always mark the LAST message so the newest step extends the warm cache.
+ *  - When `maxBreakpoints >= 2` and `convo.length >= 4`, also anchor the
+ *    previous turn boundary (`convo.length - 3`), guaranteeing prefix cache hits
+ *    across consecutive ReAct steps and retries.
+ */
+function cacheConversationMessages(
+  convo: { role: string; content: string | AnthropicContentBlock[] }[],
+  cacheControl: CacheControl,
+  maxBreakpoints: number
+): void {
+  if (convo.length === 0 || maxBreakpoints <= 0) return
+  if (maxBreakpoints >= 2 && convo.length >= 4) {
+    markMessageCached(convo[convo.length - 3], cacheControl)
+  }
+  markMessageCached(convo[convo.length - 1], cacheControl)
 }
 
 /**

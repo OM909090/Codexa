@@ -392,8 +392,8 @@ export class WhatsAppMasterRepository {
   }
 
   patchWorker(jid: string, patch: WorkerPatch, now: number): WaWorker | null {
-    const sets: string[] = ['updated_at = @updated_at']
-    const params: Record<string, unknown> = { jid, updated_at: now }
+    const sets: string[] = []
+    const params: Record<string, unknown> = { jid }
     for (const [k, col] of Object.entries(WORKER_COLUMNS) as Array<[keyof WorkerPatch, string]>) {
       if (!(k in patch)) continue
       const v = sqlValue(k, patch[k])
@@ -401,6 +401,9 @@ export class WhatsAppMasterRepository {
       sets.push(`${col} = @${col}`)
       params[col] = v
     }
+    if (sets.length === 0) return this.getWorker(jid)
+    sets.push('updated_at = @updated_at')
+    params.updated_at = now
     this.db.prepare(`UPDATE wa_workers SET ${sets.join(', ')} WHERE jid = @jid`).run(params)
     return this.getWorker(jid)
   }
@@ -502,8 +505,8 @@ export class WhatsAppMasterRepository {
   }
 
   patchTask(id: string, patch: TaskPatch, now: number): WaWorkerTask | null {
-    const sets: string[] = ['updated_at = @updated_at']
-    const params: Record<string, unknown> = { id, updated_at: now }
+    const sets: string[] = []
+    const params: Record<string, unknown> = { id }
     for (const [k, col] of Object.entries(TASK_COLUMNS) as Array<[keyof TaskPatch, string]>) {
       if (!(k in patch)) continue
       const v = patch[k]
@@ -511,6 +514,9 @@ export class WhatsAppMasterRepository {
       sets.push(`${col} = @${col}`)
       params[col] = v
     }
+    if (sets.length === 0) return this.getTask(id)
+    sets.push('updated_at = @updated_at')
+    params.updated_at = now
     this.db.prepare(`UPDATE wa_worker_tasks SET ${sets.join(', ')} WHERE id = @id`).run(params)
     return this.getTask(id)
   }
@@ -587,8 +593,8 @@ export class WhatsAppMasterRepository {
   }
 
   patchRelay(id: string, patch: RelayPatch, now: number): WaRelay | null {
-    const sets: string[] = ['updated_at = @updated_at']
-    const params: Record<string, unknown> = { id, updated_at: now }
+    const sets: string[] = []
+    const params: Record<string, unknown> = { id }
     for (const [k, col] of Object.entries(RELAY_COLUMNS) as Array<[keyof RelayPatch, string]>) {
       if (!(k in patch)) continue
       const v = sqlValue(k, patch[k])
@@ -596,6 +602,9 @@ export class WhatsAppMasterRepository {
       sets.push(`${col} = @${col}`)
       params[col] = v
     }
+    if (sets.length === 0) return this.getRelay(id)
+    sets.push('updated_at = @updated_at')
+    params.updated_at = now
     this.db.prepare(`UPDATE wa_relays SET ${sets.join(', ')} WHERE id = @id`).run(params)
     return this.getRelay(id)
   }

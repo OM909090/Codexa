@@ -17,6 +17,38 @@ import { perUserSubdir } from '../workspaceRoots'
 /** Grace period between SIGTERM and SIGKILL when tearing down a command tree. */
 const KILL_GRACE_MS = 2_000
 
+/** Resolve the platform shell and UTF-8-safe invocation arguments.
+ *  On Windows, honors `ComSpec`/`COMSPEC` (falling back to `cmd.exe`) and
+ *  enables UTF-8 console output (`chcp 65001` for cmd, UTF8Encoding for PowerShell)
+ *  so non-ASCII stdout/stderr is not mangled as CP437/CP1252. */
+export function resolveShellInvocation(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env
+): { shell: string; args: string[] } {
+  if (platform !== 'win32') {
+    return { shell: '/bin/sh', args: ['-c', command] }
+  }
+  const comSpec = (env.ComSpec ?? env.COMSPEC ?? '').trim()
+  const shell = comSpec || 'cmd.exe'
+  const base = path.win32.basename(shell).toLowerCase()
+  if (base === 'powershell.exe' || base === 'pwsh.exe' || base === 'powershell' || base === 'pwsh') {
+    return {
+      shell,
+      args: [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); ${command}`
+      ]
+    }
+  }
+  return {
+    shell,
+    args: ['/d', '/s', '/c', `chcp 65001 >nul & ${command}`]
+  }
+}
+
 /**
  * After the shell PROCESS itself exits, how long to wait for its stdout/stderr
  * pipes to reach EOF before settling with the output captured so far and
@@ -202,7 +234,7 @@ function expandSimpleGlobsAndBraces(input: string): string {
   // Brace expansion: `prefix{a,b}suffix` -> `prefixasuffix prefixbsuffix`
   // Run up to 3 passes to unwind shallow nested/adjacent braces safely.
   for (let pass = 0; pass < 3; pass++) {
-    const next = s.replace(/([^\s/;,|&]*)\{([^{}\s]+)\}([^\s;,|&]*)/g, (full, pre: string, inner: string, post: string) => {
+    const next = s.replace(/([^\s/;,|&]*)\{([^{}\s]+)\}([^\s;,|&]*)/g, (_full, pre: string, inner: string, post: string) => {
       if (!inner.includes(',')) return `${pre}${inner}${post}`
       const parts = inner.split(',').slice(0, 16)
       return parts.map((p) => `${pre}${p}${post}`).join(' ')
@@ -668,8 +700,7 @@ export function createShellTools(
           }
         }
       }
-      const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh'
-      const args = process.platform === 'win32' ? ['/c', command] : ['-c', command]
+      const { shell, args } = resolveShellInvocation(command, process.platform, process.env)
 
       return new Promise<ToolResult>((resolve) => {
         // Spawn the shell in its OWN process group (`detached`) so a

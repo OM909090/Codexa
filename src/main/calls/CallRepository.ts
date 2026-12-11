@@ -506,11 +506,13 @@ export class CallRepository {
   }
 }
 
-function parsePayload(raw: unknown): Record<string, unknown> {
+export function parsePayload(raw: unknown): Record<string, unknown> {
   if (typeof raw !== 'string') return {}
   try {
-    const v = JSON.parse(raw)
-    return v && typeof v === 'object' ? (v as Record<string, unknown>) : {}
+    const v: unknown = JSON.parse(raw)
+    return v !== null && typeof v === 'object' && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : {}
   } catch (err) {
     // A payload that will not parse is a corrupt row, not a crash: the call's
     // lifecycle events around it are still readable, so the history survives.

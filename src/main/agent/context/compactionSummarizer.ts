@@ -240,7 +240,14 @@ export async function summarizeForCompaction(
     try {
       // Reduced effort (and, on the retry, none) so the output allowance is spent
       // on the SUMMARY rather than on thinking tokens — see SUMMARY_EFFORTS.
-      for await (const ev of provider.stream([system, user], [], signal, { reasoningEffort: effort })) {
+      // Always request the model's full maxOutputTokens so providers with a small
+      // default cap (4k) never truncate the compaction summary mid-sentence.
+      const maxOut = provider.maxOutputTokensFor?.()
+      for await (const ev of provider.stream([system, user], [], signal, {
+        reasoningEffort: effort,
+        requestMaxOutput: true,
+        ...(maxOut && maxOut > 0 ? { maxTokens: maxOut } : {})
+      })) {
         if (signal.aborted) return { ok: false, reason: 'the turn was cancelled' }
         if (ev.type === 'text' && ev.text) text += ev.text
         else if (ev.type === 'reasoning' && ev.text) reasoningChars += ev.text.length

@@ -26,6 +26,10 @@ export interface OpenAIModel {
   max_context_window_tokens?: number
   /** Some gateways expose the input budget as the effective window. */
   max_input_tokens?: number
+  /** Output token ceilings across OpenAI-compat / Gemini / Anthropic-bridge / vLLM / gateways. */
+  max_output_tokens?: number
+  max_completion_tokens?: number
+  max_tokens?: number
   /** OpenRouter nests the routed provider's real window here in addition to the
    *  top-level `context_length`. */
   top_provider?: {
@@ -122,6 +126,7 @@ export interface ChatCompletionDelta {
   content?: string | null
   reasoning?: string | null
   reasoning_content?: string | null
+  thinking?: string | null
   tool_calls?: ToolCallFragment[]
 }
 
@@ -134,10 +139,17 @@ export interface ChatCompletionChoice {
 export interface ChatCompletionUsage {
   prompt_tokens?: number
   completion_tokens?: number
+  /** Responses-API / Anthropic-bridge / Gemini-compat aliases. */
+  input_tokens?: number
+  output_tokens?: number
+  /** DeepSeek / Moonshot / gateway top-level prompt cache hit count. */
+  prompt_cache_hit_tokens?: number
+  cache_read_input_tokens?: number
   /** OpenAI: prompt-token breakdown, incl. tokens served from the prompt cache. */
   prompt_tokens_details?: { cached_tokens?: number }
   /** OpenAI: completion-token breakdown, incl. reasoning/thinking tokens. */
   completion_tokens_details?: { reasoning_tokens?: number }
+  output_tokens_details?: { reasoning_tokens?: number }
 }
 
 export interface ChatCompletionChunk {

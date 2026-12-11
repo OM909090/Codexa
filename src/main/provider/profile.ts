@@ -42,6 +42,8 @@ export interface ModelProfile {
   description?: string
   kind: ModelKind
   contextWindow: Capability<number>
+  /** Maximum output tokens the model can generate in a single response. */
+  maxOutputTokens?: Capability<number>
   vision: Capability<boolean>
   reasoning: Capability<boolean>
   /** Only present when some layer had an opinion (else the capability is unknown). */

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { agentEventIsForShownSession, parseSessionWorkspace, type AgentEvent, type WorkspaceId } from '@shared/types'
-import type { SessionMessage } from '@shared/ipc'
 import { WA_MASTER_CONVERSATION_ID } from '@shared/waMaster'
 import { codexa, hasBridge } from '../lib/api'
 import { buildRestored, type TimelineTask } from '../lib/restoreTimeline'
@@ -249,7 +248,7 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
       .then((messages) => {
         if (!alive) return
         const ws = parseSessionWorkspace(id) ?? scope ?? 'assistant'
-        const restored = buildRestored(messages as SessionMessage[], ws, () => `r${++restoreSeq.current}`)
+        const restored = buildRestored(messages, ws, () => `r${++restoreSeq.current}`)
         const isBackendRunning = globalRunningSessions.has(id) || globalCache.hasRunningTask(id)
         const merged = globalCache.mergeRestored(id, restored, { isBackendRunning })
         commitImmediate(merged)
@@ -281,7 +280,7 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
         globalRunningSessions.delete(sessionId)
         globalWorkspaceSession[ws] = sessionId
         setShownSession(sessionId)
-        const restored = buildRestored(messages as SessionMessage[], ws, () => `r${++restoreSeq.current}`)
+        const restored = buildRestored(messages, ws, () => `r${++restoreSeq.current}`)
         commitImmediate(globalCache.replaceWithRestored(sessionId, restored))
         return
       }
@@ -289,7 +288,7 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
       if (ws === 'whatsapp') {
         const isMaster = sessionId === WA_MASTER_CONVERSATION_ID || sessionId.startsWith('ws:wa-master-')
         const restored = buildRestored(
-          messages as SessionMessage[],
+          messages,
           ws,
           () => `r${++restoreSeq.current}`,
           isMaster ? WA_MASTER_CONVERSATION_ID : undefined
@@ -309,7 +308,7 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
 
       globalWorkspaceSession[ws] = sessionId
       setShownSession(sessionId)
-      const restored = buildRestored(messages as SessionMessage[], ws, () => `r${++restoreSeq.current}`)
+      const restored = buildRestored(messages, ws, () => `r${++restoreSeq.current}`)
       const isBackendRunning = globalRunningSessions.has(sessionId) || globalCache.hasRunningTask(sessionId)
       const merged = globalCache.mergeRestored(sessionId, restored, { isBackendRunning })
       commitImmediate(merged)
@@ -476,7 +475,7 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
   }, [cancelPendingFrame])
 
   return {
-    tasks: stream.tasks as TimelineTask[],
+    tasks: stream.tasks,
     statuses,
     clear,
     turnOffset: stream.droppedTurns,

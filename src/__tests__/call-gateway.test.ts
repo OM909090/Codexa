@@ -304,9 +304,12 @@ describe('realtime stream', () => {
 
   it('pushes a state change to a connected device', async () => {
     await freeTheLine()
-    const socket = new WebSocket(
-      `ws://127.0.0.1:${port}/v1/stream?deviceId=${auth!.deviceId}&token=${auth!.token}`
-    )
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/v1/stream`, {
+      headers: {
+        'x-codexa-device': auth!.deviceId,
+        authorization: `Bearer ${auth!.token}`
+      }
+    })
     const seen: string[] = []
     socket.on('message', (raw) => {
       const msg = JSON.parse(String(raw)) as { type: string; status?: string }

@@ -22,9 +22,13 @@ export function useWorkspaceFiles(workspace: WorkspaceId): { tree: FileNode[]; r
   // request from an earlier workspace can never win a race against a newer one.
   const epoch = useRef(0)
 
+  const invalidate = useCallback(() => {
+    epoch.current += 1
+  }, [])
+
   const refresh = useCallback(() => {
     if (!hasBridge || typeof codexa.listWorkspaceFiles !== 'function') return
-    const mine = epoch.current
+    const mine = ++epoch.current
     void codexa
       .listWorkspaceFiles(workspace)
       .then((nodes) => {
@@ -36,7 +40,7 @@ export function useWorkspaceFiles(workspace: WorkspaceId): { tree: FileNode[]; r
 
   useEffect(() => {
     refresh()
-    if (!hasBridge) return
+    if (!hasBridge) return invalidate
     const offOpen =
       typeof codexa.onFileOpen === 'function'
         ? codexa.onFileOpen((f) => {
@@ -52,12 +56,12 @@ export function useWorkspaceFiles(workspace: WorkspaceId): { tree: FileNode[]; r
     document.addEventListener('visibilitychange', onVis)
     return () => {
       // Invalidate every listing still in flight for this workspace.
-      epoch.current++
+      invalidate()
       offOpen?.()
       clearInterval(id)
       document.removeEventListener('visibilitychange', onVis)
     }
-  }, [workspace, refresh])
+  }, [workspace, refresh, invalidate])
 
   return { tree, refresh }
 }

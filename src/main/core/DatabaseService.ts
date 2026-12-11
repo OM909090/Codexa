@@ -1,12 +1,73 @@
 import { mkdirSync, renameSync } from 'node:fs'
+import { basename } from 'node:path'
 import { report } from './ErrorReporter'
 import Database from 'better-sqlite3'
 import { createLogger } from '@shared/logger'
 import { dataDir, dbFile, chmodIfPosix } from './paths'
 import type { IDatabaseService } from '../contracts'
 import { retireStudioWorkspace as relabelStudioRows } from './migrations/retireStudioWorkspace'
+import { applyForeignKeysV44 } from './migrations/foreignKeysV44'
 
 const log = createLogger('db')
+
+/**
+ * Complete list of expected core tables verified by `hasCoreTables()` on boot
+ * so partial migration failures in any subsystem trigger idempotent self-heal.
+ */
+export const EXPECTED_CORE_TABLES: readonly string[] = [
+  'sessions',
+  'messages',
+  'conversation_sessions',
+  'episodes',
+  'working_memory',
+  'working_notes',
+  'context_state',
+  'live_tasks',
+  'live_task_events',
+  'call_devices',
+  'calls',
+  'call_events',
+  'call_transcripts',
+  'recipes',
+  'embeddings',
+  'profile',
+  'usage',
+  'usage_events',
+  'whatsapp_contacts',
+  'whatsapp_messages',
+  'whatsapp_reactions',
+  'whatsapp_outbox',
+  'whatsapp_dead_letters',
+  'artifacts',
+  'artifact_versions',
+  'marketplace',
+  'mcp_registry',
+  'mcp_registry_sync',
+  'kg_nodes',
+  'kg_edges',
+  'kg_node_sources',
+  'kg_extract_state',
+  'agent_comm',
+  'ukg_sources',
+  'ukg_ingest_queue',
+  'ukg_ingest_cursors',
+  'ukg_dead_letters',
+  'ukg_assets',
+  'ukg_ml_books',
+  'ukg_ml_chapters',
+  'ukg_ml_entries',
+  'ukg_ml_branches',
+  'ukg_ml_revisions',
+  'ukg_embed_jobs',
+  'telegram_outbox',
+  'task_workspaces',
+  'wa_capture_cursor',
+  'wa_workers',
+  'wa_instructions',
+  'wa_worker_tasks',
+  'wa_relays',
+  'wa_master_events'
+]
 
 /** Table/column identifier allow-list for `addColumnIfMissing` (defense in
  *  depth against future callers passing dynamic input into raw SQL DDL —
@@ -57,6 +118,10 @@ export class DatabaseService implements IDatabaseService {
     // otherwise identical (a working DB opens exactly as before).
     try {
       this.db = new Database(this.path)
+      // Set busy_timeout BEFORE quick_check(1) so transient lock contention
+      // during startup waits instead of throwing SQLITE_BUSY and risking a
+      // false-positive corruption quarantine.
+      this.db.pragma('busy_timeout = 5000')
       // INTEGRITY CHECK on open. A file that opens fine can still be corrupt —
       // SQLite only notices when it reaches a damaged page, which may be hours
       // later, mid-write, in a repository call that has no way to recover.
@@ -90,14 +155,17 @@ export class DatabaseService implements IDatabaseService {
           log.error(`database at ${this.path} is corrupt — moved aside to ${moved}; starting with a fresh database`)
           try {
             this.db = new Database(this.path)
+            this.db.pragma('busy_timeout = 5000')
           } catch (retryErr) {
+            log.error(`database at ${this.path} is corrupt and fresh creation failed:`, retryErr)
             throw new Error(
-              `Database at ${this.path} is corrupt and a fresh one could not be created: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`
+              `Database (${basename(this.path)}) is corrupt and a fresh one could not be created: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`
             )
           }
         } else {
+          log.error(`database at ${this.path} is corrupt and could not be moved aside:`, err)
           throw new Error(
-            `Database at ${this.path} is corrupt and could not be moved aside. Move or delete it manually, then restart. (${message})`
+            `Database (${basename(this.path)}) is corrupt and could not be moved aside. Move or delete it manually, then restart.`
           )
         }
       } else {
@@ -106,7 +174,7 @@ export class DatabaseService implements IDatabaseService {
         // help and would lose data, so say what this actually is.
         log.error('failed to open database', this.path, err)
         throw new Error(
-          `Failed to open database at ${this.path}: ${message}. ` +
+          `Failed to open database (${basename(this.path)}): ${message}. ` +
             'This is usually a native-module problem rather than a damaged file — try `npm run rebuild` before touching the database.'
         )
       }
@@ -122,8 +190,10 @@ export class DatabaseService implements IDatabaseService {
     try {
       chmodIfPosix(`${this.path}-shm`, 0o600)
     } catch (err) { warnPerms(`${this.path}-shm`, err) }
-    // Pragmas: WAL for concurrent reads + durable-enough writes, FK enforcement.
+    // Pragmas: WAL for concurrent reads + balanced durability/throughput, FK enforcement.
     this.db.pragma('journal_mode = WAL')
+    this.db.pragma('synchronous = NORMAL')
+    this.db.pragma('wal_autocheckpoint = 1000')
     this.db.pragma('foreign_keys = ON')
     this.db.pragma('busy_timeout = 5000')
     // Re-chmod after WAL mode creates the sidecar files (they don't exist
@@ -170,13 +240,14 @@ export class DatabaseService implements IDatabaseService {
       log.error('could not move the corrupt database aside; its contents may be unrecoverable:', err)
       return null
     }
-    // Sidecars belong to the old file; leaving them would confuse the fresh one.
-    for (const suffix of ['-wal', '-shm']) {
+    // Sidecars belong to the old file; leaving them (including a rollback
+    // `-journal` from a crashed non-WAL session) would corrupt the fresh DB.
+    for (const suffix of ['-wal', '-shm', '-journal']) {
       try {
         renameSync(`${this.path}${suffix}`, `${target}${suffix}`)
       } catch (err) {
-        // Normally ENOENT (no WAL yet). Anything else is worth a line but must not
-        // stop the recovery.
+        // Normally ENOENT (no WAL/journal yet). Anything else is worth a line
+        // but must not stop the recovery.
         if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
           log.warn(`could not move ${this.path}${suffix} aside:`, err)
         }
@@ -195,14 +266,11 @@ export class DatabaseService implements IDatabaseService {
    */
   private hasCoreTables(): boolean {
     try {
+      const placeholders = EXPECTED_CORE_TABLES.map(() => '?').join(', ')
       const rows = this.db
-        .prepare(
-          `SELECT name FROM sqlite_master WHERE type='table' AND name IN
-             ('sessions','messages','usage','kg_nodes','kg_edges','embeddings',
-              'ukg_ml_books','ukg_ml_chapters','ukg_ml_entries','ukg_ml_revisions')`
-        )
-        .all() as Array<{ name: string }>
-      return rows.length === 10
+        .prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name IN (${placeholders})`)
+        .all(...EXPECTED_CORE_TABLES) as Array<{ name: string }>
+      return rows.length === EXPECTED_CORE_TABLES.length
     } catch (err) {
       // If we cannot even read sqlite_master, assume incomplete and let the
       // idempotent DDL run — the safe direction.
@@ -220,7 +288,14 @@ export class DatabaseService implements IDatabaseService {
   }
 
   close(): void {
-    this.db.close()
+    if (this.db.open) {
+      try {
+        this.db.pragma('wal_checkpoint(TRUNCATE)')
+      } catch (err) {
+        log.debug('wal_checkpoint(TRUNCATE) on close skipped:', err)
+      }
+      this.db.close()
+    }
   }
 
   /**
@@ -303,7 +378,18 @@ export class DatabaseService implements IDatabaseService {
     // the row. Old rows read NULL/empty for the quote and no reactions —
     // back-compat; the Go bridge's `messages.db` gets the same columns/table
     // from its own migration (see `NewMessageStore` in main.go).
-    const SCHEMA_VERSION = 43
+    // 44: REFERENTIAL INTEGRITY — add FOREIGN KEY constraints (ON DELETE
+    // CASCADE / SET NULL) across 17 child tables (`messages`, `episodes`,
+    // `usage`, `usage_events`, `context_state`, `live_task_events`, `calls`,
+    // `call_events`, `call_transcripts`, `whatsapp_messages`,
+    // `whatsapp_reactions`, `ukg_ml_chapters`, `ukg_ml_entries`,
+    // `ukg_ml_branches`, `ukg_ingest_queue`, `ukg_assets`, `ukg_dead_letters`)
+    // and clean up orphaned rows via versioned table-rebuild migration.
+    // 45: SCHEMA HYGIENE & SYNC — add kg_nodes_fts sync triggers, add
+    // idx_calls_status_created covering index, drop redundant idx_messages_session
+    // (shadowed by idx_messages_session_created), and stop creating deprecated
+    // ukg_memory_index on fresh installs.
+    const SCHEMA_VERSION = 45
     /**
      * Schema version the one-off post-migration VACUUM belongs to.
      *
@@ -314,6 +400,10 @@ export class DatabaseService implements IDatabaseService {
      */
     const VACUUM_UPTO = 17
     const current = this.db.pragma('user_version', { simple: true }) as number
+    const needsFkRebuildV44 = current > 0 && current < 44
+    // SQLite requires foreign_keys = OFF outside the transaction when rebuilding
+    // tables in place; restored immediately in `finally` below.
+    if (needsFkRebuildV44) this.db.pragma('foreign_keys = OFF')
 
     // All schema mutations run in ONE transaction so a mid-migration failure
     // rolls back cleanly instead of leaving a half-applied schema stamped at
@@ -361,7 +451,7 @@ export class DatabaseService implements IDatabaseService {
 
       CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id TEXT,
+        session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
         role TEXT,
         content TEXT,
         meta TEXT,
@@ -385,7 +475,7 @@ export class DatabaseService implements IDatabaseService {
       -- task trail (no LLM). Purely additive — never touches existing history.
       CREATE TABLE IF NOT EXISTS episodes (
         id            TEXT PRIMARY KEY,
-        session_id    TEXT,
+        session_id    TEXT REFERENCES sessions(id) ON DELETE SET NULL,
         workspace     TEXT,
         scope         TEXT,
         goal          TEXT,
@@ -437,7 +527,7 @@ export class DatabaseService implements IDatabaseService {
       -- deleted session's rows are removed with it.
       CREATE TABLE IF NOT EXISTS context_state (
         scope             TEXT PRIMARY KEY,
-        session_id        TEXT,
+        session_id        TEXT REFERENCES sessions(id) ON DELETE CASCADE,
         watermark_session TEXT,
         watermark_id      INTEGER,
         ledger            TEXT,
@@ -476,7 +566,7 @@ export class DatabaseService implements IDatabaseService {
       CREATE INDEX IF NOT EXISTS idx_live_tasks_status ON live_tasks (status);
       CREATE TABLE IF NOT EXISTS live_task_events (
         seq              INTEGER PRIMARY KEY AUTOINCREMENT,
-        task_id          TEXT NOT NULL,
+        task_id          TEXT NOT NULL REFERENCES live_tasks(task_id) ON DELETE CASCADE,
         conversation_key TEXT NOT NULL,
         at               INTEGER NOT NULL,
         type             TEXT NOT NULL,
@@ -523,7 +613,7 @@ export class DatabaseService implements IDatabaseService {
         agent_id            TEXT,
         session_id          TEXT,
         task_id             TEXT,
-        device_id           TEXT,
+        device_id           TEXT REFERENCES call_devices(device_id) ON DELETE SET NULL,
         purpose_summary     TEXT NOT NULL,
         purpose_detail      TEXT,
         requested_priority  TEXT NOT NULL DEFAULT 'normal',
@@ -539,11 +629,12 @@ export class DatabaseService implements IDatabaseService {
       );
       CREATE INDEX IF NOT EXISTS idx_calls_workspace ON calls (workspace, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_calls_status ON calls (status);
+      CREATE INDEX IF NOT EXISTS idx_calls_status_created ON calls (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_calls_correlation ON calls (correlation_id);
       CREATE INDEX IF NOT EXISTS idx_calls_device ON calls (device_id, created_at DESC);
       CREATE TABLE IF NOT EXISTS call_events (
         seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-        call_id      TEXT NOT NULL,
+        call_id      TEXT NOT NULL REFERENCES calls(call_id) ON DELETE CASCADE,
         at           INTEGER NOT NULL,
         type         TEXT NOT NULL,
         from_status  TEXT,
@@ -553,7 +644,7 @@ export class DatabaseService implements IDatabaseService {
       CREATE INDEX IF NOT EXISTS idx_call_events_call ON call_events (call_id, seq);
       CREATE TABLE IF NOT EXISTS call_transcripts (
         id       INTEGER PRIMARY KEY AUTOINCREMENT,
-        call_id  TEXT NOT NULL,
+        call_id  TEXT NOT NULL REFERENCES calls(call_id) ON DELETE CASCADE,
         at       INTEGER NOT NULL,
         speaker  TEXT NOT NULL,
         kind     TEXT NOT NULL,
@@ -618,7 +709,7 @@ export class DatabaseService implements IDatabaseService {
       CREATE INDEX IF NOT EXISTS idx_profile_rank ON profile (scope, kind, count, updated_at);
 
       CREATE TABLE IF NOT EXISTS usage (
-        session_id TEXT PRIMARY KEY,
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
         input_tokens INTEGER DEFAULT 0,
         output_tokens INTEGER DEFAULT 0,
         cost_usd REAL DEFAULT 0,
@@ -633,7 +724,7 @@ export class DatabaseService implements IDatabaseService {
       -- so no historical data is ever lost.
       CREATE TABLE IF NOT EXISTS usage_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id TEXT,
+        session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
         workspace TEXT,
         input_tokens INTEGER DEFAULT 0,
         output_tokens INTEGER DEFAULT 0,
@@ -672,7 +763,7 @@ export class DatabaseService implements IDatabaseService {
       -- history instead of an empty pane after a restart).
       CREATE TABLE IF NOT EXISTS whatsapp_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        jid TEXT,
+        jid TEXT REFERENCES whatsapp_contacts(jid) ON DELETE CASCADE,
         direction TEXT,
         text TEXT,
         created_at INTEGER,
@@ -697,7 +788,7 @@ export class DatabaseService implements IDatabaseService {
       -- needed in the key; chat_jid is carried for chat-scoped reads/deletes.
       CREATE TABLE IF NOT EXISTS whatsapp_reactions (
         message_id TEXT NOT NULL,
-        chat_jid TEXT NOT NULL,
+        chat_jid TEXT NOT NULL REFERENCES whatsapp_contacts(jid) ON DELETE CASCADE,
         sender TEXT NOT NULL,
         emoji TEXT NOT NULL,
         timestamp INTEGER NOT NULL,
@@ -766,7 +857,7 @@ export class DatabaseService implements IDatabaseService {
       );
 
 
-      CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id);
+      DROP INDEX IF EXISTS idx_messages_session;
       CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions (created_at);
       CREATE INDEX IF NOT EXISTS idx_conversation_sessions_session ON conversation_sessions (session_id);
       -- Added after the audit. Each one backs a query that ran on a hot path with
@@ -1156,6 +1247,26 @@ export class DatabaseService implements IDatabaseService {
         CREATE VIRTUAL TABLE IF NOT EXISTS kg_nodes_fts USING fts5(
           name, summary, node_id UNINDEXED
         );
+        CREATE TRIGGER IF NOT EXISTS trg_kg_nodes_fts_ai
+          AFTER INSERT ON kg_nodes WHEN NEW.valid_to IS NULL
+        BEGIN
+          DELETE FROM kg_nodes_fts WHERE node_id = NEW.id;
+          INSERT INTO kg_nodes_fts (name, summary, node_id)
+            VALUES (NEW.name, COALESCE(NEW.summary, ''), NEW.id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_kg_nodes_fts_au
+          AFTER UPDATE OF name, summary, valid_to ON kg_nodes
+        BEGIN
+          DELETE FROM kg_nodes_fts WHERE node_id = OLD.id;
+          INSERT INTO kg_nodes_fts (name, summary, node_id)
+            SELECT NEW.name, COALESCE(NEW.summary, ''), NEW.id
+            WHERE NEW.valid_to IS NULL;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_kg_nodes_fts_ad
+          AFTER DELETE ON kg_nodes
+        BEGIN
+          DELETE FROM kg_nodes_fts WHERE node_id = OLD.id;
+        END;
       `)
     } catch (err) {
       log.warn('kg_nodes_fts unavailable (fts5 not compiled in); using LIKE fallback', err)
@@ -1294,7 +1405,7 @@ export class DatabaseService implements IDatabaseService {
       -- cloud embedding outage never loses a message.
       CREATE TABLE IF NOT EXISTS ukg_ingest_queue (
         id            INTEGER PRIMARY KEY AUTOINCREMENT,
-        source_id     TEXT NOT NULL,
+        source_id     TEXT NOT NULL REFERENCES ukg_sources(source_id) ON DELETE CASCADE,
         job_kind      TEXT NOT NULL,
         status        TEXT NOT NULL DEFAULT 'pending',
         attempts      INTEGER NOT NULL DEFAULT 0,
@@ -1315,7 +1426,7 @@ export class DatabaseService implements IDatabaseService {
       -- Dead-letter records for permanently failing ingestion jobs.
       CREATE TABLE IF NOT EXISTS ukg_dead_letters (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
-        source_id   TEXT,
+        source_id   TEXT REFERENCES ukg_sources(source_id) ON DELETE SET NULL,
         job_kind    TEXT,
         reason      TEXT,
         attempts    INTEGER NOT NULL DEFAULT 1,
@@ -1333,7 +1444,7 @@ export class DatabaseService implements IDatabaseService {
         size_bytes       INTEGER,
         content_hash     TEXT NOT NULL,
         storage_ref      TEXT NOT NULL,
-        source_id        TEXT,
+        source_id        TEXT REFERENCES ukg_sources(source_id) ON DELETE SET NULL,
         workspace        TEXT,
         session_id       TEXT,
         contact_id       TEXT,
@@ -1351,23 +1462,9 @@ export class DatabaseService implements IDatabaseService {
       CREATE INDEX IF NOT EXISTS idx_ukg_assets_scope ON ukg_assets (workspace, contact_id, group_id);
       CREATE INDEX IF NOT EXISTS idx_ukg_assets_hash ON ukg_assets (content_hash);
 
-      -- Memory-book index: navigational entries pointing at canonical records.
-      -- One logical index per scope; categories are logical collections, not
-      -- physical tables.
-      CREATE TABLE IF NOT EXISTS ukg_memory_index (
-        id           TEXT PRIMARY KEY,
-        scope        TEXT NOT NULL,
-        category     TEXT NOT NULL,
-        title        TEXT NOT NULL,
-        record_kind  TEXT NOT NULL,
-        record_ref   TEXT NOT NULL,
-        provenance   TEXT,
-        confidence   REAL,
-        verified_at  INTEGER,
-        created_at   INTEGER NOT NULL,
-        updated_at   INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_ukg_mindex_scope ON ukg_memory_index (scope, category, updated_at);
+      -- Deprecated flat ukg_memory_index table is no longer created on fresh
+      -- installs (replaced by ukg_ml_* memory library below). Legacy installs
+      -- that already have ukg_memory_index remain readable for migration.
 
       -- MEMORY LIBRARY (v36) — books -> chapters -> entries.
       --
@@ -1399,7 +1496,7 @@ export class DatabaseService implements IDatabaseService {
 
       CREATE TABLE IF NOT EXISTS ukg_ml_chapters (
         id           TEXT PRIMARY KEY,
-        book_id      TEXT NOT NULL,
+        book_id      TEXT NOT NULL REFERENCES ukg_ml_books(id) ON DELETE CASCADE,
         slug         TEXT NOT NULL,
         title        TEXT NOT NULL,
         summary      TEXT,
@@ -1412,7 +1509,7 @@ export class DatabaseService implements IDatabaseService {
 
       CREATE TABLE IF NOT EXISTS ukg_ml_entries (
         id            TEXT PRIMARY KEY,
-        chapter_id    TEXT NOT NULL,
+        chapter_id    TEXT NOT NULL REFERENCES ukg_ml_chapters(id) ON DELETE CASCADE,
         title         TEXT NOT NULL,
         detail        TEXT,
         record_kind   TEXT NOT NULL DEFAULT 'note',
@@ -1446,7 +1543,7 @@ export class DatabaseService implements IDatabaseService {
       CREATE TABLE IF NOT EXISTS ukg_ml_branches (
         id             TEXT PRIMARY KEY,
         scope          TEXT NOT NULL,
-        base_entry_id  TEXT NOT NULL,
+        base_entry_id  TEXT NOT NULL REFERENCES ukg_ml_entries(id) ON DELETE CASCADE,
         title          TEXT NOT NULL,
         rationale      TEXT,
         status         TEXT NOT NULL DEFAULT 'open',
@@ -1697,10 +1794,25 @@ export class DatabaseService implements IDatabaseService {
       this.addColumnIfMissing('whatsapp_messages', 'quoted_id', 'TEXT')
       this.addColumnIfMissing('whatsapp_messages', 'quoted_text', 'TEXT')
       this.addColumnIfMissing('whatsapp_messages', 'quoted_sender', 'TEXT')
+      // 43 → 44: REFERENTIAL INTEGRITY — clean orphans and rebuild any legacy
+      // table missing its foreign-key constraint so parent deletes cascade or
+      // nullify cleanly without leaving orphaned rows.
+      if (needsFkRebuildV44) {
+        const res = applyForeignKeysV44(this.db)
+        if (res.rebuilt.length > 0 || res.cleaned > 0) {
+          log.info(
+            `migrated v44 foreign keys: rebuilt ${res.rebuilt.length} table(s), cleaned ${res.cleaned} orphaned reference(s)`
+          )
+        }
+      }
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
     }
     })
-    migrateTxn()
+    try {
+      migrateTxn()
+    } finally {
+      if (needsFkRebuildV44) this.db.pragma('foreign_keys = ON')
+    }
 
     // v17 dedups a large number of kg_node_sources rows; VACUUM ONCE (outside
     // the transaction — VACUUM cannot run inside one) to reclaim the freed pages

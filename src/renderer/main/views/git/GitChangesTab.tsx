@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { GitDiffSides, GitFilePatch, GitOperation, GitWorkingTree } from '@shared/gitTypes'
 import { buildPartialPatch, changedLineIndices, parseFilePatch, type HunkSelection, type ParsedFilePatch, type PatchHunk } from '@shared/gitPatch'
+import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../../lib/api'
+import { confirmDialog } from '../../lib/confirmDialog'
+import { errorText } from '../../lib/format'
 import { pushToast } from '../../components/Toast'
 import { Button } from '../../components/Button'
 import { DiffPane } from '../code/DiffPane'
@@ -60,7 +63,8 @@ function useFilePatch(root: string, path: string, staged: boolean, stamp: unknow
       .then((p) => {
         if (alive) setSt({ key, patch: p })
       })
-      .catch(() => {
+      .catch((err) => {
+        swallow(err, 'ui.git_file_patch_failed', { root, path, staged })
         if (alive) setSt({ key, patch: null })
       })
     return () => {
@@ -82,7 +86,8 @@ function useDiffSides(root: string, path: string, staged: boolean, stamp: unknow
       .then((s) => {
         if (alive) setSt({ key, sides: s })
       })
-      .catch(() => {
+      .catch((err) => {
+        swallow(err, 'ui.git_diff_sides_failed', { root, path, staged })
         if (alive) setSt({ key, sides: null })
       })
     return () => {
@@ -158,7 +163,16 @@ function FileDetail({ view, root, sel, onOpenFile }: FileDetailProps) {
           {sel.path}
         </span>
         <span className="cdx-git__stat">{label}</span>
-        <Button size="xs" variant="outline" onClick={() => void act(fileAction)}>
+        <Button
+          size="xs"
+          variant="outline"
+          onClick={() => {
+            void act(fileAction).catch((err) => {
+              swallow(err, 'ui.git_file_action_failed', { op: fileAction.op })
+              pushToast(`Git operation failed: ${errorText(err, 'unknown error')}`, 'error')
+            })
+          }}
+        >
           {conflicted ? 'Mark resolved' : sel.staged ? 'Unstage file' : 'Stage file'}
         </Button>
         {onOpenFile && (
@@ -209,8 +223,14 @@ function FileDetail({ view, root, sel, onOpenFile }: FileDetailProps) {
 /** The full two-sided diff of one side of the file (Monaco, inline or side-by-side). */
 function FullBody({ view, root, sel, abs, onClose }: { view: GitRepoView; root: string; sel: Selection; abs: string; onClose: () => void }) {
   const { loaded, sides } = useDiffSides(root, sel.path, sel.staged, view.tree)
-  // Each full diff gets its own model ids; the id changes only when the file or side does.
-  const diffId = useMemo(() => nextDiffId(), [sel.path, sel.staged])
+  // Each full diff gets its own model id, tracked stably in a ref per (path, staged)
+  // rather than via side-effectful useMemo (which React may discard/re-run).
+  const diffKey = `${sel.path}|${sel.staged}`
+  const diffIdRef = useRef<{ key: string; id: number } | null>(null)
+  if (!diffIdRef.current || diffIdRef.current.key !== diffKey) {
+    diffIdRef.current = { key: diffKey, id: nextDiffId() }
+  }
+  const diffId = diffIdRef.current.id
   if (!loaded) return <p className="cdx-git__empty">Loading the diff…</p>
   if (!sides) return <p className="cdx-git__empty">This file cannot be compared right now.</p>
   if (sides.tooLarge) {
@@ -283,12 +303,26 @@ function HunkBody({ view, root, sel }: { view: GitRepoView; root: string; sel: S
       const make = (confirmed: boolean): GitOperation => ({ op: 'apply-patch', patch: text, cached, reverse, confirmed })
       let res = await act(make(false))
       if (!res.ok && res.code === 'needs_confirmation') {
-        if (!window.confirm(`${res.message}\n\nDiscard these changes?`)) return
+        const confirmed = await confirmDialog(`${res.message}\n\nDiscard these changes?`, {
+          title: 'Discard selected changes?',
+          confirmLabel: 'Discard'
+        })
+        if (!confirmed) return
         res = await act(make(true))
       }
+    } catch (err) {
+      swallow(err, 'ui.git_patch_apply_failed', { how })
+      pushToast(`Failed to ${how} selection: ${errorText(err, 'unknown error')}`, 'error')
     } finally {
       setBusy(false)
     }
+  }
+
+  const runApply = (selections: HunkSelection[], how: 'stage' | 'unstage' | 'discard'): void => {
+    void apply(selections, how).catch((err) => {
+      swallow(err, 'ui.git_patch_apply_failed', { how })
+      pushToast(`Failed to ${how} selection: ${errorText(err, 'unknown error')}`, 'error')
+    })
   }
 
   if (!loaded) return <p className="cdx-git__empty">Reading the {sel.staged ? 'staged' : 'unstaged'} changes…</p>
@@ -314,12 +348,12 @@ function HunkBody({ view, root, sel }: { view: GitRepoView; root: string; sel: S
             size="xs"
             variant="outline"
             disabled={busy || pickedCount === 0}
-            onClick={() => void apply(pickedSelections, sel.staged ? 'unstage' : 'stage')}
+            onClick={() => runApply(pickedSelections, sel.staged ? 'unstage' : 'stage')}
           >
             {sel.staged ? `Unstage ${pickedCount} ${linesWord}` : `Stage ${pickedCount} ${linesWord}`}
           </Button>
           {!sel.staged && (
-            <Button size="xs" variant="ghost" disabled={busy || pickedCount === 0} onClick={() => void apply(pickedSelections, 'discard')}>
+            <Button size="xs" variant="ghost" disabled={busy || pickedCount === 0} onClick={() => runApply(pickedSelections, 'discard')}>
               Discard {pickedCount} {linesWord}
             </Button>
           )}
@@ -328,7 +362,7 @@ function HunkBody({ view, root, sel }: { view: GitRepoView; root: string; sel: S
       <div className="cdx-git__hunks">
         {parsed.hunks.map((hunk, hi) => (
           <HunkView
-            key={hi}
+            key={`${hunk.oldStart}:${hunk.newStart}:${hi}`}
             hunk={hunk}
             index={hi}
             staged={sel.staged}
@@ -336,7 +370,7 @@ function HunkBody({ view, root, sel }: { view: GitRepoView; root: string; sel: S
             busy={busy}
             onToggleLine={(li) => toggleLine(hi, li)}
             onToggleAll={() => toggleHunk(hi, changedLineIndices(hunk))}
-            onWhole={(how) => void apply([{ hunk: hi }], how)}
+            onWhole={(how) => runApply([{ hunk: hi }], how)}
           />
         ))}
       </div>

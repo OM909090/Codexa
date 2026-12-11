@@ -1,6 +1,17 @@
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { randomUUID, createHash, timingSafeEqual } from 'node:crypto'
-import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync } from 'node:fs'
+import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http'
+import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https'
+import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import {
+  readFileSync,
+  openSync,
+  writeSync,
+  fsyncSync,
+  closeSync,
+  unlinkSync,
+  mkdirSync,
+  renameSync,
+  existsSync
+} from 'node:fs'
 import { dirname, join } from 'node:path'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { networkInterfaces } from 'node:os'
@@ -71,9 +82,15 @@ export interface GatewayOptions {
   repo: CallRepository
   directory: AgentDirectory
   bus: { emit(event: string, payload: unknown): void }
-  /** 0.0.0.0 so a phone on the same LAN can reach it. Override to bind loopback. */
+  /** Defaults to loopback `127.0.0.1`. Non-loopback binds require `tls` or explicit `allowInsecureLan`. */
   host?: string
   port?: number
+  /** Optional TLS credentials for encrypted HTTPS/WSS transport on non-loopback interfaces. */
+  tls?: { key: string | Buffer; cert: string | Buffer }
+  /** Explicit opt-in required to bind plaintext HTTP/WS on a non-loopback address (e.g. trusted tunnel/LAN). */
+  allowInsecureLan?: boolean
+  /** Optional allowlist of WebSocket `Origin` headers. By default, browser cross-origin upgrades are rejected. */
+  allowedOrigins?: readonly string[]
   /**
    * Whether this request source is the owner, who may revoke OTHER devices. The
    * phone's own credential only ever revokes itself, so a stolen phone cannot be
@@ -141,8 +158,37 @@ const PONG_TIMEOUT_MS = 10_000
 /** How much queued event history a resuming device may replay. */
 const REPLAY_BUFFER = 512
 
-/** Maximum accepted request body. This server binds 0.0.0.0 by default. */
+/** Maximum accepted HTTP request body (256 KiB). */
 const MAX_BODY_BYTES = 256 * 1024
+
+/** Maximum accepted WebSocket frame payload (256 KiB, preventing 100 MiB OOM frames). */
+export const MAX_WS_PAYLOAD_BYTES = 256 * 1024
+
+/** Normalize IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1` → `127.0.0.1`) so
+ *  dual-stack sockets share a single rate-limit bucket. */
+export function normalizeRemoteIp(addr?: string): string {
+  const raw = (addr ?? '').trim().toLowerCase()
+  if (!raw) return 'unknown'
+  if (raw.startsWith('::ffff:')) return raw.slice(7)
+  if (raw === '::1') return '127.0.0.1'
+  return raw
+}
+
+/** True when `host` is strictly a loopback address. */
+export function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase()
+  return h === '127.0.0.1' || h === '::1' || h === 'localhost'
+}
+
+/** Safely parse request path/query using a fixed dummy base so a malformed
+ *  `Host` header can never throw `TypeError: Invalid URL`. */
+export function parseRequestUrl(rawUrl?: string): URL {
+  try {
+    return new URL(rawUrl ?? '/', 'http://localhost')
+  } catch {
+    return new URL('/', 'http://localhost')
+  }
+}
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' }
 
@@ -214,7 +260,7 @@ export class CallGatewayServer {
   private readonly lastSeen = new WeakMap<WebSocket, number>()
   /** The audio transport. Injected so tests can drive frames without a phone. */
   private readonly audio: CallAudioBridge
-  private http: ReturnType<typeof createServer> | null = null
+  private http: HttpServer | HttpsServer | null = null
   private wss: WebSocketServer | null = null
   private heartbeat: NodeJS.Timeout | null = null
   /** Pumps queued agent audio out at PLAY_FRAME_MS so a reply is not a burst. */
@@ -422,7 +468,9 @@ export class CallGatewayServer {
    * interruption land while the agent is still talking.
    */
   private pumpAudio(): void {
-    for (const [callId, live] of this.voices) {
+    const entries = [...this.voices.entries()]
+    for (const [callId, live] of entries) {
+      if (!this.voices.has(callId)) continue
       if (live.session.currentPhase() !== 'speaking') continue
       const frames = this.audio.take(callId, 1)
       if (frames.length === 0) {
@@ -449,6 +497,7 @@ export class CallGatewayServer {
         live.sent++
       }
     }
+    this.stopPumpIfIdle()
   }
 
   private ensurePump(): void {
@@ -497,7 +546,7 @@ export class CallGatewayServer {
   }
 
   private get host(): string {
-    return this.opts.host ?? '0.0.0.0'
+    return this.opts.host ?? '127.0.0.1'
   }
 
   private get port(): number {
@@ -507,49 +556,106 @@ export class CallGatewayServer {
   // ── lifecycle ─────────────────────────────────────────────────────────────
 
   start(): Promise<{ port: number }> {
-    if (this.http) return Promise.resolve({ port: this.port })
-    this.http = createServer((req, res) => {
+    if (this.http) {
+      const addr = this.http.address()
+      const bound = typeof addr === 'object' && addr ? addr.port : this.port
+      return Promise.resolve({ port: bound })
+    }
+
+    if (!isLoopbackHost(this.host) && !this.opts.tls && !this.opts.allowInsecureLan) {
+      return Promise.reject(
+        new Error(
+          `Refusing plaintext CallGatewayServer bind on non-loopback host "${this.host}" without TLS or explicit allowInsecureLan opt-in.`
+        )
+      )
+    }
+
+    const requestListener = (req: IncomingMessage, res: ServerResponse): void => {
       void this.handle(req, res).catch((err) => {
         log.error('gateway request failed:', (err as Error).message)
-        this.json(res, 500, { error: 'internal_error' })
+        if (res.writableEnded) return
+        if (!res.headersSent) {
+          this.json(res, 500, { error: 'internal_error' })
+        } else {
+          res.end()
+        }
       })
+    }
+
+    const server: HttpServer | HttpsServer = this.opts.tls
+      ? createHttpsServer(this.opts.tls, requestListener)
+      : createServer(requestListener)
+    this.http = server
+
+    const allowedOrigins = this.opts.allowedOrigins ? new Set(this.opts.allowedOrigins) : null
+    const wss = new WebSocketServer({
+      server,
+      path: '/v1/stream',
+      maxPayload: MAX_WS_PAYLOAD_BYTES,
+      verifyClient: (info, done) => {
+        const origin = typeof info.req.headers.origin === 'string' ? info.req.headers.origin.trim() : ''
+        // Native mobile and Node clients omit Origin; reject cross-site browser pages unless explicitly allowlisted.
+        if (origin && (!allowedOrigins || !allowedOrigins.has(origin))) {
+          log.warn('rejected WebSocket upgrade with disallowed Origin', { origin })
+          done(false, 403, 'Forbidden')
+          return
+        }
+        done(true)
+      }
     })
-    this.wss = new WebSocketServer({ server: this.http, path: '/v1/stream' })
+    this.wss = wss
     // `ws` attaches an internal listener to the HTTP server that RE-EMITS its
     // 'error' on the wss. Without an error listener here, the re-emit throws,
     // which unwinds the HTTP server's emit('error') before the promise's own
     // once('error', reject) can run — so a port conflict reached the process-wide
     // uncaughtException handler instead of the graceful degradation path.
-    this.wss.on('error', (err) => swallow(err, 'calls.gateway_websocket_error', { host: this.host, port: this.port }))
-    this.wss.on('connection', (socket, req) => this.onSocket(socket, req))
+    wss.on('error', (err) => swallow(err, 'calls.gateway_websocket_error', { host: this.host, port: this.port }))
+    wss.on('connection', (socket, req) => this.onSocket(socket, req))
 
     // Bridge orchestrator transitions onto the live stream. Subscribing here
     // rather than polling means the phone sees a status change in the same tick.
     this.unsubOrchestrator?.()
     this.unsubOrchestrator = this.opts.orchestrator.onStateChange((change) => this.onCallStateChange(change))
 
-    // A half-open socket never fires 'close': the phone drove into a tunnel, the
-    // NAT dropped the flow, and both ends still believe the TCP connection is up.
-    // Pruning on `readyState` alone therefore NEVER notices, and the device stays
-    // "connected" forever — the owner sees a live call with nobody on it. So this
-    // is a real heartbeat: ping every socket, and terminate the ones that do not
-    // answer within the timeout. Terminating fires 'close', which runs the normal
-    // teardown (media lost, call ended) exactly once.
     if (this.heartbeatMs > 0) {
       this.heartbeat = setInterval(() => this.sweepSockets(), this.heartbeatMs)
       this.heartbeat.unref?.()
     }
 
     return new Promise((resolve, reject) => {
-      this.http!.once('error', reject)
-      this.http!.listen(this.port, this.host, () => {
-        this.http!.off('error', reject)
+      const onError = (err: Error): void => {
+        // Tear down every partially initialized resource so a failed listen
+        // (e.g. EADDRINUSE) never leaves stale state or leaked timers behind.
+        this.unsubOrchestrator?.()
+        this.unsubOrchestrator = null
+        if (this.heartbeat) {
+          clearInterval(this.heartbeat)
+          this.heartbeat = null
+        }
+        if (this.wss === wss) this.wss = null
+        try {
+          wss.close()
+        } catch (closeErr) {
+          swallow(closeErr, 'calls.gateway_wss_cleanup', {})
+        }
+        if (this.http === server) this.http = null
+        try {
+          server.close()
+        } catch (closeErr) {
+          swallow(closeErr, 'calls.gateway_http_cleanup', {})
+        }
+        reject(err)
+      }
+      server.once('error', onError)
+      server.listen(this.port, this.host, () => {
+        server.off('error', onError)
         // The ACTUAL bound port, not the configured one. With `port: 0` the OS
         // picks a free port, and resolving with the configured value hands the
         // caller a URL nothing is listening on.
-        const address = this.http!.address()
+        const address = server.address()
         const bound = typeof address === 'object' && address ? address.port : this.port
-        log.info(`voice gateway listening on http://${this.host}:${bound}`)
+        const proto = this.opts.tls ? 'https' : 'http'
+        log.info(`voice gateway listening on ${proto}://${this.host}:${bound}`)
         logEvent('calls', 'gateway_started', { port: bound })
         resolve({ port: bound })
       })
@@ -675,8 +781,8 @@ export class CallGatewayServer {
     pending.used = true
     this.pairings.delete(code)
     const deviceId = `dev_${randomUUID().slice(0, 12)}`
-    const token = randomUUID() + randomUUID()
-    this.devices.set(deviceId, { deviceId, token: this.hash(token), label: pending.deviceLabel })
+    const token = randomBytes(32).toString('base64url')
+    this.devices.set(deviceId, { deviceId, token: this.hashTokenSalted(token), label: pending.deviceLabel })
     // A pairing that lives only in this process is a pairing that ends at the
     // next restart: the phone's credential silently stops working and the owner
     // has to scan the QR again. The HASH is what is persisted, so the file on
@@ -743,6 +849,7 @@ export class CallGatewayServer {
    * this store exists to prevent.
    */
   private persistDevices(): void {
+    const tmp = `${this.deviceStorePath}.${process.pid}.${randomUUID()}.tmp`
     try {
       mkdirSync(dirname(this.deviceStorePath), { recursive: true })
       const payload = JSON.stringify(
@@ -750,26 +857,54 @@ export class CallGatewayServer {
         null,
         2
       )
-      const tmp = `${this.deviceStorePath}.tmp`
-      writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 })
+      const fd = openSync(tmp, 'w', 0o600)
+      try {
+        writeSync(fd, payload, undefined, 'utf8')
+        fsyncSync(fd)
+      } finally {
+        closeSync(fd)
+      }
       renameSync(tmp, this.deviceStorePath)
     } catch (err) {
+      try {
+        if (existsSync(tmp)) unlinkSync(tmp)
+      } catch (unlinkErr) {
+        swallow(unlinkErr, 'calls.gateway_tmp_unlink', {})
+      }
       // Pairing still succeeded in memory; losing the file only costs a re-pair
       // after a restart, which is far better than failing the pairing outright.
       log.warn('could not persist the paired-device store:', (err as Error).message)
     }
   }
 
-  private hash(token: string): string {
+  /** Salted per-device HMAC-SHA256 credential hash (`v2:<saltHex>:<macHex>`). */
+  private hashTokenSalted(token: string, saltHex = randomBytes(16).toString('hex')): string {
+    const mac = createHmac('sha256', Buffer.from(saltHex, 'hex')).update(token).digest('hex')
+    return `v2:${saltHex}:${mac}`
+  }
+
+  private hashLegacy(token: string): string {
     return createHash('sha256').update(token).digest('hex')
   }
 
   /** Constant-time compare so a wrong token cannot be narrowed byte by byte. */
   private authMatches(deviceId: string, token: string): boolean {
     const device = this.devices.get(deviceId)
-    if (!device) return false
-    const a = Buffer.from(device.token)
-    const b = Buffer.from(this.hash(token))
+    if (!device || !token) return false
+    const stored = device.token
+    if (stored.startsWith('v2:')) {
+      const parts = stored.split(':')
+      const saltHex = parts[1]
+      const expectedHex = parts[2]
+      if (!saltHex || !expectedHex) return false
+      const actualHex = createHmac('sha256', Buffer.from(saltHex, 'hex')).update(token).digest('hex')
+      const a = Buffer.from(expectedHex, 'utf8')
+      const b = Buffer.from(actualHex, 'utf8')
+      return a.length === b.length && timingSafeEqual(a, b)
+    }
+    // Backwards compatibility for legacy unsalted SHA-256 device store entries.
+    const a = Buffer.from(stored, 'utf8')
+    const b = Buffer.from(this.hashLegacy(token), 'utf8')
     return a.length === b.length && timingSafeEqual(a, b)
   }
 
@@ -801,7 +936,7 @@ export class CallGatewayServer {
   // ── HTTP ──────────────────────────────────────────────────────────────────
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
+    const url = parseRequestUrl(req.url)
     const path = url.pathname
     const method = req.method ?? 'GET'
 
@@ -814,9 +949,9 @@ export class CallGatewayServer {
       return
     }
 
-    // ── unauthenticated: pairing only (rate-limited per remote IP) ──
+    // ── unauthenticated: pairing only (rate-limited per normalized remote IP) ──
     if (method === 'POST' && path === '/v1/devices/pair') {
-      const ip = req.socket.remoteAddress ?? 'unknown'
+      const ip = normalizeRemoteIp(req.socket.remoteAddress)
       if (!this.pairLimiter.check(`pair:${ip}`, 10, 60_000)) {
         return this.json(res, 429, { error: 'rate_limited' })
       }
@@ -856,8 +991,8 @@ export class CallGatewayServer {
     // access immediately AND its live sockets are closed, so a phone that is
     // currently streaming call state stops receiving it at once.
     const revoke = /^\/v1\/devices\/([^/]+)$/.exec(path)
-    if (revoke && method === 'DELETE') {
-      const target = revoke[1]!
+    if (revoke && method === 'DELETE' && revoke[1]) {
+      const target = revoke[1]
       // A device may always revoke ITSELF; revoking another requires the owner,
       // which in this single-user build is the same credential.
       if (target !== deviceId && !this.opts.isOwner) {
@@ -892,8 +1027,8 @@ export class CallGatewayServer {
     }
 
     const agents = /^\/v1\/workspaces\/([^/]+)\/agents$/.exec(path)
-    if (method === 'GET' && agents) {
-      const ws = agents[1]!
+    if (method === 'GET' && agents && agents[1]) {
+      const ws = agents[1]
       if (!isWorkspaceId(ws)) return this.json(res, 404, { error: 'unknown_workspace' })
       return this.json(res, 200, { agents: this.opts.directory.listAgents(ws) })
     }
@@ -903,8 +1038,8 @@ export class CallGatewayServer {
     }
 
     const callMatch = /^\/v1\/calls\/([^/]+)(\/[a-z]+)?$/.exec(path)
-    if (callMatch) {
-      const callId = callMatch[1]!
+    if (callMatch && callMatch[1]) {
+      const callId = callMatch[1]
       const action = callMatch[2]?.slice(1)
       const call = this.opts.repo.getCall(callId)
       // A call that does not exist is 404, not 403 — and a call belonging to a
@@ -1066,15 +1201,13 @@ export class CallGatewayServer {
   // ── WebSocket ─────────────────────────────────────────────────────────────
 
   private onSocket(socket: WebSocket, req: IncomingMessage): void {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
-    // Prefer standard request headers over query parameters so credentials stay
-    // out of URL logs; keep query fallback for backward compatibility with older
-    // mobile builds.
-    const headerDevice = this.header(req, 'x-codexa-device').trim()
-    const headerToken = this.header(req, 'authorization').replace(/^Bearer\s+/i, '').trim()
-    const deviceId = headerDevice || (url.searchParams.get('deviceId') ?? '').trim()
-    const token = headerToken || (url.searchParams.get('token') ?? '').trim()
-    if (!this.authMatches(deviceId, token)) {
+    // Parse with fixed dummy base so a malformed Host header can never crash the upgrade handler.
+    parseRequestUrl(req.url)
+    // Authenticate strictly via request headers — never accept long-lived bearer
+    // credentials in URL query strings where proxies/logs can expose them.
+    const deviceId = this.header(req, 'x-codexa-device').trim()
+    const token = this.header(req, 'authorization').replace(/^Bearer\s+/i, '').trim()
+    if (!deviceId || !token || !this.authMatches(deviceId, token)) {
       socket.close(4001, 'unauthorized')
       return
     }
@@ -1139,21 +1272,34 @@ export class CallGatewayServer {
           // honestly, so the buffer is discarded and a fresh SNAPSHOT is sent
           // instead: a silent hole in a call's history is worse than a full
           // resync the device can see it took.
-          const oldest = this.replayBuffer.length ? this.replayBuffer[0]!.seq : 0
+          const oldest = this.replayBuffer[0]?.seq ?? 0
           if (since > 0 && since + 1 < oldest) {
             this.send(socket, { type: 'snapshot', reason: 'cursor_expired', calls: this.visibleCalls() })
             return
           }
+          let lastDelivered = since
+          let failed = false
           for (const frame of this.replayBuffer) {
             if (frame.seq <= since) continue
             if (!this.deviceMaySeeWorkspace(frame.workspace)) continue
-            socket.send(frame.payload)
+            if (socket.readyState !== socket.OPEN) {
+              failed = true
+              break
+            }
+            const ok = safeSend((data) => socket.send(data), frame.payload)
+            if (!ok) {
+              failed = true
+              break
+            }
+            lastDelivered = frame.seq
           }
-          this.cursors.set(deviceId, this.seq)
-          this.send(socket, { type: 'resumed', since, now: this.seq })
+          this.cursors.set(deviceId, failed ? lastDelivered : this.seq)
+          if (!failed) {
+            this.send(socket, { type: 'resumed', since, now: this.seq })
+          }
         }
-      } catch {
-        /* a malformed frame is ignored, never fatal to the socket */
+      } catch (err) {
+        swallow(err, 'calls.gateway_malformed_ws_frame', { deviceId }, 'debug')
       }
     })
     socket.on('close', () => {
@@ -1259,8 +1405,11 @@ export class CallGatewayServer {
   }
 
   private json(res: ServerResponse, status: number, body: unknown): void {
+    if (res.writableEnded) return
     const payload = JSON.stringify(body)
-    res.writeHead(status, { ...this.responseHeaders(), 'content-length': Buffer.byteLength(payload) })
+    if (!res.headersSent) {
+      res.writeHead(status, { ...this.responseHeaders(), 'content-length': Buffer.byteLength(payload) })
+    }
     res.end(payload)
   }
 
@@ -1275,17 +1424,22 @@ export class CallGatewayServer {
     for await (const chunk of req) {
       const buf = chunk as Buffer
       size += buf.length
-      // This server binds 0.0.0.0 by default, so an unbounded body is a remote
-      // memory-exhaustion knob rather than a local concern. Reject at the cap.
       if (size > MAX_BODY_BYTES) return null
       chunks.push(buf)
     }
     const raw = Buffer.concat(chunks).toString('utf8')
     if (!raw) return {}
     try {
-      const parsed = JSON.parse(raw)
-      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {}
-    } catch {
+      const parsed: unknown = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+      const clean: Record<string, unknown> = Object.create(null) as Record<string, unknown>
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+        clean[k] = v
+      }
+      return clean
+    } catch (err) {
+      swallow(err, 'calls.gateway_invalid_json_body', {}, 'debug')
       return {}
     }
   }

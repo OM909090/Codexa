@@ -14,8 +14,11 @@ import { useContinuousListen } from '../main/hooks/useContinuousListen'
 import { createPushToTalkCapture, type PushToTalkCapture } from '../main/audio/pushToTalk'
 import { captureFailureMessage } from '../main/audio/captureError'
 import { logClientError } from '../clientLog'
+import { safeGetItem, safeGetNumber, safeSetItem } from '../main/lib/safeStorage'
 import { playEarcon } from './earcons'
 import './island.css'
+
+const WAVE_BAR_IDS = ['bar-0', 'bar-1', 'bar-2', 'bar-3'] as const
 
 const STATE_COLOR: Record<IslandStatus, string> = {
   idle: '#64748b',
@@ -51,20 +54,11 @@ const VOICE_LABEL: Record<VoiceStatus, string> = {
 const DEFAULT_STATE: IslandState = { status: 'idle', mode: 'compact', accent: '#ededf0' }
 
 function readIslandStorage(key: string): string | null {
-  try {
-    return localStorage.getItem(key)
-  } catch (err) {
-    swallow(err, 'ui.island_storage_read')
-    return null
-  }
+  return safeGetItem(key)
 }
 
 function writeIslandStorage(key: string, value: string): void {
-  try {
-    localStorage.setItem(key, value)
-  } catch (err) {
-    swallow(err, 'ui.island_storage_write')
-  }
+  safeSetItem(key, value)
 }
 
 export function IslandView() {
@@ -93,8 +87,8 @@ export function IslandView() {
   const [maxSegmentMs, setMaxSegmentMs] = useState(15000)
   /** VAD sensitivity multiplier (settings `voice.micSensitivity`, default 1). */
   const [micSensitivity, setMicSensitivity] = useState(() => {
-    const raw = Number(readIslandStorage('cdx.island.micSensitivity'))
-    return Number.isFinite(raw) && raw >= 0.5 && raw <= 2 ? raw : 1
+    const raw = safeGetNumber('cdx.island.micSensitivity', 1)
+    return raw >= 0.5 && raw <= 2 ? raw : 1
   })
   /** Live mic level (RMS normalised 0–1) for the meter; 0 when the mic is cold. */
   const [micLevel, setMicLevel] = useState(0)
@@ -111,28 +105,19 @@ export function IslandView() {
    *  there is no volume in VoiceSettings, and the gain lives in this window's
    *  AudioContext, so it only ever affects replies played on the island. */
   const [volume, setVolume] = useState(() => {
-    try {
-      const raw = Number(localStorage.getItem('cdx.island.volume'))
-      return Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 1
-    } catch {
-      return 1
-    }
+    const raw = safeGetNumber('cdx.island.volume', 1)
+    return Math.min(1, Math.max(0, raw))
   })
-  const [muted, setMuted] = useState(() => {
-    try {
-      return localStorage.getItem('cdx.island.muted') === '1'
-    } catch {
-      return false
-    }
-  })
+  const [muted, setMuted] = useState(() => safeGetItem('cdx.island.muted') === '1')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [transcriptOpen, setTranscriptOpen] = useState(false)
   const [copied, setCopied] = useState(false)
+  const turnIdRef = useRef(0)
   /** Labelled transcript turns. The engine only ever broadcasts the OWNER's
    *  words as `voice.transcript` — the assistant's reply text is never sent
    *  to the island — so Codexa turns record the spoken reply as an event
    *  ("Speaking…" while live, "(reply spoken)" after), never invented text. */
-  const [turns, setTurns] = useState<Array<{ speaker: 'You' | 'Codexa'; text: string; live?: boolean }>>([])
+  const [turns, setTurns] = useState<Array<{ id: number; speaker: 'You' | 'Codexa'; text: string; live?: boolean }>>([])
   /** Theme preference, for the island window (it stayed dark after the theme
    *  batch because nothing applied `dataset.theme` here). */
   const [themePref, setThemePref] = useState<ThemePreference>('dark')
@@ -164,12 +149,8 @@ export function IslandView() {
 
   // Persist island-local volume/mute.
   useEffect(() => {
-    try {
-      localStorage.setItem('cdx.island.volume', String(volume))
-      localStorage.setItem('cdx.island.muted', muted ? '1' : '0')
-    } catch {
-      // Storage unavailable: volume still applies this session.
-    }
+    safeSetItem('cdx.island.volume', String(volume))
+    safeSetItem('cdx.island.muted', muted ? '1' : '0')
   }, [volume, muted])
 
   const capture = useCallback((): PushToTalkCapture => {
@@ -209,8 +190,8 @@ export function IslandView() {
       const last = prev[prev.length - 1]
       const next =
         last && last.speaker === 'You' && last.live
-          ? [...prev.slice(0, -1), { speaker: 'You' as const, text, live: true }]
-          : [...prev, { speaker: 'You' as const, text, live: true }]
+          ? [...prev.slice(0, -1), { id: last.id, speaker: 'You' as const, text, live: true }]
+          : [...prev, { id: ++turnIdRef.current, speaker: 'You' as const, text, live: true }]
       return next.length > 50 ? next.slice(-50) : next
     })
   }, [])
@@ -232,7 +213,7 @@ export function IslandView() {
         const closed = prevTurns.map((t) => (t.live ? { ...t, live: false } : t))
         const last = closed[closed.length - 1]
         if (last && last.speaker === 'Codexa' && last.live) return closed
-        const next = [...closed, { speaker: 'Codexa' as const, text: 'Speaking…', live: true }]
+        const next = [...closed, { id: ++turnIdRef.current, speaker: 'Codexa' as const, text: 'Speaking…', live: true }]
         return next.length > 50 ? next.slice(-50) : next
       })
     } else if (prev === 'speaking' && voice.status !== 'speaking') {
@@ -296,7 +277,7 @@ export function IslandView() {
     return () => {
       for (const unsub of subs) unsub()
     }
-  }, [])
+  }, [recordTranscript])
 
   // ── Drive mic capture off the backend voice state machine ──────────────────
   // Capture when THIS island owns the turn (its own mic toggle is on) OR when
@@ -331,19 +312,31 @@ export function IslandView() {
     Boolean(voice.island) &&
     (voice.status === 'listening' || voice.status === 'speaking')
   const sendSegment = useCallback((base64: string) => {
-    if (hasBridge) void codexa.sendVoiceAudio(base64)
+    if (hasBridge) {
+      void codexa.sendVoiceAudio(base64).catch((err) => logClientError('voice.capture', 'sendVoiceAudio failed', err))
+    }
   }, [])
   const sendInterim = useCallback((base64: string) => {
-    if (hasBridge) void codexa.sendVoiceInterim(base64)
+    if (hasBridge) {
+      void codexa.sendVoiceInterim(base64).catch((err) => logClientError('voice.capture', 'sendVoiceInterim failed', err))
+    }
   }, [])
   // The owner started / stopped talking. Sent before any transcription, so the
   // engine can hold a reply that is still being generated (never talking over
   // them) and stop its voice at once when they cut in during playback.
   const onSpeechStart = useCallback((duringPlayback: boolean) => {
-    if (hasBridge) void codexa.voiceActivity({ phase: 'start', duringPlayback })
+    if (hasBridge) {
+      void codexa
+        .voiceActivity({ phase: 'start', duringPlayback })
+        .catch((err) => logClientError('voice.capture', 'voiceActivity start failed', err))
+    }
   }, [])
   const onSpeechEnd = useCallback((kept: boolean) => {
-    if (hasBridge) void codexa.voiceActivity({ phase: 'end', kept })
+    if (hasBridge) {
+      void codexa
+        .voiceActivity({ phase: 'end', kept })
+        .catch((err) => logClientError('voice.capture', 'voiceActivity end failed', err))
+    }
   }, [])
   // Continuous capture failing used to be invisible: the engine had already been
   // put into continuous listening, so the pill said "Listening…" while no
@@ -457,7 +450,9 @@ export function IslandView() {
   }, [turns])
 
   const restoreWindow = useCallback(() => {
-    if (hasBridge) void codexa.windowControl('restore')
+    if (hasBridge) {
+      void codexa.windowControl('restore').catch((err) => logClientError('island.window', 'restore window failed', err))
+    }
   }, [])
 
   // Mic-error Retry: rebuild continuous capture (via restartKey) or restart
@@ -467,7 +462,7 @@ export function IslandView() {
     if (continuousActive) {
       setMicRetryKey((k) => k + 1)
     } else {
-      void startRecording()
+      void startRecording().catch((err) => logClientError('voice.capture', 'retryMic startRecording failed', err))
     }
   }, [continuousActive, startRecording])
 
@@ -476,7 +471,9 @@ export function IslandView() {
   // re-opens the mic for the user to repeat the request.
   const retryPlayback = useCallback(() => {
     setPlaybackError(null)
-    if (hasBridge) void codexa.voiceControl('start')
+    if (hasBridge) {
+      void codexa.voiceControl('start').catch((err) => logClientError('voice.capture', 'retryPlayback voiceControl failed', err))
+    }
   }, [])
 
   const copyTranscript = useCallback(async () => {
@@ -484,19 +481,31 @@ export function IslandView() {
       .map((t) => `${t.speaker}: ${t.live && t.speaker === 'Codexa' ? '(speaking…)' : t.text}`)
       .join('\n')
     if (!text) return
-    try {
-      await navigator.clipboard.writeText(text)
-    } catch {
-      // Clipboard API unavailable (permissions): fall back to a textarea.
-      const ta = document.createElement('textarea')
-      ta.value = text
-      document.body.appendChild(ta)
-      ta.select()
-      document.execCommand('copy')
-      ta.remove()
+    let ok = false
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text)
+        ok = true
+      } catch (err) {
+        logClientError('island.clipboard', 'clipboard writeText failed', err)
+      }
     }
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 1500)
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        document.body.appendChild(ta)
+        ta.select()
+        ok = document.execCommand('copy')
+        ta.remove()
+      } catch (err) {
+        logClientError('island.clipboard', 'fallback copy failed', err)
+      }
+    }
+    if (ok) {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1500)
+    }
   }, [turns])
 
   // Hidden mode used to render nothing while idle, so the island window was
@@ -570,12 +579,12 @@ export function IslandView() {
     if (capturing) {
       setActive(false)
       captureRef.current?.abort()
-      void codexa.voiceControl('stop')
+      void codexa.voiceControl('stop').catch((err) => logClientError('voice.capture', 'voiceControl stop failed', err))
     } else {
       // The island's `voiceControl('start')` enters hands-free continuous live
       // mode directly; avoid flipping push-to-talk `active` on first so the two
       // capture paths never race over the microphone.
-      void codexa.voiceControl('start')
+      void codexa.voiceControl('start').catch((err) => logClientError('voice.capture', 'voiceControl start failed', err))
     }
   }
 
@@ -585,7 +594,7 @@ export function IslandView() {
     if (!hasBridge) return
     setActive(false)
     captureRef.current?.abort()
-    void codexa.voiceControl('bargein')
+    void codexa.voiceControl('bargein').catch((err) => logClientError('voice.capture', 'voiceControl bargein failed', err))
   }
 
   const toggleSettings = () => {
@@ -622,8 +631,8 @@ export function IslandView() {
           )}
 
           <div className="island-wave" aria-hidden>
-            {Array.from({ length: 4 }).map((_, i) => (
-              <span key={i} className="island-bar" style={{ animationDelay: `${i * 0.12}s` }} />
+            {WAVE_BAR_IDS.map((barId, i) => (
+              <span key={barId} className="island-bar" style={{ animationDelay: `${i * 0.12}s` }} />
             ))}
           </div>
 
@@ -821,7 +830,11 @@ export function IslandView() {
               transition={reduceMotion ? { duration: 0 } : { duration: 0.25, ease: [0.34, 1.56, 0.64, 1] }}
             >
               <div className="island-panel__actions">
-                <button type="button" className="island-panel__btn" onClick={() => void copyTranscript()}>
+                <button
+                  type="button"
+                  className="island-panel__btn"
+                  onClick={() => void copyTranscript().catch((err) => logClientError('island.clipboard', 'copyTranscript failed', err))}
+                >
                   {copied ? <Check size={12} /> : <Copy size={12} />}
                   {copied ? 'Copied' : 'Copy transcript'}
                 </button>
@@ -836,8 +849,8 @@ export function IslandView() {
                 </button>
               </div>
               <div className="island-panel-body" ref={transcriptRef} aria-live="polite">
-                {turns.map((turn, i) => (
-                  <div key={i} className={`island-turn island-turn--${turn.speaker.toLowerCase()}`}>
+                {turns.map((turn) => (
+                  <div key={turn.id} className={`island-turn island-turn--${turn.speaker.toLowerCase()}`}>
                     <span className="island-turn__who">{turn.speaker}</span>
                     <span className={turn.live ? 'island-turn__live' : undefined}>{turn.text}</span>
                   </div>

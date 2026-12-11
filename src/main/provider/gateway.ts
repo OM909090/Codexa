@@ -220,9 +220,24 @@ function isScalar(v: unknown): boolean {
  * inside the merged result are handled by the recursive {@link sanitizeNode}
  * pass that calls this.
  */
-function flattenUnion(src: Record<string, unknown>): Record<string, unknown> {
+const MAX_UNION_DEPTH = 16
+
+export function flattenUnion(
+  src: Record<string, unknown>,
+  depth = 0,
+  visited: WeakSet<object> = new WeakSet()
+): Record<string, unknown> {
   const union = src.allOf ?? src.anyOf ?? src.oneOf
   if (!Array.isArray(union) || union.length === 0) return src
+  if (depth >= MAX_UNION_DEPTH || visited.has(src)) {
+    const stripped: Record<string, unknown> = {}
+    for (const k of Object.keys(src)) {
+      if (k === 'allOf' || k === 'anyOf' || k === 'oneOf') continue
+      stripped[k] = src[k]
+    }
+    return stripped
+  }
+  visited.add(src)
   // Resolve each branch FIRST: a branch may itself be a union (real drivers nest
   // `anyOf:[ {oneOf:[…]}, {type:'null'} ]` for an optional discriminated value),
   // so flatten it so its object shape surfaces instead of being dropped as a
@@ -231,8 +246,9 @@ function flattenUnion(src: Record<string, unknown>): Record<string, unknown> {
   // real object shape.
   const branches = union
     .filter(isPlainObject)
-    .map((b) => flattenUnion(b))
+    .map((b) => flattenUnion(b, depth + 1, visited))
     .filter((b) => b.type !== 'null')
+  visited.delete(src)
 
   const merged: Record<string, unknown> = {}
   for (const k of Object.keys(src)) {
@@ -268,7 +284,7 @@ function flattenUnion(src: Record<string, unknown>): Record<string, unknown> {
           for (const [pk, pv] of Object.entries(b.properties)) {
             if (isPlainObject(pv) && 'const' in pv) {
               const set = constByProp.get(pk) ?? new Set<unknown>()
-              set.add((pv as Record<string, unknown>).const)
+              set.add(pv.const)
               constByProp.set(pk, set)
             }
             if (!(pk in props)) props[pk] = pv // first branch wins on a key collision
@@ -287,7 +303,7 @@ function flattenUnion(src: Record<string, unknown>): Record<string, unknown> {
       // the model sees ALL legal discriminants, not just the first branch's.
       for (const [pk, vals] of constByProp) {
         if (vals.size > 1 && isPlainObject(props[pk])) {
-          const p = { ...(props[pk] as Record<string, unknown>) }
+          const p: Record<string, unknown> = { ...props[pk] }
           delete p.const
           p.enum = [...vals]
           props[pk] = p

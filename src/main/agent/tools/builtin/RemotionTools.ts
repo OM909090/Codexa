@@ -1,6 +1,6 @@
 import type { Tool } from '../../types'
 import type { ToolResult } from '../../../contracts'
-import { RemotionEngine, REMOTION_MCP_WORKSPACES } from '../../../remotion/RemotionEngine'
+import { REMOTION_MCP_WORKSPACES, type RemotionEngine } from '../../../remotion/RemotionEngine'
 
 /**
  * Lifecycle tools for the Remotion video engine (opt-in via

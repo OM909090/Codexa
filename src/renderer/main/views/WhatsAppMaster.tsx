@@ -4,6 +4,8 @@ import type { ChatAttachment, SessionMessage, WaArchiveQuery } from '@shared/ipc
 import { WA_MASTER_CONVERSATION_ID, type WaArchiveHit, type WaInstruction, type WaMasterSnapshot, type WaRelay, type WaWorker, type WaWorkerDetail, type WaWorkerTask } from '@shared/waMaster'
 import { buildRestored, type TimelineTask } from '../lib/restoreTimeline'
 import { codexa, hasBridge } from '../lib/api'
+import { confirmDialog } from '../lib/confirmDialog'
+import { swallow } from '@shared/swallow'
 import { pushToast } from '../components/Toast'
 import { MessageList } from '../components/MessageList'
 import { Composer } from '../components/Composer'
@@ -38,6 +40,12 @@ const FILTERS: ReadonlyArray<{ id: WorkerFilter; label: string }> = [
 ]
 
 const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+const fireWa = (p: Promise<unknown>, tag: string): void => {
+  void p.catch((err) => {
+    swallow(err, tag)
+    pushToast(errText(err), 'error')
+  })
+}
 
 function Pill({ tone, children }: { tone: Tone; children: ReactNode }) {
   return <span className={`cdx-wam__pill cdx-wam__pill--${tone}`}>{children}</span>
@@ -101,7 +109,7 @@ function WorkerDetail({ worker, version, onChanged }: { worker: WaWorker; versio
   }, [worker.jid])
 
   useEffect(() => {
-    void load()
+    fireWa(load(), 'ui.wa_master_worker_load_failed')
   }, [load, version])
 
   const act = async (label: string, fn: () => Promise<unknown>): Promise<void> => {
@@ -139,7 +147,7 @@ function WorkerDetail({ worker, version, onChanged }: { worker: WaWorker; versio
           type="button"
           className="cdx-wam__btn"
           disabled={busy !== null}
-          onClick={() => void act(w.paused ? 'resume' : 'pause', () => codexa.whatsappMasterControl(w.jid, w.paused ? 'resume' : 'pause'))}
+          onClick={() => fireWa(act(w.paused ? 'resume' : 'pause', () => codexa.whatsappMasterControl(w.jid, w.paused ? 'resume' : 'pause')), 'ui.wa_master_pause_failed')}
         >
           {w.paused ? <Play size={13} /> : <Pause size={13} />} {w.paused ? 'Resume replies' : 'Pause replies'}
         </button>
@@ -148,8 +156,17 @@ function WorkerDetail({ worker, version, onChanged }: { worker: WaWorker; versio
           className="cdx-wam__btn"
           disabled={busy !== null}
           onClick={() => {
-            if (!window.confirm(`Restart ${w.displayName || 'this worker'}? Its current turn stops and its conversation session resets. The archive and memory are kept.`)) return
-            void act('restart', () => codexa.whatsappMasterControl(w.jid, 'restart'))
+            fireWa(
+              (async () => {
+                const ok = await confirmDialog(
+                  `Restart ${w.displayName || 'this worker'}? Its current turn stops and its conversation session resets. The archive and memory are kept.`,
+                  { title: 'Restart worker?', confirmLabel: 'Restart' }
+                )
+                if (!ok) return
+                await act('restart', () => codexa.whatsappMasterControl(w.jid, 'restart'))
+              })(),
+              'ui.wa_master_restart_failed'
+            )
           }}
         >
           <RotateCw size={13} /> Safe restart
@@ -191,7 +208,7 @@ function WorkerDetail({ worker, version, onChanged }: { worker: WaWorker; versio
                 className="cdx-wam__icon"
                 aria-label="Retire this instruction"
                 disabled={busy !== null}
-                onClick={() => void act('revoke', () => codexa.whatsappMasterRevoke(r.id))}
+                onClick={() => fireWa(act('revoke', () => codexa.whatsappMasterRevoke(r.id)), 'ui.wa_master_revoke_failed')}
               >
                 <X size={12} />
               </button>
@@ -204,10 +221,13 @@ function WorkerDetail({ worker, version, onChanged }: { worker: WaWorker; versio
             e.preventDefault()
             const text = instruction.trim()
             if (!text) return
-            void act('instruct', async () => {
-              await codexa.whatsappMasterInstruct('worker', w.jid, text)
-              setInstruction('')
-            })
+            fireWa(
+              act('instruct', async () => {
+                await codexa.whatsappMasterInstruct('worker', w.jid, text)
+                setInstruction('')
+              }),
+              'ui.wa_master_instruct_failed'
+            )
           }}
         >
           <input
@@ -232,10 +252,13 @@ function WorkerDetail({ worker, version, onChanged }: { worker: WaWorker; versio
             e.preventDefault()
             const text = task.trim()
             if (!text) return
-            void act('assign', async () => {
-              await codexa.whatsappMasterAssign(w.jid, text, 'normal')
-              setTask('')
-            })
+            fireWa(
+              act('assign', async () => {
+                await codexa.whatsappMasterAssign(w.jid, text, 'normal')
+                setTask('')
+              }),
+              'ui.wa_master_assign_failed'
+            )
           }}
         >
           <textarea
@@ -262,7 +285,7 @@ function WorkerDetail({ worker, version, onChanged }: { worker: WaWorker; versio
                   className="cdx-wam__icon"
                   aria-label="Cancel this task"
                   disabled={busy !== null}
-                  onClick={() => void act('cancel', () => codexa.whatsappMasterCancelTask(t.id))}
+                  onClick={() => fireWa(act('cancel', () => codexa.whatsappMasterCancelTask(t.id)), 'ui.wa_master_cancel_failed')}
                 >
                   <Ban size={12} />
                 </button>
@@ -347,7 +370,7 @@ function ArchivePanel() {
 
   return (
     <div className="cdx-wam__archive">
-      <form className="cdx-wam__grid-form" onSubmit={(e) => void run(e)}>
+      <form className="cdx-wam__grid-form" onSubmit={(e) => fireWa(run(e), 'ui.wa_master_archive_failed')}>
         <input className="cdx-wam__input" value={q} placeholder="Search every chat: words, a name, a file…" onChange={(e) => setQ(e.target.value)} />
         <select className="cdx-wam__input" value={author} onChange={(e) => setAuthor(e.target.value as typeof author)} aria-label="Author">
           <option value="">Anyone</option>
@@ -591,7 +614,7 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
 
   // Load sessions on mount
   useEffect(() => {
-    void refreshSessions()
+    fireWa(refreshSessions(), 'ui.wa_master_sessions_load_failed')
   }, [refreshSessions])
 
   // Persist active session selection and load its stored messages whenever it changes
@@ -676,7 +699,7 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
 
   const streamRef = useStickToBottom(displayTasks, activeSessionId)
   const handleOpenFile = useCallback((p: string) => {
-    if (hasBridge) void codexa.openWorkspaceFile('whatsapp', p)
+    if (hasBridge) fireWa(codexa.openWorkspaceFile('whatsapp', p), 'ui.wa_master_open_file_failed')
   }, [])
   const workers = useMemo(() => filterWorkers(snapshot?.workers ?? [], query, filter), [snapshot, query, filter])
   const selectedWorker = snapshot?.workers.find((w) => w.jid === selected) ?? null
@@ -688,7 +711,7 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
   useEffect(() => {
     const isRunning = runningMaster !== undefined
     if (wasRunningRef.current && !isRunning) {
-      void refreshSessions()
+      fireWa(refreshSessions(), 'ui.wa_master_sessions_refresh_failed')
     }
     wasRunningRef.current = isRunning
   }, [runningMaster, refreshSessions])
@@ -710,7 +733,11 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
 
   const handleDeleteSession = async (session: WaMasterSessionItem): Promise<void> => {
     if (!hasBridge || sessionBusy || typeof masterBridge.whatsappMasterSessionDelete !== 'function') return
-    if (!window.confirm(`Delete session "${session.title || 'New chat'}"?`)) return
+    const confirmed = await confirmDialog(`Delete session "${session.title || 'New chat'}"?`, {
+      title: 'Delete session?',
+      confirmLabel: 'Delete'
+    })
+    if (!confirmed) return
     setSessionBusy(true)
     try {
       const res = await masterBridge.whatsappMasterSessionDelete(session.id)
@@ -747,8 +774,8 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
         if (sid && sid !== activeSessionId) {
           setActiveSessionId(sid)
         }
-        void refreshSessions(sid ?? activeSessionId)
-        void refresh()
+        fireWa(refreshSessions(sid ?? activeSessionId), 'ui.wa_master_sessions_refresh_failed')
+        fireWa(refresh(), 'ui.wa_master_refresh_failed')
       })
       .catch((err) => pushToast(errText(err), 'error'))
   }
@@ -821,13 +848,13 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
           <div className="cdx-wam__detail-body">
             {tab === 'worker' ? (
               selectedWorker ? (
-                <WorkerDetail worker={selectedWorker} version={snapshot} onChanged={() => void refresh()} />
+                <WorkerDetail worker={selectedWorker} version={snapshot} onChanged={() => fireWa(refresh(), 'ui.wa_master_refresh_failed')} />
               ) : (
                 <p className="cdx-wam__muted">Pick a chat on the left. Each chat has one persistent worker that keeps its history and memory.</p>
               )
             ) : null}
             {tab === 'archive' ? <ArchivePanel /> : null}
-            {tab === 'standing' ? <StandingPanel instructions={snapshot?.globalInstructions ?? []} onChanged={() => void refresh()} /> : null}
+            {tab === 'standing' ? <StandingPanel instructions={snapshot?.globalInstructions ?? []} onChanged={() => fireWa(refresh(), 'ui.wa_master_refresh_failed')} /> : null}
             {tab === 'activity' ? <EventList events={snapshot?.events ?? []} limit={80} /> : null}
           </div>
         </section>
@@ -876,7 +903,7 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
                             title="Delete session"
                             onClick={(e) => {
                               e.stopPropagation()
-                              void handleDeleteSession(s)
+                              fireWa(handleDeleteSession(s), 'ui.wa_master_delete_session_failed')
                             }}
                           >
                             <X size={11} />
@@ -892,7 +919,7 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
                   type="button"
                   className="cdx-wam__session-new"
                   disabled={sessionBusy}
-                  onClick={() => void handleCreateSession()}
+                  onClick={() => fireWa(handleCreateSession(), 'ui.wa_master_create_session_failed')}
                   title="New master session"
                   aria-label="New master session"
                 >
@@ -904,7 +931,7 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
 
           {hasNotices && (
             <div className="cdx-wam__console-notices">
-              <ApprovalsPanel snapshot={snapshot} onChanged={() => void refresh()} />
+              <ApprovalsPanel snapshot={snapshot} onChanged={() => fireWa(refresh(), 'ui.wa_master_refresh_failed')} />
               <RelaysPanel relays={snapshot?.relays ?? []} />
             </div>
           )}

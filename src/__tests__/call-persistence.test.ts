@@ -51,6 +51,11 @@ function openDb(): DatabaseService {
   db.exec(ddl('calls'))
   db.exec(ddl('call_events'))
   db.exec(ddl('call_transcripts'))
+  // Seed the fixture device referenced by `call()` so the v44 FK
+  // `calls.device_id REFERENCES call_devices(device_id)` is satisfied.
+  db.exec(
+    `INSERT INTO call_devices (device_id, label, platform, created_at) VALUES ('dev_1', 'Test Phone', 'android', 1)`
+  )
   return { raw: db } as unknown as DatabaseService
 }
 

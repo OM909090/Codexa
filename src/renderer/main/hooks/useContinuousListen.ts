@@ -453,6 +453,14 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
       // previous attempt left on screen.
       fail(null)
     })().catch((err) => {
+      recorder?.dispose()
+      recorder = null
+      audioCtx?.close().catch((closeErr) => logClientError('voice.capture', 'capture AudioContext close failed', closeErr))
+      audioCtx = null
+      analyser = null
+      sampleBuf = null
+      stream?.getTracks().forEach((t) => t.stop())
+      stream = null
       logClientError('voice.capture', 'island capture failed to start', err)
       fail('Microphone capture failed')
     })

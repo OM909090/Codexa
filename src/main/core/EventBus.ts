@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { createLogger } from '@shared/logger'
+import { reportError } from './ErrorReporter'
 import type { IEventBus } from '../contracts'
 
 const log = createLogger('eventbus')
@@ -33,10 +34,32 @@ export class EventBus implements IEventBus {
     // Snapshot the listeners so an `off()` called from inside a handler can't
     // mutate the set mid-iteration, and wrap each in try/catch so one throwing
     // subscriber can't stop the rest from receiving the event.
-    const listeners = this.emitter.listeners(event) as Array<(...a: unknown[]) => void>
+    const listeners = this.emitter.listeners(event) as Array<(...a: unknown[]) => unknown>
     for (const listener of listeners) {
       try {
-        listener(...args)
+        const res = listener(...args)
+        if (
+          res !== null &&
+          (typeof res === 'object' || typeof res === 'function') &&
+          typeof (res as PromiseLike<unknown>).then === 'function'
+        ) {
+          Promise.resolve(res).catch((err: unknown) => {
+            if (event === 'app:error') {
+              // Guard against infinite recursion if an `app:error` listener itself rejects.
+              log.error(`async listener for "${event}" rejected (isolated):`, err)
+              return
+            }
+            reportError(this, {
+              code: 'eventbus.async_listener_rejected',
+              source: 'eventbus',
+              severity: 'error',
+              userMessage: `Background event listener for "${event}" failed.`,
+              error: err,
+              recoverable: true,
+              notify: false
+            })
+          })
+        }
       } catch (err) {
         // SILENT-OK (Wave 2.2): log-only ON PURPOSE. `reportError` emits
         // `app:error` back through THIS method, so a subscriber that throws on

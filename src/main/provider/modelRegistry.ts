@@ -20,6 +20,8 @@ export interface ModelCapabilities {
   model: string
   /** Context window in tokens (registry value, else the shared default). */
   contextLength: number
+  /** Maximum single-response output tokens for this model. */
+  maxOutputTokens?: number
   /**
    * Legacy conservative projection used by existing selectors. Unknown remains
    * false here; use `visionState` whenever routing or validation must distinguish
@@ -236,6 +238,82 @@ export function readContextLength(m: OpenAIModel): number | undefined {
   )
 }
 
+/** Largest single-response output limit we accept as real (2M tokens). */
+const MAX_OUTPUT_TOKENS_CEILING = 2_000_000
+
+function coerceOutputLimit(v: unknown): number | undefined {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN
+  if (!Number.isFinite(n)) return undefined
+  const t = Math.floor(n)
+  return t >= 256 && t <= MAX_OUTPUT_TOKENS_CEILING ? t : undefined
+}
+
+/**
+ * Provider-REPORTED maximum output tokens for a model, probing all common
+ * `/models` keys across OpenRouter, OpenCode/models.dev, OpenAI, vLLM, and
+ * Anthropic/Gemini gateways. Returns `undefined` when absent.
+ */
+export function readMaxOutputTokens(m: OpenAIModel): number | undefined {
+  return (
+    coerceOutputLimit(m.limit?.output) ??
+    coerceOutputLimit(m.top_provider?.max_completion_tokens) ??
+    coerceOutputLimit(m.max_output_tokens) ??
+    coerceOutputLimit(m.max_completion_tokens) ??
+    coerceOutputLimit(m.max_tokens)
+  )
+}
+
+/** Well-known single-response output token ceilings by model family (specific → general). */
+const FAMILY_MAX_OUTPUT: Array<[RegExp, number]> = [
+  // OpenAI GPT-5 / GPT-6 / o-series
+  [/gpt-?[56]/, 128_000],
+  [/(^|[/\-])o[134]([.\-]|$)/, 100_000],
+  [/gpt-?4\.1/, 32_768],
+  [/gpt-?4o/, 16_384],
+  // Anthropic Claude 3.7 / 4 / 4.5 / 5
+  [/claude-(opus|sonnet|haiku|fable|mythos)-5|claude-5/, 128_000],
+  [/claude-opus-4[.\-][6-9]/, 128_000],
+  [/claude-(opus|sonnet|haiku)-4|claude-4|claude-3[.\-]7/, 64_000],
+  [/claude-3[.\-]5/, 8_192],
+  // Google Gemini 2.5 / 3.x
+  [/gemini-(2[.\-]5|3)/, 65_536],
+  [/gemini-(1[.\-]5|2[.\-]0|2-flash)/, 8_192],
+  // DeepSeek V4 / R1 / Reasoner / V3
+  [/deepseek-v4/, 65_536],
+  [/deepseek-(r1|reasoner)/, 64_000],
+  [/deepseek-(v3|chat)/, 16_384],
+  // xAI Grok 4
+  [/grok-4/, 64_000],
+  [/grok-3/, 32_768],
+  // Kimi / Moonshot
+  [/kimi-k3/, 65_536],
+  [/kimi-k2/, 32_768],
+  // Zhipu GLM
+  [/glm-?5/, 65_536],
+  [/glm-?4/, 16_384],
+  // MiniMax
+  [/minimax-?m3/, 65_536],
+  [/minimax/, 32_768],
+  // Qwen3 / QwQ
+  [/qwen3|qwq/, 32_768],
+  [/qwen-?2\.5/, 8_192],
+  // Meta Llama 4 / 3.x
+  [/llama-?4/, 32_768],
+  [/llama-?3/, 16_384],
+  // Mistral
+  [/mistral|mixtral|pixtral|codestral/, 16_384]
+]
+
+/** Infer a model's max single-response output tokens from its id/name when the
+ *  provider `/models` payload omits it. Returns `undefined` when unknown. */
+export function detectMaxOutputTokensByName(model: string): number | undefined {
+  const id = model.toLowerCase()
+  for (const [pattern, tokens] of FAMILY_MAX_OUTPUT) {
+    if (pattern.test(id)) return tokens
+  }
+  return undefined
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Context-window name heuristic (merged from the former contextWindow.ts).
 //
@@ -317,15 +395,21 @@ export function detectContextWindowByName(model: string, includeFamily = true): 
 
 export type ProviderFamily =
   | 'openai'
+  | 'azure'
   | 'anthropic'
   | 'google'
   | 'xai'
   | 'openrouter'
   | 'ollama'
   | 'lmstudio'
+  | 'vllm'
   | 'groq'
   | 'mistral'
   | 'deepseek'
+  | 'moonshot'
+  | 'zhipu'
+  | 'minimax'
+  | 'dashscope'
   | 'together'
   | 'fireworks'
   | 'nvidia'
@@ -345,13 +429,6 @@ function modelCore(id: string): string {
 
 /**
  * Do the requested model and the SERVED model refer to the same brain?
- *
- * A gateway re-routing a request is only a PROBLEM when it lands on a
- * different model — the ids then differ in substance (`inkling-2-small-free`
- * served as `mimo-v2.6-flash-free`). They routinely differ cosmetically: the
- * provider prefix (`oc/` vs `opencode/`) and the free-tier suffix are the same
- * model wearing different labels, and flagging those would bury the real case
- * in false alarms.
  */
 export function sameModelId(requested: string, served: string): boolean {
   if (!requested || !served) return true
@@ -368,11 +445,10 @@ export function detectProviderFamily(baseURL: string): ProviderFamily {
     host = u.hostname.toLowerCase()
     port = u.port
   } catch (err) {
-    // A non-absolute base URL: the raw-string substring match below still works,
-    // so this is a deliberate fallback rather than a failure.
     void err
   }
   if (host.includes('api.openai.com')) return 'openai'
+  if (host.includes('openai.azure.com')) return 'azure'
   if (host.includes('anthropic.com')) return 'anthropic'
   if (host.includes('googleapis.com') || host.includes('generativelanguage')) return 'google'
   if (host === 'x.ai' || host.endsWith('.x.ai')) return 'xai'
@@ -380,6 +456,10 @@ export function detectProviderFamily(baseURL: string): ProviderFamily {
   if (host.includes('groq.com')) return 'groq'
   if (host.includes('mistral.ai')) return 'mistral'
   if (host.includes('deepseek.com')) return 'deepseek'
+  if (host.includes('moonshot.cn') || host.includes('moonshot.ai')) return 'moonshot'
+  if (host.includes('bigmodel.cn') || host.includes('api.z.ai') || host.includes('zhipuai')) return 'zhipu'
+  if (host.includes('minimax.io') || host.includes('minimaxi.chat')) return 'minimax'
+  if (host.includes('dashscope.aliyuncs.com') || host.includes('dashscope-intl')) return 'dashscope'
   if (host.includes('together.ai') || host.includes('together.xyz')) return 'together'
   if (host.includes('fireworks.ai')) return 'fireworks'
   if (host.includes('nvidia.com')) return 'nvidia'
@@ -387,6 +467,7 @@ export function detectProviderFamily(baseURL: string): ProviderFamily {
   if (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host.endsWith('.local')) {
     if (port === '11434') return 'ollama'
     if (port === '1234') return 'lmstudio'
+    if (port === '8000') return 'vllm'
     return 'unknown'
   }
   return 'unknown'
@@ -394,22 +475,28 @@ export function detectProviderFamily(baseURL: string): ProviderFamily {
 
 /**
  * A conservative context-window FLOOR (tokens) for a provider family, or
- * `undefined` when we should not guess. Returned ONLY for cloud families whose
- * current models share a known minimum; local/unknown/aggregator families
- * return `undefined` so the caller keeps the safe default rather than risking a
- * wrong trim.
+ * `undefined` when we should not guess.
  */
 export function familyContextFloor(family: ProviderFamily): number | undefined {
   switch (family) {
     case 'anthropic':
-      return 200_000 // Claude 4.5 (Opus/Haiku) minimum
+      return 200_000
     case 'openai':
-      return 128_000 // GPT-4o-class minimum
+    case 'azure':
+      return 128_000
     case 'google':
-      return 1_000_000 // Gemini 1.5+ are all ≥1M
+      return 1_000_000
     case 'xai':
-      return 131_072 // Grok 4 (non-fast) minimum
+      return 131_072
+    case 'deepseek':
+    case 'moonshot':
+    case 'zhipu':
+    case 'dashscope':
+    case 'mistral':
+      return 128_000
+    case 'minimax':
+      return 204_800
     default:
-      return undefined // openrouter / local / unknown → let the default stand
+      return undefined
   }
 }

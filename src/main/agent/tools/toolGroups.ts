@@ -520,6 +520,32 @@ function mcpSelectorMenuLine(selector: string): string {
   return domain ? `• ${selector} (${server}/${domain})` : `• ${selector} (all ${server})`
 }
 
+/** Max MCP selector lines rendered inline in the `load_tools` description. */
+export const MAX_MCP_DESC_LINES = 15
+/** Max total characters allowed for the inline MCP selector menu in `load_tools`. */
+export const MAX_MCP_DESC_CHARS = 1_200
+
+/** Render a bounded, token-safe MCP selector menu for `load_tools`. */
+function formatMcpSelectorMenu(selectors: readonly string[]): string {
+  if (selectors.length === 0) return ''
+  const header = '\nConfigured MCP servers (select with "mcp:<server>" or one domain):\n'
+  const rendered: string[] = []
+  let chars = header.length
+  for (const sel of selectors) {
+    if (rendered.length >= MAX_MCP_DESC_LINES) break
+    const line = mcpSelectorMenuLine(sel)
+    const nextChars = chars + line.length + 1
+    if (rendered.length > 0 && nextChars > MAX_MCP_DESC_CHARS) break
+    rendered.push(line)
+    chars = nextChars
+  }
+  const omitted = selectors.length - rendered.length
+  if (omitted > 0) {
+    rendered.push(`… and ${omitted} more MCP selector(s) — use find_mcp_tools to discover`)
+  }
+  return header + rendered.join('\n')
+}
+
 /**
  * The `load_tools` definition for ONE workspace's turn: the menu and the enum list
  * only the groups that actually hold tools there. The static definition lists every
@@ -535,7 +561,7 @@ export function loadToolsDefinitionFor(groups: readonly LazyGroupId[], mcpSelect
     type: 'function',
     function: {
       name: LOAD_TOOLS_NAME,
-      description: loadToolsDescription(groups) + (selectors.length ? `\nConfigured MCP servers (select with "mcp:<server>" or one domain):\n${selectors.map(mcpSelectorMenuLine).join('\n')}` : ''),
+      description: loadToolsDescription(groups) + formatMcpSelectorMenu(selectors),
       parameters: loadToolsSchema(groups, selectors)
     }
   }

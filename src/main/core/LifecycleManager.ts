@@ -45,8 +45,9 @@ export class LifecycleManager implements ILifecycleManager {
 
   /** In-flight detached hooks, so `settleDetached()` can await them in tests. */
   private readonly pending = new Set<Promise<void>>()
-  /** Timers for delayed detached hooks, cleared by {@link dispose}. */
-  private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+  /** Timers for delayed detached hooks mapped to their deferred resolvers, cleared & settled by {@link dispose}. */
+  private readonly timers = new Map<ReturnType<typeof setTimeout>, () => void>()
+  private bootPromise: Promise<void> | null = null
   private disposed = false
 
   /**
@@ -76,15 +77,36 @@ export class LifecycleManager implements ILifecycleManager {
   }
 
   async boot(): Promise<void> {
-    for (const phase of PHASE_ORDER) {
-      const hooks = this.hooks[phase]
-      log.info(`phase '${phase}' starting (${hooks.length} hooks)`)
-      for (const hook of hooks) {
-        if (hook.detached) this.startDetached(phase, hook)
-        else await this.runAwaited(phase, hook)
-      }
-      log.info(`phase '${phase}' finished`)
+    if (this.disposed) {
+      log.info('boot skipped (lifecycle already disposed)')
+      return
     }
+    if (this.bootPromise) return this.bootPromise
+
+    this.bootPromise = (async () => {
+      for (const phase of PHASE_ORDER) {
+        if (this.disposed) {
+          log.info(`boot aborted before phase '${phase}' (disposed)`)
+          return
+        }
+        const phaseStart = Date.now()
+        const hooks = this.hooks[phase]
+        log.info(`phase '${phase}' starting (${hooks.length} hooks)`)
+        for (const hook of hooks) {
+          if (this.disposed) {
+            log.info(`boot aborted during phase '${phase}' before '${hook.name}' (disposed)`)
+            return
+          }
+          if (hook.detached) this.startDetached(phase, hook)
+          else await this.runAwaited(phase, hook)
+        }
+        const elapsedMs = Date.now() - phaseStart
+        log.debug(`phase '${phase}' duration`, { phase, elapsedMs })
+        log.info(`phase '${phase}' finished (${elapsedMs}ms)`)
+      }
+    })()
+
+    return this.bootPromise
   }
 
   async settleDetached(): Promise<void> {
@@ -92,10 +114,14 @@ export class LifecycleManager implements ILifecycleManager {
     while (this.pending.size > 0) await Promise.all([...this.pending])
   }
 
-  /** Clear pending timers so a delayed hook can't fire after shutdown. */
+  /** Clear pending timers and settle their deferred promises so a delayed hook
+   *  can neither fire after shutdown nor deadlock `settleDetached()`. */
   dispose(): void {
     this.disposed = true
-    for (const t of this.timers) clearTimeout(t)
+    for (const [timer, resolve] of this.timers) {
+      clearTimeout(timer)
+      resolve()
+    }
     this.timers.clear()
   }
 
@@ -115,6 +141,7 @@ export class LifecycleManager implements ILifecycleManager {
    * `void service.start()` shape.
    */
   private startDetached(phase: LifecyclePhase, hook: Hook): void {
+    if (this.disposed) return
     log.info(`  ⇢ ${phase}:${hook.name} started (detached)`)
 
     const invoke = (): void => {
@@ -154,7 +181,7 @@ export class LifecycleManager implements ILifecycleManager {
         invoke()
         resolve()
       }, hook.delayMs)
-      this.timers.add(timer)
+      this.timers.set(timer, resolve)
     }).finally(() => {
       this.pending.delete(deferred)
     })

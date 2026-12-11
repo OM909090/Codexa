@@ -86,7 +86,7 @@ export class McpRegistryRepository {
     // candidate. The row is kept (not dropped) so an already-installed server
     // whose status flipped can still be detected and quarantined.
     this.listStmt = db.raw.prepare(
-      `SELECT ${COLS} FROM mcp_registry WHERE status != 'deleted' ORDER BY updated_at DESC NULLS LAST LIMIT ?`
+      `SELECT ${COLS} FROM mcp_registry WHERE status != 'deleted' ORDER BY (updated_at IS NULL) ASC, COALESCE(updated_at, 0) DESC LIMIT ?`
     )
     this.namesStmt = db.raw.prepare(`SELECT name FROM mcp_registry`)
     this.countStmt = db.raw.prepare(`SELECT COUNT(*) AS n FROM mcp_registry`)

@@ -295,7 +295,7 @@ export function createMcpDiscoveryTools(discovery: McpDiscoveryService, marketpl
       const cwd = typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : undefined
       const headers = input.headers && typeof input.headers === 'object' && !Array.isArray(input.headers) ? (input.headers as Record<string, string>) : undefined
       const id = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : undefined
-      const workspaces = Array.isArray(input.workspaces) ? (input.workspaces.filter((w): w is WorkspaceId => typeof w === 'string') as WorkspaceId[]) : undefined
+      const workspaces = Array.isArray(input.workspaces) ? input.workspaces.filter((w): w is WorkspaceId => typeof w === 'string') : undefined
 
       try {
         let toolNames: string[] = []

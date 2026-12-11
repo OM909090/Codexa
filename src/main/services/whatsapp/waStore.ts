@@ -272,16 +272,20 @@ export class WhatsAppStoreReader {
     try {
       const hasTable = (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'reactions'").get() as { n?: number } | undefined)?.n === 1
       if (!hasTable) return out
-      const placeholders = wanted.map(() => '?').join(', ')
-      const rows = db
-        .prepare(
-          `SELECT message_id, emoji, COUNT(*) AS n FROM reactions WHERE message_id IN (${placeholders}) GROUP BY message_id, emoji ORDER BY MIN(timestamp) ASC`
-        )
-        .all(...wanted) as Array<{ message_id: string; emoji: string; n: number }>
-      for (const r of rows) {
-        const chips = out.get(r.message_id) ?? []
-        chips.push({ emoji: r.emoji, count: r.n })
-        out.set(r.message_id, chips)
+      const CHUNK_SIZE = 500
+      for (let i = 0; i < wanted.length; i += CHUNK_SIZE) {
+        const chunk = wanted.slice(i, i + CHUNK_SIZE)
+        const placeholders = chunk.map(() => '?').join(', ')
+        const rows = db
+          .prepare(
+            `SELECT message_id, emoji, COUNT(*) AS n FROM reactions WHERE message_id IN (${placeholders}) GROUP BY message_id, emoji ORDER BY MIN(timestamp) ASC`
+          )
+          .all(...chunk) as Array<{ message_id: string; emoji: string; n: number }>
+        for (const r of rows) {
+          const chips = out.get(r.message_id) ?? []
+          chips.push({ emoji: r.emoji, count: r.n })
+          out.set(r.message_id, chips)
+        }
       }
     } catch (err) {
       log.warn('reactionsByIds failed', err)

@@ -171,16 +171,20 @@ export class ProviderSemaphore {
       const i = this.waiters.findIndex((w) => w.priority === 'interactive')
       if (i >= 0) {
         const [next] = this.waiters.splice(i, 1)
-        next!.wake() // slot transferred — active count unchanged
-        return
+        if (next) {
+          next.wake() // slot transferred — active count unchanged
+          return
+        }
       }
       // No interactive waiter: a background waiter may take the slot only if at
       // least one other slot stays free after the transfer.
       const b = this.waiters.findIndex((w) => w.priority === 'background')
       if (b >= 0 && this.active <= this.backgroundCeiling(max)) {
         const [next] = this.waiters.splice(b, 1)
-        next!.wake()
-        return
+        if (next) {
+          next.wake()
+          return
+        }
       }
     }
     this.active = Math.max(0, this.active - 1)
@@ -195,8 +199,9 @@ export class ProviderSemaphore {
       const i = this.waiters.findIndex((w) => w.priority === 'interactive')
       if (i < 0) break
       const [next] = this.waiters.splice(i, 1)
+      if (!next) break
       this.active++
-      next!.wake()
+      next.wake()
     }
     this.admitBackground()
   }
@@ -209,8 +214,9 @@ export class ProviderSemaphore {
       const b = this.waiters.findIndex((w) => w.priority === 'background')
       if (b < 0) return
       const [next] = this.waiters.splice(b, 1)
+      if (!next) return
       this.active++
-      next!.wake()
+      next.wake()
     }
   }
 }

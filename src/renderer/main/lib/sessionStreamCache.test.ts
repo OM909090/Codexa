@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import Module from 'node:module'
+import type * as FormatMod from './format'
+import type * as RestoreMod from './restoreTimeline'
+import type * as CacheMod from './sessionStreamCache'
 
 // Lightweight test-only shim for missing @shared/* modules in this snapshot.
 type ModuleLoader = (request: string, parent: unknown, isMain: boolean) => unknown
@@ -20,15 +23,15 @@ moduleInternals._load = function (request: string, parent: unknown, isMain: bool
 }
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { describeTool } = require('./format') as typeof import('./format')
+const { describeTool } = require('./format') as typeof FormatMod
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { buildRestored } = require('./restoreTimeline') as typeof import('./restoreTimeline')
+const { buildRestored } = require('./restoreTimeline') as typeof RestoreMod
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const {
   SessionStreamCache,
   WA_MASTER_CACHE_KEY,
   mergeRestoredWithLive
-} = require('./sessionStreamCache') as typeof import('./sessionStreamCache')
+} = require('./sessionStreamCache') as typeof CacheMod
 
 test('describeTool handles undefined, null, empty names and non-object inputs without throwing', () => {
   assert.deepEqual(describeTool(undefined, undefined), { verb: 'Ran', target: 'tool' })

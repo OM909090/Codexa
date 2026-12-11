@@ -9,6 +9,7 @@ import {
   type TeamView
 } from '@shared/team'
 import type { WorkspaceId } from '@shared/types'
+import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../../lib/api'
 import { pushToast } from '../../components/Toast'
 import { SafeMarkdown } from '../../components/SafeMarkdown'
@@ -202,7 +203,9 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
       .then((text) => {
         if (alive) setDoc(text)
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        swallow(err, 'ui.team_doc_load_failed', { teamId: team.teamId, name })
+      })
     return () => {
       alive = false
     }
@@ -212,7 +215,8 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
   const openDiff = useCallback(
     async (row: FileRow) => {
       if (!team || row.by.length === 0) return
-      const latest = [...row.by].sort((a, b) => b.lastAt - a.lastAt)[0]!
+      const latest = [...row.by].sort((a, b) => b.lastAt - a.lastAt)[0]
+      if (!latest) return
       try {
         const d = await codexa.teamFileDiff(team.teamId, latest.agentId, row.path)
         if (!d) {
@@ -220,7 +224,8 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
           return
         }
         setDiff({ id: nextDiffId(), path: row.path, before: d.before, after: d.after })
-      } catch {
+      } catch (err) {
+        swallow(err, 'ui.team_file_diff_failed', { teamId: team.teamId, path: row.path })
         pushToast('Could not read that change.', 'error')
       }
     },
@@ -230,26 +235,46 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
   const stop = async (): Promise<void> => {
     if (!team) return
     setConfirmAction(null)
-    const res = await codexa.teamCancel(team.teamId)
-    pushToast(res.message, res.ok ? 'info' : 'error')
+    try {
+      const res = await codexa.teamCancel(team.teamId)
+      pushToast(res.message, res.ok ? 'info' : 'error')
+    } catch (err) {
+      swallow(err, 'ui.team_cancel_failed', { teamId: team.teamId })
+      pushToast(err instanceof Error ? err.message : 'Failed to stop team.', 'error')
+    }
   }
 
   const resumeAll = async (): Promise<void> => {
     if (!team) return
-    const res = await codexa.teamResume(team.teamId)
-    pushToast(res.message, res.ok ? 'info' : 'error')
+    try {
+      const res = await codexa.teamResume(team.teamId)
+      pushToast(res.message, res.ok ? 'info' : 'error')
+    } catch (err) {
+      swallow(err, 'ui.team_resume_all_failed', { teamId: team.teamId })
+      pushToast(err instanceof Error ? err.message : 'Failed to resume team.', 'error')
+    }
   }
 
   const resumeMember = async (agentId: string): Promise<void> => {
     if (!team) return
-    const res = await codexa.teamResume(team.teamId, agentId)
-    pushToast(res.message, res.ok ? 'info' : 'error')
+    try {
+      const res = await codexa.teamResume(team.teamId, agentId)
+      pushToast(res.message, res.ok ? 'info' : 'error')
+    } catch (err) {
+      swallow(err, 'ui.team_resume_member_failed', { teamId: team.teamId, agentId })
+      pushToast(err instanceof Error ? err.message : 'Failed to resume agent.', 'error')
+    }
   }
 
   const stopMember = async (agentId: string): Promise<void> => {
     if (!team) return
-    const res = await codexa.teamCancel(team.teamId, agentId)
-    pushToast(res.message, res.ok ? 'info' : 'error')
+    try {
+      const res = await codexa.teamCancel(team.teamId, agentId)
+      pushToast(res.message, res.ok ? 'info' : 'error')
+    } catch (err) {
+      swallow(err, 'ui.team_cancel_member_failed', { teamId: team.teamId, agentId })
+      pushToast(err instanceof Error ? err.message : 'Failed to stop agent.', 'error')
+    }
   }
 
   const teamBridge = codexa as unknown as TeamDeleteBridge
@@ -404,7 +429,12 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
             (confirmAction === 'delete' ? (
               <span className="cdx-terr__confirm-bar" role="alert">
                 <span>Delete team &amp; worktrees?</span>
-                <button type="button" className="cdx-terr__clear-btn" onClick={() => void deleteCurrentTeam()} disabled={deleting}>
+                <button
+                  type="button"
+                  className="cdx-terr__clear-btn"
+                  onClick={() => { void deleteCurrentTeam().catch((err) => swallow(err, 'ui.team_delete_unhandled')) }}
+                  disabled={deleting}
+                >
                   Confirm delete
                 </button>
                 <button type="button" className="cdx-team__btn" onClick={() => setConfirmAction(null)}>
@@ -427,7 +457,12 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
             (confirmAction === 'clear' ? (
               <span className="cdx-terr__confirm-bar" role="alert">
                 <span>Clear {finishedTeams.length} finished?</span>
-                <button type="button" className="cdx-terr__clear-btn" onClick={() => void clearFinishedTeams()} disabled={deleting}>
+                <button
+                  type="button"
+                  className="cdx-terr__clear-btn"
+                  onClick={() => { void clearFinishedTeams().catch((err) => swallow(err, 'ui.team_clear_unhandled')) }}
+                  disabled={deleting}
+                >
                   Confirm clear
                 </button>
                 <button type="button" className="cdx-team__btn" onClick={() => setConfirmAction(null)}>
@@ -547,7 +582,7 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
                       <Button
                         size="xs"
                         variant="ghost"
-                        onClick={() => void previewIntegration()}
+                        onClick={() => { void previewIntegration().catch((err) => swallow(err, 'ui.team_preview_unhandled')) }}
                         disabled={integrationBusy !== null}
                       >
                         {integrationBusy === 'preview' ? 'Checking…' : 'Preview Diff'}
@@ -555,7 +590,7 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
                       <Button
                         size="xs"
                         variant="solid"
-                        onClick={() => void promoteIntegration('merge')}
+                        onClick={() => { void promoteIntegration('merge').catch((err) => swallow(err, 'ui.team_merge_unhandled')) }}
                         disabled={integrationBusy !== null}
                       >
                         {integrationBusy === 'merge' ? 'Merging…' : 'Merge into Repo'}
@@ -563,7 +598,7 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
                       <Button
                         size="xs"
                         variant="ghost"
-                        onClick={() => void promoteIntegration('squash')}
+                        onClick={() => { void promoteIntegration('squash').catch((err) => swallow(err, 'ui.team_squash_unhandled')) }}
                         disabled={integrationBusy !== null}
                       >
                         {integrationBusy === 'squash' ? 'Applying…' : 'Squash & Stage'}
@@ -608,7 +643,7 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
 
             <div className="cdx-terr__actions">
               {resumable > 0 && (
-                <Button size="xs" variant="solid" onClick={() => void resumeAll()}>
+                <Button size="xs" variant="solid" onClick={() => { void resumeAll().catch((err) => swallow(err, 'ui.team_resume_all_unhandled')) }}>
                   Resume {resumable === team.members.length ? 'all agents' : `${resumable} stopped agent${resumable === 1 ? '' : 's'}`}
                 </Button>
               )}
@@ -616,7 +651,7 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
                 (confirmAction === 'stop' ? (
                   <span className="cdx-terr__confirm-bar" role="alert">
                     <span>Stop all running agents? (Files stay intact)</span>
-                    <button type="button" className="cdx-terr__clear-btn" onClick={() => void stop()}>
+                    <button type="button" className="cdx-terr__clear-btn" onClick={() => { void stop().catch((err) => swallow(err, 'ui.team_stop_unhandled')) }}>
                       Confirm stop
                     </button>
                     <button type="button" className="cdx-team__btn" onClick={() => setConfirmAction(null)}>
@@ -652,14 +687,14 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
                 <AgentsTable
                   team={team}
                   workspace={workspace}
-                  onResume={(id) => void resumeMember(id)}
-                  onStop={(id) => void stopMember(id)}
+                  onResume={(id) => { void resumeMember(id).catch((err) => swallow(err, 'ui.team_resume_member_unhandled', { id })) }}
+                  onStop={(id) => { void stopMember(id).catch((err) => swallow(err, 'ui.team_stop_member_unhandled', { id })) }}
                 />
               </div>
             )}
             {tab === 'changes' && (
               <div className="cdx-terr__table-wrap">
-                <ChangesTable rows={rows} activePath={diff?.path} onOpen={(r) => void openDiff(r)} />
+                <ChangesTable rows={rows} activePath={diff?.path} onOpen={(r) => { void openDiff(r).catch((err) => swallow(err, 'ui.team_open_diff_unhandled', { path: r.path })) }} />
               </div>
             )}
             {tab === 'board' && isCollab && (

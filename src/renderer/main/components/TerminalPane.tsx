@@ -59,11 +59,14 @@ export function TerminalPane({ cwd }: { cwd?: string }) {
       if (pending.length < MAX_PENDING_FRAMES) pending.push(payload)
     })
 
+    let dataDisp: { dispose(): void } | null = null
+    let resizeDisp: { dispose(): void } | null = null
+
     void codexa
       .createTerminal(cwd)
       .then(({ id }) => {
         if (disposed) {
-          void codexa.killTerminal(id)
+          void codexa.killTerminal(id).catch((err) => swallow(err, 'ui.terminal_kill_failed', { id }, 'warn'))
           return
         }
         termId = id
@@ -72,15 +75,18 @@ export function TerminalPane({ cwd }: { cwd?: string }) {
         // prompt is emitted immediately on spawn, before we knew the id).
         for (const p of pending) if (p.id === id) term.write(p.data)
         pending.length = 0
-        term.onData((data) => {
-          void codexa.sendTerminalInput(id, data)
+        dataDisp = term.onData((data) => {
+          void codexa.sendTerminalInput(id, data).catch((err) => swallow(err, 'ui.terminal_input_failed', { id }, 'warn'))
         })
-        term.onResize(({ cols, rows }) => {
-          void codexa.resizeTerminal(id, cols, rows)
+        resizeDisp = term.onResize(({ cols, rows }) => {
+          void codexa.resizeTerminal(id, cols, rows).catch((err) => swallow(err, 'ui.terminal_resize_failed', { id }, 'warn'))
         })
-        void codexa.resizeTerminal(id, term.cols, term.rows)
+        void codexa
+          .resizeTerminal(id, term.cols, term.rows)
+          .catch((err) => swallow(err, 'ui.terminal_resize_failed', { id }, 'warn'))
       })
-      .catch(() => {
+      .catch((err) => {
+        swallow(err, 'ui.terminal_create_failed', { cwd }, 'warn')
         // Stop buffering and release what was captured. There will never be a
         // `termId`, so anything held here can only be another terminal's output.
         settled = true
@@ -101,8 +107,12 @@ export function TerminalPane({ cwd }: { cwd?: string }) {
     return () => {
       disposed = true
       ro.disconnect()
+      dataDisp?.dispose()
+      resizeDisp?.dispose()
       unsub?.()
-      if (termId) void codexa.killTerminal(termId)
+      if (termId) {
+        void codexa.killTerminal(termId).catch((err) => swallow(err, 'ui.terminal_kill_failed', { id: termId }, 'warn'))
+      }
       term.dispose()
     }
   }, [cwd])

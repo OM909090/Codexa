@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { ChevronDown, TerminalSquare, Square } from 'lucide-react'
 import type { BackgroundCommandView } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
@@ -22,6 +22,7 @@ import './BackgroundCommands.css'
  *  • nothing renders until something is actually running in the background.
  */
 export function BackgroundCommandsStrip({ taskId }: { taskId?: string }) {
+  const listId = useId()
   const [all, setAll] = useState<BackgroundCommandView[]>([])
   const [open, setOpen] = useState(false)
   const [now, setNow] = useState(() => Date.now())
@@ -64,15 +65,15 @@ export function BackgroundCommandsStrip({ taskId }: { taskId?: string }) {
 
   // Only tick the elapsed-time clock while at least one background command is
   // actually visible — avoids 1Hz React re-renders on every mounted workspace
-  // while idle (this component stays mounted in persistent Dashboard + Code).
+  // while idle, and avoids interval churn as command count changes between N>0.
+  const hasCommands = commands.length > 0
   useEffect(() => {
-    if (commands.length === 0) return
-    setNow(Date.now())
+    if (!hasCommands) return
     const tick = window.setInterval(() => {
       if (document.visibilityState === 'visible') setNow(Date.now())
     }, 1000)
     return () => window.clearInterval(tick)
-  }, [commands.length])
+  }, [hasCommands])
 
   const stop = useCallback((id: string) => {
     if (typeof codexa.terminateBackgroundCommand !== 'function') return
@@ -96,7 +97,7 @@ export function BackgroundCommandsStrip({ taskId }: { taskId?: string }) {
         className="cdx-bgcmds__pill"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-controls="cdx-bgcmds-list"
+        aria-controls={listId}
         title={open ? 'Hide the background commands' : 'Show the background commands'}
       >
         <span className="cdx-bgcmds__pulse" aria-hidden="true" />
@@ -109,7 +110,7 @@ export function BackgroundCommandsStrip({ taskId }: { taskId?: string }) {
       </button>
 
       {open && (
-        <div id="cdx-bgcmds-list" className="cdx-bgcmds__list">
+        <div id={listId} className="cdx-bgcmds__list">
           {commands.map((c) => (
             <div
               key={c.id}

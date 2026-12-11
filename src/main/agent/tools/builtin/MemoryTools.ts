@@ -20,6 +20,20 @@ const MAX_RECALL_LIMIT = 20
 const DEFAULT_RECALL_LIMIT = 8
 const RECALL_STORES: readonly RecallStore[] = ['knowledge', 'experience', 'recipe', 'profile']
 
+/** Strip local filesystem paths, SQLite internal codes, and stack frames before
+ *  returning a tool error message to the model context. */
+export function sanitizeMemoryError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '')
+  const firstLine = raw.split(/\r?\n/)[0] ?? ''
+  const cleaned = firstLine
+    .replace(/\bSQLITE_[A-Z0-9_]+\b:?\s*/g, 'database error: ')
+    .replace(/(?:[A-Za-z]:\\[^\s'",;)]+|(?:\/[A-Za-z0-9._-]+){2,})/g, '<path>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200)
+  return cleaned || 'unexpected storage error'
+}
+
 function resolveScope(input: Record<string, unknown>): {
   scope: string
   workspace: WorkspaceId
@@ -775,7 +789,7 @@ export function createMemoryTools(deps: MemoryToolsDeps): Tool[] {
           }
         } catch (err) {
           log.warn('update_notes failed:', err)
-          return { text: `Failed to update notes: ${err instanceof Error ? err.message : String(err)}`, isError: true }
+          return { text: `Failed to update notes: ${sanitizeMemoryError(err)}`, isError: true }
         }
       }
     })
@@ -832,7 +846,8 @@ export function createMemoryTools(deps: MemoryToolsDeps): Tool[] {
           })
           return { text: `Published to shared projection [${scope}] → ${cfg.title} > ${ch.title}: ${title} (id=${entry.id})` }
         } catch (err) {
-          return { text: `Failed to publish: ${err instanceof Error ? err.message : String(err)}`, isError: true }
+          log.warn('publish_shared_note failed:', err)
+          return { text: `Failed to publish: ${sanitizeMemoryError(err)}`, isError: true }
         }
       }
     })
@@ -896,7 +911,8 @@ export function createMemoryTools(deps: MemoryToolsDeps): Tool[] {
             text: `Filed [${scope}] ${safeKind}: ${entry.title} (id=${entry.id}). Written to this chat's book; owner can see it in the Learning tab.`
           }
         } catch (err) {
-          return { text: `Failed to update the contact book: ${err instanceof Error ? err.message : String(err)}`, isError: true }
+          log.warn('update_contact_book failed:', err)
+          return { text: `Failed to update the contact book: ${sanitizeMemoryError(err)}`, isError: true }
         }
       }
     })

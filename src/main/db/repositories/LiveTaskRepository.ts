@@ -57,6 +57,7 @@ export class LiveTaskRepository implements LiveTaskPersistence {
   private readonly maxOrdinalStmt: Statement
   private readonly appendEventStmt: Statement
   private readonly eventsStmt: Statement
+  private readonly updateStmtCache = new Map<string, Statement>()
 
   constructor(private readonly db: DatabaseService) {
     this.insertTaskStmt = db.raw.prepare(
@@ -119,7 +120,13 @@ export class LiveTaskRepository implements LiveTaskPersistence {
     if (patch.toldSeq !== undefined) col('told_seq', 'toldSeq', Math.floor(patch.toldSeq))
     if (patch.sessionId !== undefined) col('session_id', 'sessionId', patch.sessionId)
     if (sets.length === 0) return
-    this.db.raw.prepare(`UPDATE live_tasks SET ${sets.join(', ')} WHERE task_id = @taskId`).run(params)
+    const key = sets.join(', ')
+    let stmt = this.updateStmtCache.get(key)
+    if (!stmt) {
+      stmt = this.db.raw.prepare(`UPDATE live_tasks SET ${key} WHERE task_id = @taskId`)
+      this.updateStmtCache.set(key, stmt)
+    }
+    stmt.run(params)
   }
 
   getTask(taskId: string): LiveTaskRow | undefined {

@@ -8,7 +8,8 @@ import { createLogger, logEvent } from '@shared/logger'
 import { swallow } from '@shared/swallow'
 import { errorMessage } from '@shared/utils'
 import type { IToolRegistry, ToolResult } from '../../contracts'
-import type { Tool, ToolDefinition } from '../types'
+import type { Tool, ToolDefinition, ToolExecutionContext } from '../types'
+import { extractLegacyContext } from '../toolDispatchHelpers'
 import { toolGroupOf, toolVisibleForGroups } from './toolGroups'
 
 const log = createLogger('tools:registry')
@@ -69,18 +70,22 @@ export class ToolRegistry implements IToolRegistry {
 
   /**
    * Resolve a possibly-mangled tool name to the exact registered one.
+   * Logs ambiguous candidates at `warn` level so silent MCP collisions are diagnosable.
    */
   resolve(name: string): string | undefined {
     if (this.tools.has(name)) return name
     const collapse = (s: string): string => s.replace(/_+/g, '_')
     const key = collapse(name)
-    let match: string | undefined
+    const candidates: string[] = []
     for (const registered of this.tools.keys()) {
-      if (collapse(registered) !== key) continue
-      if (match) return undefined // ambiguous — refuse to guess
-      match = registered
+      if (collapse(registered) === key) candidates.push(registered)
     }
-    return match
+    if (candidates.length === 1) return candidates[0]
+    if (candidates.length > 1) {
+      log.warn('ambiguous mangled tool name — refusing to guess', { requested: name, candidates })
+      logEvent('tool', 'resolve_ambiguous', { requested: name, candidates }, 'warn')
+    }
+    return undefined
   }
 
   /**
@@ -140,7 +145,8 @@ export class ToolRegistry implements IToolRegistry {
   async execute(
     name: string,
     input: Record<string, unknown>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    ctx?: ToolExecutionContext
   ): Promise<ToolResult> {
     const tool = this.tools.get(name)
     if (!tool) {
@@ -148,9 +154,9 @@ export class ToolRegistry implements IToolRegistry {
       return { text: `Unknown tool: ${name}`, isError: true }
     }
 
-    const ownerPrivileged = isOwnerPrivilegedInput(input)
+    const ownerPrivileged = ctx?.ownerRelay === true || isOwnerPrivilegedInput(input)
 
-    const rawWorkspace = input.__workspace
+    const rawWorkspace = ctx?.workspace ?? input.__workspace
     const workspace = WORKSPACE_IDS.find((w) => w === rawWorkspace)
     if (tool.workspaces !== 'all' || (workspace === 'whatsapp' && !ownerPrivileged)) {
       if (!workspace || !ToolRegistry.visibleIn(tool, workspace, ownerPrivileged)) {
@@ -163,13 +169,14 @@ export class ToolRegistry implements IToolRegistry {
       return { text: `Tool ${name} aborted before execution`, isError: true }
     }
 
+    const resolvedCtx = ctx ?? extractLegacyContext(input, workspace)
     const startedAt = Date.now()
     logEvent('tool', 'start', { name })
     try {
       const intentSnapshot: Record<string, unknown> = Object.freeze({ ...input })
       const result = tool.longRunning
-        ? await tool.run(intentSnapshot, signal)
-        : await this.withTimeout(tool, intentSnapshot, signal)
+        ? await tool.run(intentSnapshot, signal, resolvedCtx)
+        : await this.withTimeout(tool, intentSnapshot, signal, resolvedCtx)
       if (!result.isError && tool.readBack) {
         let observation: { observed: boolean; detail?: string }
         try {
@@ -215,7 +222,8 @@ export class ToolRegistry implements IToolRegistry {
   private withTimeout(
     tool: Tool,
     input: Record<string, unknown>,
-    parentSignal: AbortSignal
+    parentSignal: AbortSignal,
+    ctx?: ToolExecutionContext
   ): Promise<ToolResult> {
     const controller = new AbortController()
     const onAbort = (): void => controller.abort()
@@ -234,7 +242,7 @@ export class ToolRegistry implements IToolRegistry {
       }, timeoutMs)
     })
 
-    const execution = tool.run(input, controller.signal)
+    const execution = tool.run(input, controller.signal, ctx)
     execution.catch((err) =>
       swallow(err, 'tool.rejected_after_timeout', { name: tool.name, timeoutMs }, 'warn')
     )

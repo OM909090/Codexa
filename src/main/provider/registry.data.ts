@@ -59,6 +59,8 @@ export interface CuratedCaps {
   reasoning?: boolean
   /** Context window in tokens. */
   contextWindow?: number
+  /** Max single-response output tokens. */
+  maxOutputTokens?: number
   /** Accepts audio input. */
   audio?: boolean
   /** Accepts video input. */
@@ -499,35 +501,46 @@ const FRONTIER: Array<{ match: RegExp; caps: CuratedCaps }> = [
   { match: /gpt-?5[.\-]?[4-9]/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh'] } },
   { match: /gpt-?5/, caps: { vision: true, reasoning: true, contextWindow: 400_000, efforts: ['low', 'medium', 'high'] } },
   { match: /gpt-?6/, caps: { vision: true, reasoning: true, contextWindow: 1_050_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] } },
-  // OpenAI o-series reasoners (o3 / o4) — 200K context, vision.
-  { match: /(^|[/\-])o[34]([.\-]|$)/, caps: { vision: true, reasoning: true, contextWindow: 200_000 } },
+  // OpenAI GPT-4.1 / GPT-4o / o-series reasoners
+  { match: /gpt-?4\.1/, caps: { vision: true, reasoning: false, contextWindow: 1_047_576, maxOutputTokens: 32_768 } },
+  { match: /gpt-?4o|chatgpt-4o/, caps: { vision: true, reasoning: false, contextWindow: 128_000, maxOutputTokens: 16_384 } },
+  { match: /(^|[/\-])o[134]([.\-]|$)/, caps: { vision: true, reasoning: true, contextWindow: 200_000, maxOutputTokens: 100_000 } },
 
-  // ═══ Anthropic Claude (2025–2026) — all vision + extended-thinking ══════════
+  // ═══ Anthropic Claude (2024–2026) — all vision + extended-thinking ══════════
   // Claude 5 line (Sonnet 5 / Fable 5 / Mythos 5) — 1M context.
-  { match: /claude-sonnet-4\b/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high'] } },
-  { match: /claude-(sonnet|opus|haiku|fable|mythos)-5|claude-5/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] } },
+  { match: /claude-sonnet-4\b/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, maxOutputTokens: 64_000, efforts: ['low', 'medium', 'high'] } },
+  { match: /claude-(sonnet|opus|haiku|fable|mythos)-5|claude-5/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, maxOutputTokens: 128_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] } },
   // Opus 4.6 / 4.7 / 4.8 (incl. "-thinking"/"-agentic" variants) — 1M context.
-  { match: /claude-opus-4[.\-][6-9]/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] } },
+  { match: /claude-opus-4[.\-][6-9]/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, maxOutputTokens: 128_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] } },
   // Sonnet 4.5 — 1M context (GA long-context).
-  { match: /claude-sonnet-4[.\-]5/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high'] } },
+  { match: /claude-sonnet-4[.\-]5/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, maxOutputTokens: 64_000, efforts: ['low', 'medium', 'high'] } },
   // Opus 4.5 / Haiku 4.5 — 200K context.
-  { match: /claude-(opus|haiku)-4[.\-]5/, caps: { vision: true, reasoning: true, contextWindow: 200_000, efforts: ['low', 'medium', 'high'] } },
+  { match: /claude-(opus|haiku)-4[.\-]5/, caps: { vision: true, reasoning: true, contextWindow: 200_000, maxOutputTokens: 64_000, efforts: ['low', 'medium', 'high'] } },
   // Any other Claude 4.x (Opus/Sonnet/Haiku 4, 4.1–4.4) — 200K context.
-  { match: /claude-(opus|sonnet|haiku)-4|claude-4/, caps: { vision: true, reasoning: true, contextWindow: 200_000, efforts: ['low', 'medium', 'high'] } },
+  { match: /claude-(opus|sonnet|haiku)-4|claude-4/, caps: { vision: true, reasoning: true, contextWindow: 200_000, maxOutputTokens: 64_000, efforts: ['low', 'medium', 'high'] } },
+  // Claude 3.7 / 3.5 — 200K context.
+  { match: /claude-3[.\-]7/, caps: { vision: true, reasoning: true, contextWindow: 200_000, maxOutputTokens: 64_000, efforts: ['low', 'medium', 'high'] } },
+  { match: /claude-3[.\-]5/, caps: { vision: true, reasoning: false, contextWindow: 200_000, maxOutputTokens: 8_192 } },
 
-  // ═══ Google Gemini 3.x (2025–2026) — multimodal + thinking ═══════════════════
+  // ═══ Google Gemini 1.5–3.x — multimodal + thinking ═══════════════════════════
   // Gemini 3.5 Pro — 2M context (Deep Think).
-  { match: /gemini-3[.\-]5-pro/, caps: { vision: true, reasoning: true, contextWindow: 2_000_000, efforts: ['low', 'medium', 'high'] } },
+  { match: /gemini-3[.\-]5-pro/, caps: { vision: true, reasoning: true, contextWindow: 2_000_000, maxOutputTokens: 65_536, efforts: ['low', 'medium', 'high'] } },
   // Gemini 3 Pro / 3.1 Pro / 3 Flash / 3.5 Flash — 1M context.
-  { match: /gemini-3/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high'] } },
+  { match: /gemini-3/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, maxOutputTokens: 65_536, efforts: ['low', 'medium', 'high'] } },
+  // Gemini 2.5 Pro / Flash — 1M context, 65K output, thinking.
+  { match: /gemini-2[.\-]5/, caps: { vision: true, reasoning: true, contextWindow: 1_048_576, maxOutputTokens: 65_536, efforts: ['low', 'medium', 'high'] } },
+  // Gemini 2.0 / 1.5 — 1M–2M context.
+  { match: /gemini-1[.\-]5-pro/, caps: { vision: true, reasoning: false, contextWindow: 2_097_152, maxOutputTokens: 8_192 } },
+  { match: /gemini-(2[.\-]0|1[.\-]5)/, caps: { vision: true, reasoning: false, contextWindow: 1_048_576, maxOutputTokens: 8_192 } },
 
-  // ═══ xAI Grok 4.x (2025–2026) — multimodal + reasoning ═══════════════════════
+  // ═══ xAI Grok 3/4.x — multimodal + reasoning ═════════════════════════════════
   // Grok 4 Fast / 4.1 Fast — 2M context (largest publicly available).
-  { match: /grok-4.*fast/, caps: { vision: true, reasoning: true, contextWindow: 2_000_000 } },
+  { match: /grok-4.*fast/, caps: { vision: true, reasoning: true, contextWindow: 2_000_000, maxOutputTokens: 64_000 } },
   // Grok 4.3 — 1M context.
-  { match: /grok-4[.\-]3/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000 } },
+  { match: /grok-4[.\-]3/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, maxOutputTokens: 64_000 } },
   // Grok 4 / 4.1 / 4.2 — 256K context.
-  { match: /grok-4/, caps: { vision: true, reasoning: true, contextWindow: 256_000, efforts: ['low', 'medium', 'high'] } }
+  { match: /grok-4/, caps: { vision: true, reasoning: true, contextWindow: 256_000, maxOutputTokens: 64_000, efforts: ['low', 'medium', 'high'] } },
+  { match: /grok-3/, caps: { vision: false, reasoning: true, contextWindow: 131_072, maxOutputTokens: 32_768 } }
 ]
 
 /**
@@ -597,6 +610,7 @@ export function curatedCapabilities(model: string, type: 'nvidia' | 'opencode' |
     if (out.vision === undefined && caps.vision !== undefined) out.vision = caps.vision
     if (out.reasoning === undefined && caps.reasoning !== undefined) out.reasoning = caps.reasoning
     if (out.contextWindow === undefined && caps.contextWindow !== undefined) out.contextWindow = caps.contextWindow
+    if (out.maxOutputTokens === undefined && caps.maxOutputTokens !== undefined) out.maxOutputTokens = caps.maxOutputTokens
     if (out.audio === undefined && caps.audio !== undefined) out.audio = caps.audio
     if (out.video === undefined && caps.video !== undefined) out.video = caps.video
     if (out.efforts === undefined && caps.efforts !== undefined) out.efforts = caps.efforts

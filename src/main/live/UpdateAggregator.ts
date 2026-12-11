@@ -283,8 +283,10 @@ export class UpdateAggregator {
   }
 
   private developmentFor(view: LiveTaskView, events: LiveTaskEvent[], recent: string): Development | null {
-    const lastSeq = events[events.length - 1]!.seq
-    const at = events[events.length - 1]!.at
+    const lastEvent = events[events.length - 1]
+    if (!lastEvent) return null
+    const lastSeq = lastEvent.seq
+    const at = lastEvent.at
     const task = { taskId: view.taskId, ordinal: view.ordinal, title: view.title, seq: lastSeq }
     const of = <T extends LiveEventBody['type']>(type: T): Array<Extract<LiveTaskEvent, { type: T }>> =>
       events.filter((e): e is Extract<LiveTaskEvent, { type: T }> => e.type === type)
@@ -334,35 +336,37 @@ export class UpdateAggregator {
         kind = 'cancelled'
         facts = [terminal.reason ? clip(terminal.reason, 200) : 'cancelled']
       }
-    } else if (of('BLOCKED').length && view.phase === 'blocked') {
-      const b = of('BLOCKED').pop()!
-      kind = 'blocked'
-      facts = [clip(b.reason, 300)]
-      consider(b)
-    } else if (view.stalled && view.status === 'running' && of('STALLED').length) {
-      // Still stuck (a sign of life since would have cleared `view.stalled`). A
-      // finding made before it stalled rides along rather than being lost.
-      const s = of('STALLED').pop()!
-      kind = 'stalled'
-      facts = [view.stalled.reason]
-      for (const f of topFindings.slice(0, 2)) facts.push(clip(f.summary, 300))
-      consider(s)
-    } else if (topFindings.length) {
-      kind = 'finding'
-      facts = dedupeFacts(topFindings.map((f) => clip(f.summary, 300)))
-      for (const f of topFindings) consider(f)
-      confidence = topFindings.reduce((n, f) => n + f.confidence, 0) / topFindings.length
-    } else if (view.status === 'waiting_resource' && view.waitingFor) {
-      const w = of('RESOURCE_WAITING').pop()
-      if (!w) return null
-      kind = 'waiting'
-      facts = [`waiting for ${view.waitingFor.resource} — ${view.waitingFor.holder} is using it`]
-      consider(w)
-    } else if (of('PROGRESS').length) {
-      const p = of('PROGRESS').pop()!
-      kind = 'progress'
-      facts = [clip(p.summary, 300)]
-      consider(p)
+    } else {
+      const latestBlocked = of('BLOCKED').pop()
+      const latestStalled = of('STALLED').pop()
+      const latestProgress = of('PROGRESS').pop()
+      if (latestBlocked && view.phase === 'blocked') {
+        kind = 'blocked'
+        facts = [clip(latestBlocked.reason, 300)]
+        consider(latestBlocked)
+      } else if (view.stalled && view.status === 'running' && latestStalled) {
+        // Still stuck (a sign of life since would have cleared `view.stalled`). A
+        // finding made before it stalled rides along rather than being lost.
+        kind = 'stalled'
+        facts = [view.stalled.reason]
+        for (const f of topFindings.slice(0, 2)) facts.push(clip(f.summary, 300))
+        consider(latestStalled)
+      } else if (topFindings.length) {
+        kind = 'finding'
+        facts = dedupeFacts(topFindings.map((f) => clip(f.summary, 300)))
+        for (const f of topFindings) consider(f)
+        confidence = topFindings.reduce((n, f) => n + f.confidence, 0) / topFindings.length
+      } else if (view.status === 'waiting_resource' && view.waitingFor) {
+        const w = of('RESOURCE_WAITING').pop()
+        if (!w) return null
+        kind = 'waiting'
+        facts = [`waiting for ${view.waitingFor.resource} — ${view.waitingFor.holder} is using it`]
+        consider(w)
+      } else if (latestProgress) {
+        kind = 'progress'
+        facts = [clip(latestProgress.summary, 300)]
+        consider(latestProgress)
+      }
     }
     if (!kind) return null
 

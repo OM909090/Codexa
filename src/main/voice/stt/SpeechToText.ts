@@ -7,7 +7,7 @@ import crypto from 'node:crypto'
 import { createLogger } from '@shared/logger'
 import { python, voiceEnv } from '../plugins/pythonRuntime'
 import { PARENT_WATCHDOG } from '../plugins/workerPrelude'
-import { readResponseCapped, validateConfiguredEndpoint } from '../../security/SafeFetch'
+import { readErrorTextCapped, readResponseCapped, validateSecureEndpoint } from '../../security/SafeFetch'
 
 const log = createLogger('voice:stt')
 
@@ -325,7 +325,7 @@ export async function transcribeCloud(
   cfg: CloudSttConfig,
   opts?: { timeoutMs?: number; language?: string }
 ): Promise<string | null> {
-  const endpoint = validateConfiguredEndpoint(cfg.endpoint ?? '')
+  const endpoint = validateSecureEndpoint(cfg.endpoint ?? '')
   if (!endpoint || !audioBase64) return null
   const token = (cfg.token ?? '').trim()
   const timeoutMs = opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : 30_000
@@ -348,7 +348,7 @@ export async function transcribeCloud(
       signal: AbortSignal.timeout(timeoutMs)
     })
     if (!res.ok) {
-      const reason = await res.text().catch(() => '')
+      const reason = await readErrorTextCapped(res, 4096)
       log.warn(`cloud STT failed: HTTP ${res.status}${reason ? ` — ${reason.slice(0, 200)}` : ''}`)
       return null
     }
@@ -356,11 +356,15 @@ export async function transcribeCloud(
     if (res.body || typeof res.arrayBuffer === 'function') {
       try {
         rawText = (await readResponseCapped(res, 2 * 1024 * 1024)).toString('utf8')
-      } catch {
+      } catch (err) {
+        swallow(err, 'voice.stt_cloud_read_capped_failed')
         rawText = null
       }
     } else {
-      rawText = await res.text().catch(() => null)
+      rawText = await res.text().catch((err) => {
+        swallow(err, 'voice.stt_cloud_read_text_failed')
+        return null
+      })
     }
     if (rawText === null) {
       log.warn('cloud STT failed: unable to read response body')
@@ -369,8 +373,9 @@ export async function transcribeCloud(
     let body: unknown = null
     try {
       body = JSON.parse(rawText)
-    } catch {
+    } catch (err) {
       // If not valid JSON, treat raw text as transcript if HTTP 200
+      swallow(err, 'voice.stt_cloud_json_parse_fallback')
       body = rawText
     }
     const text = extractTranscript(body)
@@ -555,7 +560,8 @@ class WhisperWorker {
       this.pending.set(id, { resolve, timer })
       try {
         this.proc?.stdin.write(payload)
-      } catch {
+      } catch (err) {
+        swallow(err, 'voice.stt_worker_stdin_write_failed')
         clearTimeout(timer)
         this.pending.delete(id)
         this.armIdleTimer()
@@ -588,7 +594,8 @@ class WhisperWorker {
       this.segPending.set(id, { resolve, timer })
       try {
         this.proc?.stdin.write(payload)
-      } catch {
+      } catch (err) {
+        swallow(err, 'voice.stt_worker_segments_write_failed')
         clearTimeout(timer)
         this.segPending.delete(id)
         this.armIdleTimer()
@@ -616,7 +623,8 @@ class WhisperWorker {
       this.pending.set(id, { resolve, timer })
       try {
         this.proc?.stdin.write(payload)
-      } catch {
+      } catch (err) {
+        swallow(err, 'voice.stt_worker_warmup_write_failed')
         clearTimeout(timer)
         this.pending.delete(id)
         this.armIdleTimer()
@@ -633,13 +641,13 @@ class WhisperWorker {
     if (proc) {
       try {
         proc.stdin.write(JSON.stringify({ cmd: 'quit' }) + '\n')
-      } catch {
-        /* ignore */
+      } catch (err) {
+        swallow(err, 'voice.stt_worker_quit_write_failed')
       }
       try {
         proc.kill()
-      } catch {
-        /* ignore */
+      } catch (err) {
+        swallow(err, 'voice.stt_worker_kill_failed')
       }
     }
     this.proc = null
@@ -745,8 +753,8 @@ class WhisperWorker {
         log.warn('whisper worker ready timed out; killing worker')
         try {
           proc.kill('SIGKILL')
-        } catch {
-          /* ignore */
+        } catch (err) {
+          swallow(err, 'voice.stt_worker_ready_timeout_kill_failed')
         }
         // Don't latch unavailable on a timeout (slow first-run model download);
         // allow a later call to respawn and retry.
@@ -766,8 +774,16 @@ class WhisperWorker {
       segments?: Array<{ start: number; end: number; text: string }>
     }
     try {
-      msg = JSON.parse(line)
-    } catch {
+      const parsed: unknown = JSON.parse(line)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        swallow(new Error('non-object JSON line from whisper worker'), 'voice.stt_worker_stdout_malformed', {
+          preview: line.slice(0, 120)
+        })
+        return
+      }
+      msg = parsed as typeof msg
+    } catch (err) {
+      swallow(err, 'voice.stt_worker_stdout_parse_failed', { preview: line.slice(0, 120) })
       return
     }
     if (msg.ready) {
@@ -825,11 +841,17 @@ class WhisperWorker {
     if (proc) {
       // Detach listeners BEFORE killing so the old worker's async exit/error
       // can't fire against the replacement worker.
-      try { proc.stdout?.removeAllListeners(); proc.stderr?.removeAllListeners(); proc.removeAllListeners() } catch { /* ignore */ }
+      try {
+        proc.stdout?.removeAllListeners()
+        proc.stderr?.removeAllListeners()
+        proc.removeAllListeners()
+      } catch (err) {
+        swallow(err, 'voice.stt_worker_listener_cleanup_failed')
+      }
       try {
         proc.kill('SIGKILL')
-      } catch {
-        /* ignore */
+      } catch (err) {
+        swallow(err, 'voice.stt_worker_force_kill_failed')
       }
     }
   }
@@ -884,17 +906,53 @@ export function wavIsWhisperReady(buf: Buffer): boolean {
  * Bounded to a handful of entries: it only ever needs to span one utterance's
  * offset/final pair, and each value is a short string.
  */
-const MAX_TRANSCRIPT_CACHE = 8
-const transcriptCache = new Map<string, string>()
+export const MAX_TRANSCRIPT_CACHE = 8
+export const TRANSCRIPT_CACHE_TTL_MS = 60_000
+interface TranscriptCacheEntry {
+  text: string
+  storedAt: number
+}
+const transcriptCache = new Map<string, TranscriptCacheEntry>()
 const inFlight = new Map<string, Promise<string>>()
 
-function rememberTranscript(key: string, text: string): void {
-  transcriptCache.set(key, text)
+export function pruneExpiredTranscripts(now = Date.now()): void {
+  for (const [k, entry] of transcriptCache) {
+    if (now - entry.storedAt >= TRANSCRIPT_CACHE_TTL_MS) {
+      transcriptCache.delete(k)
+    }
+  }
+}
+
+export function getCachedTranscript(key: string, now = Date.now()): string | undefined {
+  const entry = transcriptCache.get(key)
+  if (!entry) return undefined
+  if (now - entry.storedAt >= TRANSCRIPT_CACHE_TTL_MS) {
+    transcriptCache.delete(key)
+    return undefined
+  }
+  // Refresh LRU recency on hit.
+  transcriptCache.delete(key)
+  transcriptCache.set(key, entry)
+  return entry.text
+}
+
+export function rememberTranscript(key: string, text: string, now = Date.now()): void {
+  pruneExpiredTranscripts(now)
+  if (transcriptCache.has(key)) transcriptCache.delete(key)
+  transcriptCache.set(key, { text, storedAt: now })
   while (transcriptCache.size > MAX_TRANSCRIPT_CACHE) {
     const oldest = transcriptCache.keys().next().value
     if (oldest === undefined) break
     transcriptCache.delete(oldest)
   }
+}
+
+export function clearTranscriptCache(): void {
+  transcriptCache.clear()
+}
+
+export function getTranscriptCacheSize(): number {
+  return transcriptCache.size
 }
 
 /** Transcribe base64 audio (16 kHz mono WAV, or anything ffmpeg can read) → text.
@@ -904,7 +962,7 @@ export function transcribe(audioBase64: string, model: string, timeoutMs = 60_00
   // Key on the audio + model: the same clip under a different model is a
   // different transcription.
   const key = `${resolveSttModel(model)}|${crypto.createHash('sha256').update(bytes).digest('base64')}`
-  const cached = transcriptCache.get(key)
+  const cached = getCachedTranscript(key)
   if (cached !== undefined) return Promise.resolve(cached)
   const running = inFlight.get(key)
   if (running) return running
@@ -1008,8 +1066,8 @@ async function cliFallback(wav: string, dir: string, outStem: string, model: str
       let text = out.trim()
       try {
         text = (await readFile(join(dir, `${outStem}.txt`), 'utf8')).trim() || text
-      } catch {
-        /* use stdout */
+      } catch (err) {
+        swallow(err, 'voice.stt_cli_output_file_fallback')
       }
       return text
     } catch (err) {

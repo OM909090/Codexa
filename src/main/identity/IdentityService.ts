@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync, readdirSync, renameSync, rmSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, readdirSync, renameSync, rmSync, unlinkSync } from 'node:fs'
+import { writeFile as writeFileAsync, rename as renameAsync, unlink as unlinkAsync, chmod as chmodAsync } from 'node:fs/promises'
 import { swallow } from '@shared/swallow'
 import { report } from '../core/ErrorReporter'
 import { join } from 'node:path'
@@ -328,12 +329,28 @@ export class IdentityService implements IIdentityService {
     for (const [scope, list] of this.stagedWrites.entries()) {
       if (list.length > 0) out[scope] = list
     }
-    try { this.writeJson(this.stagedFile, out) } catch { /* best-effort */ }
+    try {
+      this.writeJson(this.stagedFile, out)
+    } catch (err) {
+      swallow(err, 'identity.persist_staged_failed', { path: this.stagedFile }, 'warn')
+    }
+  }
+
+  private readonly summaryCache = new Map<string, string>()
+  private readonly pendingWrites = new Map<string, Promise<void>>()
+
+  /** Wait for any queued async filesystem writes (e.g., summaries) to settle. */
+  async flushPendingWrites(): Promise<void> {
+    await Promise.allSettled([...this.pendingWrites.values()])
   }
 
   // ── rolling conversation summary ────────────────────────────────────────────
   getSummary(scope: string): string {
-    return this.readText(join(this.summariesDir, `${safeName(scope)}.md`))
+    const cached = this.summaryCache.get(scope)
+    if (cached !== undefined) return cached
+    const text = this.readText(join(this.summariesDir, `${safeName(scope)}.md`))
+    if (text) this.summaryCache.set(scope, text)
+    return text
   }
 
   /**
@@ -348,11 +365,13 @@ export class IdentityService implements IIdentityService {
    */
   saveSummary(scope: string, text: string): void {
     if (!text.trim()) return
-    this.writeText(join(this.summariesDir, `${safeName(scope)}.md`), text)
+    this.summaryCache.set(scope, text)
+    this.queueAsyncWrite(join(this.summariesDir, `${safeName(scope)}.md`), text)
   }
 
   /** Erase a scope's persisted digest. Missing file = already erased (no throw). */
   deleteSummary(scope: string): void {
+    this.summaryCache.delete(scope)
     const file = join(this.summariesDir, `${safeName(scope)}.md`)
     try {
       rmSync(file, { force: true })
@@ -677,7 +696,10 @@ export class IdentityService implements IIdentityService {
     let raw: string
     try {
       raw = readFileSync(path, 'utf8')
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        swallow(err, 'identity.read_json_failed', { path }, 'warn')
+      }
       return undefined // absent file — a genuine first run
     }
     try {
@@ -728,6 +750,13 @@ export class IdentityService implements IIdentityService {
         swallow(err, 'identity.chmod_failed', { path }, 'warn')
       }
     } catch (err) {
+      try {
+        unlinkSync(tmp)
+      } catch (rmErr) {
+        if ((rmErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          swallow(rmErr, 'identity.tmp_cleanup_failed', { tmp }, 'debug')
+        }
+      }
       // The atomic write failed, so whatever the agent just committed to durable
       // memory is NOT on disk — and the caller has no return value to check.
       report({
@@ -744,33 +773,56 @@ export class IdentityService implements IIdentityService {
   private readText(path: string): string {
     try {
       return readFileSync(path, 'utf8')
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        swallow(err, 'identity.read_text_failed', { path }, 'warn')
+      }
       return ''
     }
   }
 
-  private writeText(path: string, text: string): void {
-    try {
-      writeFileSync(path, text, { encoding: 'utf8', mode: 0o600 })
-      try {
-        chmodIfPosix(path, 0o600)
-      } catch (err) {
-        swallow(err, 'identity.chmod_failed', { path }, 'warn')
-      }
-    } catch (err) {
-      // The conversation digest — the gist carried into the next session. Worth
-      // recording every time, but it is written on each compaction, so it is
-      // reported WITHOUT a toast (counted + in the diagnostics drawer).
-      report({
-        code: 'identity.summary_write_failed',
-        source: 'identity',
-        severity: 'warning',
-        userMessage: 'The conversation summary could not be saved.',
-        error: err,
-        recoverable: false,
-        notify: false
+  /** Non-blocking atomic write serialized per path via fs/promises. */
+  private queueAsyncWrite(path: string, content: string): void {
+    const prev = this.pendingWrites.get(path) ?? Promise.resolve()
+    const next = prev
+      .catch((err) => {
+        swallow(err, 'identity.queue_prev_failed', { path }, 'debug')
       })
-    }
+      .then(async () => {
+        const tmp = `${path}.tmp-${randomUUID()}`
+        try {
+          await writeFileAsync(tmp, content, { encoding: 'utf8', mode: 0o600 })
+          await renameAsync(tmp, path)
+          if (process.platform !== 'win32') {
+            try {
+              await chmodAsync(path, 0o600)
+            } catch (err) {
+              swallow(err, 'identity.chmod_failed', { path }, 'warn')
+            }
+          }
+        } catch (err) {
+          try {
+            await unlinkAsync(tmp)
+          } catch (rmErr) {
+            if ((rmErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+              swallow(rmErr, 'identity.tmp_cleanup_failed', { tmp }, 'debug')
+            }
+          }
+          report({
+            code: 'identity.summary_write_failed',
+            source: 'identity',
+            severity: 'warning',
+            userMessage: 'The conversation summary could not be saved.',
+            error: err,
+            recoverable: false,
+            notify: false
+          })
+        }
+      })
+      .finally(() => {
+        if (this.pendingWrites.get(path) === next) this.pendingWrites.delete(path)
+      })
+    this.pendingWrites.set(path, next)
   }
 }
 
@@ -793,7 +845,10 @@ function safeName(scope: string): string {
 function safeReaddir(dir: string): string[] {
   try {
     return readdirSync(dir)
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      swallow(err, 'identity.readdir_failed', { dir }, 'warn')
+    }
     return []
   }
 }

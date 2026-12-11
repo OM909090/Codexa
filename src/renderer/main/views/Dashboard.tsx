@@ -26,7 +26,7 @@ import {
   Download,
   Copy
 } from 'lucide-react'
-import type { Episode, EpisodeOutcome, SessionEntry, SessionMessage, WelcomeGreeting } from '@shared/ipc'
+import type { ChatAttachment, Episode, EpisodeOutcome, SessionEntry, SessionMessage, WelcomeGreeting } from '@shared/ipc'
 import { parseSessionWorkspace, type AgentCommRecord } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { useAgentStream } from '../hooks/useAgentStream'
@@ -376,7 +376,7 @@ export function Dashboard({ onSessionActivity, sessionMeta: sessionMetaProp = {}
     })
   }, [clear])
 
-  const send = (text: string, ctx?: { webSearch?: boolean }, attachments?: import('@shared/ipc').ChatAttachment[]) => {
+  const send = (text: string, ctx?: { webSearch?: boolean }, attachments?: ChatAttachment[]) => {
     if (!hasBridge) {
       pushToast('Backend bridge unavailable', 'error')
       return
@@ -604,7 +604,7 @@ export function Dashboard({ onSessionActivity, sessionMeta: sessionMetaProp = {}
               <div className="cdx-dash__suggestions-list">
                 {dynamicSuggestions.map((text, idx) => (
                   <div
-                    key={idx}
+                    key={`${text.slice(0, 48)}-${idx}`}
                     role="button"
                     tabIndex={0}
                     className="cdx-dash__suggestion-item"

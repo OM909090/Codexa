@@ -106,12 +106,24 @@ interface MermaidApi {
 let mermaidReady: Promise<MermaidApi> | null = null
 function loadMermaid(): Promise<MermaidApi> {
   if (!mermaidReady) {
-    mermaidReady = import('mermaid').then(({ default: mermaid }) => {
-      // 'default' (dark-on-light) is legible on the pane's light diagram
-      // surface; 'dark' produced light strokes that vanished on white.
-      mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'strict' })
-      return mermaid as MermaidApi
-    })
+    mermaidReady = import('mermaid')
+      .then(({ default: mermaid }) => {
+        // 'default' (dark-on-light) is legible on the pane's light diagram
+        // surface; 'dark' produced light strokes that vanished on white.
+        // htmlLabels: false keeps Mermaid labels inside pure SVG <text>
+        // elements so <foreignObject> does not need to be allowlisted.
+        mermaid.initialize({
+          startOnLoad: false,
+          theme: 'default',
+          securityLevel: 'strict',
+          flowchart: { htmlLabels: false }
+        })
+        return mermaid
+      })
+      .catch((err) => {
+        mermaidReady = null
+        throw err
+      })
   }
   return mermaidReady
 }
@@ -164,10 +176,19 @@ function MermaidView({ code, done }: { code: string; done: boolean }) {
     }
   }, [code, done])
 
-  // Inject the rendered SVG inline once ready. No-op while the source fallback
-  // (<pre>) is shown, since the host div isn't mounted then.
+  // Inject the rendered SVG inline once ready, and always clear stale SVG DOM
+  // nodes on unmount, empty input, or transition to error state.
   useEffect(() => {
-    if (!failed && hostRef.current && svg) hostRef.current.innerHTML = sanitizeSvg(svg)
+    const host = hostRef.current
+    if (!host) return
+    if (!failed && svg) {
+      host.innerHTML = sanitizeSvg(svg)
+    } else {
+      host.innerHTML = ''
+    }
+    return () => {
+      host.innerHTML = ''
+    }
   }, [svg, failed])
 
   if (!svg || failed) {
@@ -181,20 +202,14 @@ function MermaidView({ code, done }: { code: string; done: boolean }) {
 }
 
 /**
- * Sanitize a mermaid-rendered SVG before it touches the DOM (audit HIGH: raw
- * `innerHTML = svg`). The diagram source is model-generated, so the rendered
- * output must never be trusted: strip script handlers, foreign origins and
- * every non-graphic element while keeping the SVG paint profile mermaid needs.
- * `<foreignObject>` stays allowed — mermaid labels render text through it —
- * and its HTML children are sanitized recursively by the same pass. The app
- * CSP (`script-src 'self'`) already blocks execution as the second layer; this
- * removes the payload entirely as the first.
+ * Sanitize a mermaid-rendered SVG before it touches the DOM.
+ * Strip script handlers, foreignObject HTML escapes, links, and embedded
+ * active elements while keeping Mermaid's pure SVG paint profile.
  */
 function sanitizeSvg(svg: string): string {
   return DOMPurify.sanitize(svg, {
     USE_PROFILES: { svg: true, svgFilters: true },
-    ADD_TAGS: ['foreignObject'],
-    FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'input', 'a'],
+    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'a', 'foreignObject'],
     FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'xlink:href', 'href']
   })
 }

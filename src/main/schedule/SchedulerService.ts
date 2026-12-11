@@ -107,6 +107,9 @@ export interface SchedulerDeps {
 /** A recurring wake fires at most once a minute; a one-shot at least a second out. */
 export const MIN_EVERY_MS = 60_000
 export const MIN_DELAY_MS = 1_000
+/** DoS caps: max active wakes per workspace and max prompt length (16 KB). */
+export const MAX_WAKES_PER_WORKSPACE = 50
+export const MAX_PROMPT_LENGTH = 16_384
 
 /** One fired wake: who scheduled it, where it ran, what came out. Bounded ring. */
 export interface ScheduleRun {
@@ -137,6 +140,9 @@ export interface ScheduleRun {
   reason?: string
 }
 
+/** Drift threshold beyond which an overdue wake logs a sleep/hibernation warning. */
+export const SLEEP_DRIFT_WARN_MS = 60_000
+
 /** Cap on retained run records (bounded ring, newest kept). */
 export const MAX_SCHEDULE_RUNS = 200
 
@@ -153,7 +159,13 @@ export class SchedulerService implements IScheduler {
   constructor(private readonly deps: SchedulerDeps) {
     this.now = deps.now ?? ((): number => Date.now())
     this.pollMs = Math.max(1_000, deps.pollMs ?? 15_000)
-    this.setIntervalFn = deps.setInterval ?? ((fn, ms): ReturnType<typeof setInterval> => setInterval(fn, ms))
+    this.setIntervalFn =
+      deps.setInterval ??
+      ((fn, ms): ReturnType<typeof setInterval> => {
+        const handle = setInterval(fn, ms)
+        ;(handle as { unref?: () => void }).unref?.()
+        return handle
+      })
     this.clearIntervalFn = deps.clearInterval ?? ((h): void => clearInterval(h))
   }
 
@@ -181,6 +193,13 @@ export class SchedulerService implements IScheduler {
   create(input: CreateWakeInput): ScheduledWake {
     const prompt = (input.prompt ?? '').trim()
     if (!prompt) throw new Error('a scheduled wake needs a prompt (what your future self should do)')
+    if (prompt.length > MAX_PROMPT_LENGTH) {
+      throw new Error(`scheduled wake prompt exceeds maximum length of ${MAX_PROMPT_LENGTH} characters`)
+    }
+    const workspaceCount = this.wakes.filter((w) => w.workspace === input.workspace).length
+    if (workspaceCount >= MAX_WAKES_PER_WORKSPACE) {
+      throw new Error(`workspace "${input.workspace}" already has the maximum of ${MAX_WAKES_PER_WORKSPACE} active scheduled wakes`)
+    }
     const now = this.now()
     const everyMs = normalizeEveryMs(input.everyMs)
     // fireAt: an explicit `at` wins; else now+delayMs; else (recurring with no
@@ -237,20 +256,29 @@ export class SchedulerService implements IScheduler {
   }
 
   /**
-   * Mark a fired run settled once its turn completes. Matched by task id when
-   * the fire callback reports one, else by wake id (latest running run).
-   * Best-effort: unknown ids are ignored, never throw.
+   * Mark a fired run settled once its turn completes. Matches explicit `runId`
+   * first; otherwise locates the LATEST running record by `taskId` (or `wakeId`
+   * when no taskId is provided) so an older hung run never steals settlement
+   * from the current run. Best-effort: unknown ids are ignored, never throw.
    */
   settleRun(
-    id: { taskId?: string; wakeId?: string },
+    id: { runId?: string; taskId?: string; wakeId?: string },
     outcome: { status: 'done' | 'error'; output?: string; reason?: string },
   ): void {
     try {
-      const rec = this.runLog.find(
-        (r) =>
-          r.status === 'running' &&
-          ((id.taskId && r.taskId === id.taskId) || (!id.taskId && id.wakeId && r.wakeId === id.wakeId)),
-      )
+      let rec: ScheduleRun | undefined
+      if (id.runId) {
+        rec = this.runLog.find((r) => r.id === id.runId && r.status === 'running')
+      } else {
+        for (let i = this.runLog.length - 1; i >= 0; i--) {
+          const r = this.runLog[i]
+          if (!r || r.status !== 'running') continue
+          if ((id.taskId && r.taskId === id.taskId) || (!id.taskId && id.wakeId && r.wakeId === id.wakeId)) {
+            rec = r
+            break
+          }
+        }
+      }
       if (!rec) return
       rec.status = outcome.status
       if (outcome.output) rec.output = outcome.output.slice(0, 2000)
@@ -300,6 +328,15 @@ export class SchedulerService implements IScheduler {
     const due = this.wakes.filter((w) => w.fireAt <= now)
     if (due.length === 0) return []
     for (const w of due) {
+      const driftMs = now - w.fireAt
+      if (driftMs >= SLEEP_DRIFT_WARN_MS) {
+        log.warn('scheduled wake fired overdue (sleep/hibernation drift)', {
+          wakeId: w.id,
+          label: w.label,
+          workspace: w.workspace,
+          driftMs
+        })
+      }
       try {
         const res = this.deps.fire(w) as unknown
         // The fire callback may report the chat task id + session (sync return

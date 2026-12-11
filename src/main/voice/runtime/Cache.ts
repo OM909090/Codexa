@@ -17,8 +17,30 @@ const log = createLogger('voice:cache')
  * and the thinking backchannel) are the same on every single run. Disk hits are
  * promoted into memory, so a phrase costs one file read per session at most.
  */
+/** Node's shared Buffer pool size (8 KiB); buffers larger than this own their slab. */
+const BUFFER_POOL_THRESHOLD = 8192
+
+/**
+ * Real memory footprint retained by a cached Buffer. If a caller slices a small
+ * view out of a large dedicated ArrayBuffer (> 8 KiB), retaining the view keeps
+ * the entire backing ArrayBuffer alive in memory — count that retained size
+ * against the byte budget so PCM slices cannot silently blow past `maxBytes`.
+ */
+export function retainedBufferBytes(buf: Buffer): number {
+  const backing = buf.buffer?.byteLength ?? buf.byteLength
+  if (backing > BUFFER_POOL_THRESHOLD && backing > buf.byteLength) {
+    return backing
+  }
+  return buf.byteLength
+}
+
+interface CacheEntry {
+  buf: Buffer
+  bytes: number
+}
+
 export class AudioCache {
-  private readonly map = new Map<string, Buffer>()
+  private readonly map = new Map<string, CacheEntry>()
   private bytes = 0
 
   constructor(
@@ -33,6 +55,16 @@ export class AudioCache {
     return `${engine}|${voice}|${speed.toFixed(2)}|${noise.toFixed(2)}|${emotion}|${text}`
   }
 
+  /** Current entry count and tracked byte footprint vs configured budgets. */
+  getStats(): { entries: number; bytes: number; maxEntries: number; maxBytes: number } {
+    return {
+      entries: this.map.size,
+      bytes: this.bytes,
+      maxEntries: this.maxEntries,
+      maxBytes: this.maxBytes
+    }
+  }
+
   /**
    * Memory-only lookup. Stays synchronous because the latency-critical callers
    * (the thinking backchannel) must decide "is this instant?" without awaiting —
@@ -44,7 +76,7 @@ export class AudioCache {
     // Refresh recency (Map preserves insertion order).
     this.map.delete(key)
     this.map.set(key, hit)
-    return hit
+    return hit.buf
   }
 
   /**
@@ -78,14 +110,15 @@ export class AudioCache {
 
   /** Memory-tier insert. Returns false when the clip is too big to cache at all. */
   private remember(key: string, value: Buffer): boolean {
-    if (value.byteLength > this.maxBytes) return false // never cache a single oversized clip
+    const entryBytes = retainedBufferBytes(value)
+    if (entryBytes > this.maxBytes) return false // never cache a single oversized clip
     const existing = this.map.get(key)
     if (existing) {
-      this.bytes -= existing.byteLength
+      this.bytes = Math.max(0, this.bytes - existing.bytes)
       this.map.delete(key)
     }
-    this.map.set(key, value)
-    this.bytes += value.byteLength
+    this.map.set(key, { buf: value, bytes: entryBytes })
+    this.bytes += entryBytes
     this.evict()
     return true
   }
@@ -94,9 +127,9 @@ export class AudioCache {
     while ((this.map.size > this.maxEntries || this.bytes > this.maxBytes) && this.map.size > 0) {
       const oldest = this.map.keys().next().value
       if (oldest === undefined) break
-      const buf = this.map.get(oldest)
+      const entry = this.map.get(oldest)
       this.map.delete(oldest)
-      if (buf) this.bytes -= buf.byteLength
+      if (entry) this.bytes = Math.max(0, this.bytes - entry.bytes)
     }
   }
 }

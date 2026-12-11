@@ -22,6 +22,8 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 're
  *   newest entry, so opening history is never destructive.
  */
 
+import { safeGetJson, safeSetJson } from '../lib/safeStorage'
+
 /** Max prompts retained per scope (bounds localStorage growth). */
 export const PROMPT_HISTORY_LIMIT = 100
 
@@ -31,26 +33,13 @@ function storageKey(scope: string): string {
 
 /** Read a scope's history, tolerating absent/corrupt/foreign storage payloads. */
 function loadHistory(scope: string): string[] {
-  try {
-    const raw = localStorage.getItem(storageKey(scope))
-    if (!raw) return []
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    return parsed.filter((v): v is string => typeof v === 'string' && v.length > 0).slice(0, PROMPT_HISTORY_LIMIT)
-  } catch {
-    // Corrupt/unavailable storage (private mode, quota, hand-edited value) must
-    // never break the composer — history is a convenience, not a requirement.
-    return []
-  }
+  const parsed = safeGetJson<unknown>(storageKey(scope), null)
+  if (!Array.isArray(parsed)) return []
+  return parsed.filter((v): v is string => typeof v === 'string' && v.length > 0).slice(0, PROMPT_HISTORY_LIMIT)
 }
 
 function saveHistory(scope: string, entries: string[]): void {
-  try {
-    localStorage.setItem(storageKey(scope), JSON.stringify(entries))
-  } catch {
-    // Quota/permission failures are non-fatal: the in-memory list still works
-    // for this session.
-  }
+  safeSetJson(storageKey(scope), entries.slice(0, PROMPT_HISTORY_LIMIT))
 }
 
 /**

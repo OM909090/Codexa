@@ -106,7 +106,7 @@ const TodoCard = memo(function TodoCard({ todos }: { todos: TodoItem[] }) {
       {!collapsed && (
         <ul className="cdx-todos__list">
           {todos.map((t, i) => (
-            <li key={i} className={`cdx-todos__item cdx-todos__item--${t.status}`}>
+            <li key={`${t.text}-${i}`} className={`cdx-todos__item cdx-todos__item--${t.status}`}>
               {t.status === 'completed' ? (
                 <CheckCircle2 size={13} className="cdx-todos__ic cdx-todos__ic--done" />
               ) : t.status === 'in_progress' ? (
@@ -232,7 +232,8 @@ async function copyImageToClipboard(dataUrl: string): Promise<boolean> {
     const blob = await (await fetch(dataUrl)).blob()
     await clip.write([new ClipboardItem({ [blob.type]: blob })])
     return true
-  } catch {
+  } catch (err) {
+    swallow(err, 'ui.copy_image_clipboard_failed')
     return false
   }
 }
@@ -251,7 +252,8 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
       await navigator.clipboard.writeText(text)
       return true
     }
-  } catch {
+  } catch (err) {
+    swallow(err, 'ui.copy_text_clipboard_api_failed')
     // fall through to the execCommand path
   }
   try {
@@ -270,7 +272,8 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     const ok = document.execCommand('copy')
     document.body.removeChild(ta)
     return ok
-  } catch {
+  } catch (err) {
+    swallow(err, 'ui.copy_text_exec_command_failed')
     return false
   }
 }
@@ -342,14 +345,24 @@ function UserMessage({
     // The user's ACTUAL prompt only — no metadata, ids, or UI labels. Robust copy
     // (Clipboard API → execCommand fallback) so it works even when the async
     // clipboard is unavailable or the document isn't focused.
-    void copyTextToClipboard(cleanText).then((ok) => (ok ? flash('text') : pushToast('Copy failed', 'error')))
+    void copyTextToClipboard(cleanText)
+      .then((ok) => (ok ? flash('text') : pushToast('Copy failed', 'error')))
+      .catch((err) => {
+        swallow(err, 'ui.copy_prompt_failed')
+        pushToast('Copy failed', 'error')
+      })
   }
   const copyImage = (): void => {
     const src = images?.[0]
     if (!src) return
-    void copyImageToClipboard(src).then((ok) =>
-      ok ? flash('image') : pushToast('Copy image isn\u2019t available in this environment.', 'warning')
-    )
+    void copyImageToClipboard(src)
+      .then((ok) =>
+        ok ? flash('image') : pushToast('Copy image isn\u2019t available in this environment.', 'warning')
+      )
+      .catch((err) => {
+        swallow(err, 'ui.copy_image_failed')
+        pushToast('Copy image failed', 'error')
+      })
   }
   // EDIT: load the prompt back into the composer WITHOUT deleting anything — the
   // conversation and the model's context are left fully intact.
@@ -385,7 +398,10 @@ function UserMessage({
         setReverting(false)
       }
     }
-    void run()
+    void run().catch((err) => {
+      swallow(err, 'ui.revert_conversation_unhandled', { workspace }, 'warn')
+      setReverting(false)
+    })
   }
 
   const handleRevertClick = executeRevert
@@ -404,13 +420,13 @@ function UserMessage({
           <div className="cdx-usermsg__images">
             {images!.slice(0, 3).map((src, i) =>
               failed.has(i) ? (
-                <span key={i} className="cdx-usermsg__thumb cdx-usermsg__thumb--err" title="Image could not be loaded">
+                <span key={`${src.slice(0, 48)}-${i}`} className="cdx-usermsg__thumb cdx-usermsg__thumb--err" title="Image could not be loaded">
                   <AlertTriangle size={12} />
                 </span>
               ) : (
                 <button
                   type="button"
-                  key={i}
+                  key={`${src.slice(0, 48)}-${i}`}
                   className="cdx-usermsg__thumb"
                   onClick={() => openImage(src)}
                   aria-label={`Open attached image ${i + 1} full screen`}
@@ -539,14 +555,20 @@ function AgentTurnActions({ task, sessionId }: { task: TimelineTask; sessionId?:
     window.setTimeout(() => setCopied((c) => (c === which ? null : c)), 1500)
   }
   const copyReply = (): void => {
-    void copyTextToClipboard(markdownToPlainText(replyText)).then((ok) =>
-      ok ? flash('text') : pushToast('Copy failed', 'error')
-    )
+    void copyTextToClipboard(markdownToPlainText(replyText))
+      .then((ok) => (ok ? flash('text') : pushToast('Copy failed', 'error')))
+      .catch((err) => {
+        swallow(err, 'ui.copy_reply_failed')
+        pushToast('Copy failed', 'error')
+      })
   }
   const copyMarkdown = (): void => {
-    void copyTextToClipboard(replyText).then((ok) =>
-      ok ? flash('markdown') : pushToast('Copy failed', 'error')
-    )
+    void copyTextToClipboard(replyText)
+      .then((ok) => (ok ? flash('markdown') : pushToast('Copy failed', 'error')))
+      .catch((err) => {
+        swallow(err, 'ui.copy_markdown_failed')
+        pushToast('Copy failed', 'error')
+      })
   }
 
   return (

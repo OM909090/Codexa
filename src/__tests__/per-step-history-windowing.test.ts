@@ -296,22 +296,20 @@ describe('windowHistoryForStep preservation', () => {
   })
 })
 
-describe('Orchestrator per-step windowing seam', () => {
-  it('step 0 (and non-privileged WhatsApp) passes messages straight through; step 1+ goes through windowHistoryForStep', () => {
+describe('Orchestrator monotonic history seam', () => {
+  it('preserves full sequential history across ReAct steps for prompt caching and consistent context growth', () => {
     const orch = src('../main/agent/Orchestrator.ts')
-    expect(orch).toContain("import { windowHistoryForStep } from '../provider/conversation'")
-    // Non-privileged WhatsApp never windows: only compaction may shrink its
-    // context (see the seam comment in runReactLoop), so the step-0
-    // passthrough is widened by whatsappKeepsFullHistory.
-    expect(orch).toMatch(/whatsappKeepsFullHistory = workspace === 'whatsapp' &&\s*!ownerPrivileged/)
-    expect(orch).toMatch(/step === 0\s*\|\|\s*whatsappKeepsFullHistory\s*\?\s*null\s*:\s*windowHistoryForStep\(messages, currentPromptTurn\)/)
-    expect(orch).toContain('windowed ? windowed.messages : messages')
+    // Destructive mid-turn per-step windowing dropped input 50% -> 20% on step 1
+    // and busted prompt caches; Orchestrator now keeps the full sequential
+    // message prefix across steps until real compaction at 85%.
+    expect(orch).not.toMatch(/windowHistoryForStep\(messages,\s*currentPromptTurn\)/)
+    expect(orch).toContain('this.streamTurn(')
   })
 
-  it('the prompt turn is captured from rebuildMessages and re-captured on every rebuild', () => {
+  it('rebuildMessages rebuilds full sequential history without mutating an unused mid-turn window pin', () => {
     const orch = src('../main/agent/Orchestrator.ts')
-    expect(orch).toContain('let currentPromptTurn: ChatMessage | undefined')
-    expect(orch).toContain("currentPromptTurn = last?.role === 'user' ? last : undefined")
+    expect(orch).toContain('const rebuildMessages = (): ChatMessage[] =>')
+    expect(orch).toContain('return [...systemMessages, ...tail, ...promptTurn]')
   })
 
   it('compaction ratios are untouched by this batch', () => {

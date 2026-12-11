@@ -20,10 +20,10 @@ moduleInternals._load = function (req: string, parent: unknown, isMain: boolean)
  * inside the updater diverges on the second invocation and creates duplicate
  * thinking/text blocks or double-counted droppedTurns.
  */
-function makeStrictDispatcher(reduceAgentEvent: (s: AgentStreamState, e: never) => AgentStreamState) {
+function makeStrictDispatcher<E>(reduceAgentEvent: (s: AgentStreamState, e: E) => AgentStreamState) {
   return (state: AgentStreamState, event: unknown): AgentStreamState => {
-    const first = reduceAgentEvent(state, event as never)
-    const second = reduceAgentEvent(state, event as never)
+    const first = reduceAgentEvent(state, event as E)
+    const second = reduceAgentEvent(state, event as E)
     assert.deepEqual(second, first, 'Reducer must be strictly pure under React StrictMode double-invocation')
     return first
   }
@@ -31,7 +31,7 @@ function makeStrictDispatcher(reduceAgentEvent: (s: AgentStreamState, e: never) 
 
 test('StrictMode double-invocation never creates duplicate thinking or text blocks', async () => {
   const { createInitialStreamState, reduceAgentEvent } = await import('./agentStreamReducer')
-  const dispatchStrict = makeStrictDispatcher(reduceAgentEvent as never)
+  const dispatchStrict = makeStrictDispatcher(reduceAgentEvent)
 
   let state = createInitialStreamState()
   const base = { taskId: 'task-1', workspace: 'code' as const }
@@ -57,7 +57,7 @@ test('StrictMode double-invocation never creates duplicate thinking or text bloc
 
 test('whitespace-only text_delta between thought chunks does not split thinking into duplicate blocks', async () => {
   const { createInitialStreamState, reduceAgentEvent } = await import('./agentStreamReducer')
-  const dispatchStrict = makeStrictDispatcher(reduceAgentEvent as never)
+  const dispatchStrict = makeStrictDispatcher(reduceAgentEvent)
 
   let state = createInitialStreamState()
   const base = { taskId: 'task-2', workspace: 'assistant' as const }
@@ -80,7 +80,7 @@ test('whitespace-only text_delta between thought chunks does not split thinking 
 
 test('tool_call cleanly separates pre-tool and post-tool thinking segments', async () => {
   const { createInitialStreamState, reduceAgentEvent } = await import('./agentStreamReducer')
-  const dispatchStrict = makeStrictDispatcher(reduceAgentEvent as never)
+  const dispatchStrict = makeStrictDispatcher(reduceAgentEvent)
 
   let state = createInitialStreamState()
   const base = { taskId: 'task-3', workspace: 'code' as const }
@@ -121,7 +121,7 @@ test('tool_call cleanly separates pre-tool and post-tool thinking segments', asy
 
 test('droppedTurns counts accurately without double-counting under StrictMode', async () => {
   const { createInitialStreamState, reduceAgentEvent } = await import('./agentStreamReducer')
-  const dispatchStrict = makeStrictDispatcher(reduceAgentEvent as never)
+  const dispatchStrict = makeStrictDispatcher(reduceAgentEvent)
 
   let state = createInitialStreamState()
   for (let i = 0; i < 65; i++) {

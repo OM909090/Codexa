@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { createLogger } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 import type { WorkspaceId } from '@shared/types'
 import type { RevertableGeneration, RevertConflict, RevertResult } from '@shared/ipc'
 import type { ReviewDecision } from '@shared/reviewDecisions'
@@ -423,7 +424,8 @@ export class GenerationSnapshotService {
     if (this.paths) {
       try {
         safePath = this.paths.validate(target.path)
-      } catch {
+      } catch (err) {
+        swallow('generation-snapshots', 'applyHunks:validatePath', err, { path: target.rel })
         return {
           applied: -1,
           conflicts: [{ path: target.rel, reason: 'is outside the workspace or blocked.' }],
@@ -467,7 +469,7 @@ export class GenerationSnapshotService {
       const files = Object.values(r.files).map((f) => ({
         absPath: f.path,
         rel: f.rel,
-        status: (f.review?.status ?? 'pending') as 'pending' | 'approved' | 'rejected'
+        status: f.review?.status ?? 'pending'
       }))
       const counts = { pending: 0, approved: 0, rejected: 0 }
       for (const f of files) counts[f.status]++
@@ -623,7 +625,8 @@ export class GenerationSnapshotService {
       if (this.paths) {
         try {
           safePath = this.paths.validate(f.path)
-        } catch {
+        } catch (err) {
+          swallow('generation-snapshots', 'applyInner:validatePath', err, { path: f.rel })
           refusals.push({ path: f.rel, reason: 'is outside the workspace or blocked, so it can\u2019t be safely restored.' })
           continue
         }
@@ -695,6 +698,7 @@ export class GenerationSnapshotService {
     const blocking = [...refusals, ...conflicts]
     if (blocking.length > 0 && !force) {
       const conflicts = blocking
+      const firstConflict = conflicts[0]
       return {
         ok: false,
         status: 'conflict',
@@ -703,8 +707,8 @@ export class GenerationSnapshotService {
         deleted: [],
         conflicts,
         message:
-          conflicts.length === 1
-            ? `Can\u2019t revert: ${conflicts[0]!.path} ${conflicts[0]!.reason} Your later change would be lost.`
+          conflicts.length === 1 && firstConflict
+            ? `Can\u2019t revert: ${firstConflict.path} ${firstConflict.reason} Your later change would be lost.`
             : `Can\u2019t revert: ${conflicts.length} files changed after this generation. Reverting would discard that work.`
       }
     }
@@ -713,6 +717,7 @@ export class GenerationSnapshotService {
     // success here would be the exact "looks like it worked" failure this service
     // is supposed to prevent.
     if (actions.length === 0 && refusals.length > 0) {
+      const firstRefusal = refusals[0]
       return {
         ok: false,
         status: 'conflict',
@@ -721,8 +726,8 @@ export class GenerationSnapshotService {
         deleted: [],
         conflicts: refusals,
         message:
-          refusals.length === 1
-            ? `Can\u2019t revert: ${refusals[0]!.path} ${refusals[0]!.reason}`
+          refusals.length === 1 && firstRefusal
+            ? `Can\u2019t revert: ${firstRefusal.path} ${firstRefusal.reason}`
             : `Can\u2019t revert: ${refusals.length} files could not be safely restored.`
       }
     }

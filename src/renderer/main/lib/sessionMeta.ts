@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react'
 import type { SessionEntry } from '@shared/ipc'
 import { codexa, hasBridge } from './api'
+import { safeGetJson, safeSetJson } from './safeStorage'
 
 /**
  * Session metadata (pin / archive / rename).
@@ -50,23 +51,13 @@ export interface SessionMetaEntry {
 export type SessionMeta = Record<string, SessionMetaEntry>
 
 export function loadSessionMeta(): SessionMeta {
-  try {
-    const raw = localStorage.getItem(SESSION_META_KEY)
-    if (!raw) return {}
-    const parsed: unknown = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    return parsed as SessionMeta
-  } catch {
-    return {}
-  }
+  const parsed = safeGetJson<unknown>(SESSION_META_KEY, null)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+  return parsed as SessionMeta
 }
 
 export function saveSessionMeta(meta: SessionMeta): void {
-  try {
-    localStorage.setItem(SESSION_META_KEY, JSON.stringify(meta))
-  } catch {
-    // Storage full / unavailable: metadata is a nicety, never fatal.
-  }
+  safeSetJson(SESSION_META_KEY, meta)
 }
 
 /** Merge one patch into a meta map (shared by the fallback + prune paths). */
@@ -223,6 +214,8 @@ export function useSessionMeta(): [SessionMeta, (id: string, patch: SessionMetaP
         saveSessionMeta(next)
         return next
       })
+    }).catch(() => {
+      // Fallback already applied on false; unexpected errors stay non-fatal.
     })
   }, [])
   return [meta, updateMeta]

@@ -3,7 +3,9 @@ import { RefreshCw } from 'lucide-react'
 import type { GitChangedFile, GitCommitDetails, GitDiffSides, GitGraphCommit, GitGraphQuery, GitGraphScope, GitOperation, GitRef } from '@shared/gitTypes'
 import { parseGitSearch } from '@shared/gitSearch'
 import { layoutGraph, laneColor, type GraphRow } from '@shared/gitGraph'
+import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../../lib/api'
+import { confirmDialog } from '../../lib/confirmDialog'
 import { pushToast } from '../../components/Toast'
 import { Button } from '../../components/Button'
 import { DiffPane } from '../code/DiffPane'
@@ -131,7 +133,9 @@ export function GitGraphTab({ view, onOpenFile }: GitGraphTabProps) {
         })
         setHasMore(page.hasMore)
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        swallow(err, 'ui.git_graph_load_more_failed', { root })
+      })
       .finally(() => {
         moreInFlight.current = false
       })
@@ -196,7 +200,9 @@ export function GitGraphTab({ view, onOpenFile }: GitGraphTabProps) {
     if (commits.length === 0) return
     const cur = selectedIndex < 0 ? 0 : selectedIndex
     const next = Math.min(commits.length - 1, Math.max(0, cur + (e.key === 'ArrowDown' ? 1 : -1)))
-    select(commits[next]!.sha)
+    const nextCommit = commits[next]
+    if (!nextCommit) return
+    select(nextCommit.sha)
     const el = listRef.current
     if (el) {
       const top = next * ROW_H
@@ -295,12 +301,14 @@ export function GitGraphTab({ view, onOpenFile }: GitGraphTabProps) {
             ) : (
               <>
                 {visible.map((i) => {
-                  const commit = commits[i]!
+                  const commit = commits[i]
+                  const row = layout.rows[i]
+                  if (!commit || !row) return null
                   return (
                     <GraphRowView
                       key={commit.sha}
                       commit={commit}
-                      row={layout.rows[i]!}
+                      row={row}
                       top={i * ROW_H}
                       graphW={graphW}
                       isHead={commit.sha === headSha}
@@ -464,7 +472,8 @@ function CommitDetails({ view, root, sha, onMutated, onOpenFile }: CommitDetails
       .then((d) => {
         if (alive) setData(d)
       })
-      .catch(() => {
+      .catch((err) => {
+        swallow(err, 'ui.git_commit_details_failed', { root, sha })
         if (alive) setData(null)
       })
     return () => {
@@ -479,31 +488,56 @@ function CommitDetails({ view, root, sha, onMutated, onOpenFile }: CommitDetails
       const res = await act(op)
       if (res.ok) onMutated()
       return res.ok
+    } catch (err) {
+      swallow(err, 'ui.git_commit_op_failed', { op: op.op, sha })
+      pushToast(`Git operation failed: ${messageOf(err)}`, 'error')
+      return false
     } finally {
       setBusy(false)
     }
   }
 
+  const fire = (p: Promise<unknown>, label: string): void => {
+    void p.catch((err) => {
+      swallow(err, 'ui.git_commit_action_failed', { label, sha })
+      pushToast(`${label} failed: ${messageOf(err)}`, 'error')
+    })
+  }
+
   const copySha = async (): Promise<void> => {
+    if (!navigator.clipboard?.writeText) {
+      pushToast('Clipboard is unavailable in this context', 'error')
+      return
+    }
     try {
       await navigator.clipboard.writeText(sha)
       pushToast('Copied the commit SHA', 'success', 1800)
-    } catch {
+    } catch (err) {
+      swallow(err, 'ui.clipboard_copy_failed')
       pushToast('Could not copy to the clipboard', 'error')
     }
   }
 
   const reset = async (): Promise<void> => {
-    const first = await act({ op: 'reset', sha, mode: resetMode })
-    if (first.ok) {
-      onMutated()
-      return
+    try {
+      const first = await act({ op: 'reset', sha, mode: resetMode })
+      if (first.ok) {
+        onMutated()
+        return
+      }
+      if (first.code !== 'needs_confirmation') return
+      const warning = resetMode === 'hard' ? '\n\nUncommitted changes in tracked files will be lost.' : ''
+      const confirmed = await confirmDialog(
+        `${first.message}${warning}\n\nReset the current branch to ${sha.slice(0, 7)} (${resetMode})?`,
+        { title: 'Reset branch?', confirmLabel: `Reset (${resetMode})` }
+      )
+      if (!confirmed) return
+      const second = await act({ op: 'reset', sha, mode: resetMode, confirmed: true })
+      if (second.ok) onMutated()
+    } catch (err) {
+      swallow(err, 'ui.git_reset_failed', { sha, resetMode })
+      pushToast(`Reset failed: ${messageOf(err)}`, 'error')
     }
-    if (first.code !== 'needs_confirmation') return
-    const warning = resetMode === 'hard' ? '\n\nUncommitted changes in tracked files will be lost.' : ''
-    if (!window.confirm(`${first.message}${warning}\n\nReset the current branch to ${sha.slice(0, 7)} (${resetMode})?`)) return
-    const second = await act({ op: 'reset', sha, mode: resetMode, confirmed: true })
-    if (second.ok) onMutated()
   }
 
   const submitDraft = async (): Promise<void> => {
@@ -525,16 +559,16 @@ function CommitDetails({ view, root, sha, onMutated, onOpenFile }: CommitDetails
         </div>
 
         <div className="cdx-gg__d-actions">
-          <Button size="xs" variant="outline" onClick={() => void copySha()}>
+          <Button size="xs" variant="outline" onClick={() => fire(copySha(), 'Copy SHA')}>
             Copy SHA
           </Button>
           <Button size="xs" variant="outline" disabled={busy} onClick={() => setDraft({ kind: 'branch', value: '' })}>
             Branch here…
           </Button>
-          <Button size="xs" variant="outline" disabled={busy} onClick={() => void perform({ op: 'cherry-pick', sha })}>
+          <Button size="xs" variant="outline" disabled={busy} onClick={() => fire(perform({ op: 'cherry-pick', sha }), 'Cherry-pick')}>
             Cherry-pick
           </Button>
-          <Button size="xs" variant="outline" disabled={busy} onClick={() => void perform({ op: 'revert', sha })}>
+          <Button size="xs" variant="outline" disabled={busy} onClick={() => fire(perform({ op: 'revert', sha }), 'Revert')}>
             Revert
           </Button>
           <Button size="xs" variant="ghost" aria-expanded={more} onClick={() => setMore((v) => !v)}>
@@ -548,7 +582,7 @@ function CommitDetails({ view, root, sha, onMutated, onOpenFile }: CommitDetails
               variant="outline"
               disabled={busy}
               title="Move HEAD to this commit without a branch"
-              onClick={() => void perform({ op: 'checkout', ref: sha, detach: true })}
+              onClick={() => fire(perform({ op: 'checkout', ref: sha, detach: true }), 'Checkout')}
             >
               Check out (detached)
             </Button>
@@ -566,7 +600,7 @@ function CommitDetails({ view, root, sha, onMutated, onOpenFile }: CommitDetails
               <option value="mixed">mixed</option>
               <option value="hard">hard</option>
             </select>
-            <Button size="xs" variant="outline" disabled={busy} onClick={() => void reset()}>
+            <Button size="xs" variant="outline" disabled={busy} onClick={() => fire(reset(), 'Reset')}>
               Reset branch here
             </Button>
           </div>
@@ -577,7 +611,7 @@ function CommitDetails({ view, root, sha, onMutated, onOpenFile }: CommitDetails
             className="cdx-git__form"
             onSubmit={(e) => {
               e.preventDefault()
-              void submitDraft()
+              fire(submitDraft(), draft.kind === 'branch' ? 'Create branch' : 'Create tag')
             }}
           >
             <input

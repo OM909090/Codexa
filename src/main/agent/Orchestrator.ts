@@ -4,9 +4,11 @@ import { MAX_CHAT_MEDIA_PER_MESSAGE } from '@shared/attachmentLimits'
 import { TEAM_NOTE_SOURCE } from '@shared/team'
 import type { EpisodeOutcome, ToolApprovalRequest } from '@shared/ipc'
 import { createLogger, logEvent } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 import { errorMessage } from '@shared/utils'
 import { redactSecretsInText } from '../security/EnvScrubber'
 import { reportError } from '../core/ErrorReporter'
+import { invalidateFileReadCache } from './tools/builtin/FileTools'
 import {
   ARTIFACT_TOOL,
   artifactStreamAdvance,
@@ -48,12 +50,16 @@ import { digestBudgetFor, needsCompactPrompt, needsMinimalTools } from './contex
 import { isTrivialTurn, CORE_TOOL_NAMES } from './context/triviality'
 import { summarizeForCompaction } from './context/compactionSummarizer'
 import { isImageContentRejection, isPermanentProviderError } from '../provider/wire'
-import { windowHistoryForStep } from '../provider/conversation'
 import { captureWireBody } from '../provider/capture'
 import { estimateMessageTokens, estimateToolTokens } from '../provider/TokenService'
 import { warmModelWithin } from '../provider/warmWithin'
 import { sameModelId } from '../provider/modelRegistry'
 import { LoopDetector, loopRefusalText, type LoopVerdict } from './loopDetector'
+import {
+  attachLegacyContextFields,
+  buildToolExecutionContext,
+  evaluateToolDispatchPolicy
+} from './toolDispatchHelpers'
 import { TOOL_OUTPUT_CEILING_CHARS } from './tools/ToolRegistry'
 import {
   dedupKeyFor,
@@ -1036,7 +1042,8 @@ export class Orchestrator implements IOrchestrator {
     try {
       const set = this.getPartitionedServers?.()
       return set && set.size > 0 ? set : undefined
-    } catch {
+    } catch (err) {
+      swallow(err, 'orchestrator.partitioned_servers_failed', {}, 'debug')
       return undefined
     }
   }
@@ -1101,7 +1108,8 @@ export class Orchestrator implements IOrchestrator {
         this.mcpIndexCache.delete(oldest)
       }
       return rendered
-    } catch {
+    } catch (err) {
+      swallow(err, 'orchestrator.mcp_index_build_failed', { workspace }, 'warn')
       return ''
     }
   }
@@ -1288,8 +1296,13 @@ export class Orchestrator implements IOrchestrator {
     // Never auto-enabled by keyword, never for live runs (their prompt comes
     // from the live runtime) or team members (lean subagent stack). Off ⇒
     // every path below behaves exactly as before.
+    // Code Mode applies to both `code` and `assistant` owner workspaces so MCP
+    // tool schemas stay dynamically loaded on demand across primary workspaces.
     const codeMode =
-      workspace === 'code' && !live && !teamBlock && (opts.codeMode ?? this.getCodeMode?.() ?? false)
+      (workspace === 'code' || workspace === 'assistant') &&
+      !live &&
+      !teamBlock &&
+      (opts.codeMode ?? this.getCodeMode?.() ?? false)
 
     // Voice/island turns fit a tighter per-turn history budget (inside the
     // context engine) to lower time-to-first-token, and log first-token latency.
@@ -1629,16 +1642,6 @@ export class Orchestrator implements IOrchestrator {
     // Build (and, on an auto-resume, REBUILD) the request from the durable
     // memory window + the system prefix. Rebuilding after a context-exhaustion
     // compaction lets a resumed attempt run with a smaller, still-coherent
-    // context rather than the oversized one that stopped.
-    // The CURRENT turn's prompt turn — the last message of the rebuilt request
-    // (the withTurnPrompt-substituted turn, or the appended prompt turn). The
-    // per-step history windowing pins it, so a long run never windows out the
-    // request it is answering. Re-captured on every rebuild: a rebuild returns
-    // new message objects, so a reference captured once would go stale. Only a
-    // real user turn is pinned — when the display text matched nothing (a
-    // relayed/internal run whose prompt never entered history) the last message
-    // may be an assistant turn, and pinning that would pin the wrong turn.
-    let currentPromptTurn: ChatMessage | undefined
     const rebuildMessages = (): ChatMessage[] => {
       // Durable memory holds the COMPACT results (images stripped, by design), so
       // restore the newest retained frame before handing the history back — a
@@ -1654,12 +1657,12 @@ export class Orchestrator implements IOrchestrator {
       // the counter has to follow it down (that is what makes the meter step
       // back after a fold instead of keeping the pre-compaction peak).
       liveHistoryTokens = [...tail, ...promptTurn].reduce((n, m) => n + estimateMessageTokens(m), 0)
-      const built = [...systemMessages, ...tail, ...promptTurn]
-      const last = built[built.length - 1]
-      currentPromptTurn = last?.role === 'user' ? last : undefined
-      return built
+      return [...systemMessages, ...tail, ...promptTurn]
     }
     let messages: ChatMessage[] = rebuildMessages()
+    // Re-measure immediately after rebuildMessages() populates liveHistoryTokens
+    // so the frontend context gauge never starts a turn with a stale 0-history reading.
+    measureContext()
 
     // Probe 2 — INTENT PRESERVED ACROSS RETRY. An auto-resume rebuilds the request
     // from durable memory (compacted on context exhaustion). Freeze the owner's
@@ -2062,74 +2065,37 @@ export class Orchestrator implements IOrchestrator {
         // overflow is a loud, recoverable stop, never a quiet trim. The
         // owner-privileged wa-master is an owner turn and keeps normal
         // windowing behaviour.
-        const whatsappKeepsFullHistory = workspace === 'whatsapp' && !ownerPrivileged
-        const windowed =
-          step === 0 || whatsappKeepsFullHistory ? null : windowHistoryForStep(messages, currentPromptTurn)
-        if (windowed?.windowed) {
-          log.debug('per-step history windowed', {
-            taskId,
-            workspace,
-            step,
-            windowedTurns: windowed.windowedTurns,
-            tailTokens: windowed.tailTokens
-          })
+        // MONOTONIC SEQUENTIAL HISTORY FOR PROMPT CACHING & CONTEXT CONTINUITY:
+        // Never slice/drop history mid-turn on step >= 1. Dropping history down
+        // to a 32k tail on step 1 caused input tokens to plunge (e.g. 50% → 20%),
+        // invalidated provider KV prefix caches on every single step, and made
+        // the model lose earlier session context mid-work. Context now grows
+        // monotonically across steps until the real 85% compaction seam fires.
+        const stepCallOpts: ProviderCallOptions = {
+          ...(live?.role === 'worker' ? WORKER_CALL_OPTIONS : {}),
+          ...(opts.requestMaxOutput ? { requestMaxOutput: true } : {}),
+          cacheKey: memKey
         }
         const turn = await this.streamTurn(
           taskId,
           workspace,
-          windowed ? windowed.messages : messages,
+          messages,
           signal,
           noVision,
           voiceTurn ? markFirstToken : undefined,
-          // Core-tools-only applies to the FIRST step of a trivial fresh turn.
-          // After step 0 (a tool ran, or the model kept going) the full catalog
-          // is offered again.
-          //
-          // It ALSO applies for the whole run on a small-window model
-          // (`ctx.compactPrompt`): there the trimmed prompt alone is not enough,
-          // because the lean tool schemas are larger than the prompt itself. On an
-          // 8K window the full prompt + lean catalog came to ~11k tokens — more
-          // than the entire window — so no request could be built at all.
-          //
-          // NOT for live runs: their catalog is already narrowed by role (the main
-          // assistant's is a short allowlist), and the tier would drop exactly the
-          // tools the role exists for — delegate_task, report_progress, ask_parent.
           !live && (ctx.compactPrompt || (trivialFresh && step === 0)),
-          // Tighter still on a very small window: even the core set's ~3.4k of
-          // schema competes with the conversation there, so cut to the minimal
-          // files/shell/search set. `load_tools` stays in, so this bounds cost
-          // rather than ability.
           !live && ctx.minimalTools,
-          // Lazy tool groups active for this conversation. Read FRESH each step so
-          // a `load_tools` call mid-task widens the very next step's catalog.
-          // Typed turns start CORE-only; voice/island start from browser+desktop;
-          // the live main from LIVE_MAIN_GROUPS; team members CORE-only.
           this.activeGroupsFor(memKey, voiceTurn, live, Boolean(teamBlock)),
           toolAllowed,
-          // A background task can wait on a slow model; nobody is waiting on this
-          // one request, and giving up throws the task's progress away.
-          live?.role === 'worker' ? WORKER_CALL_OPTIONS : undefined,
+          stepCallOpts,
           ownerPrivileged,
           codeMode
         )
 
         // --- Hardening: accumulate token usage for budget enforcement ---
-        // Charge only FRESH (non-cache-read) input. On a cache-heavy thread the
-        // same prefix is re-sent every step and reported as input, but it costs a
-        // fraction of fresh tokens — counting it full-weight tripped the ceiling
-        // long before real consumption warranted it.
         const freshInput = Math.max(0, turn.tokenUsage.input - turn.tokenUsage.cached)
         tokenBudget.add(freshInput, turn.tokenUsage.output)
-        // Session budget: the SAME fresh-input + output charge (same value, same
-        // call site), accumulated across every run of the session — the per-run
-        // budget above resets with each run; this one does not.
         chargeSessionBudget(freshInput, turn.tokenUsage.output)
-        // Record the wire's REAL input of the LAST request this step made (not the
-        // per-step sum: a provider-side retry can report twice) — the overflow
-        // backstop's reading — and feed the ledger's calibration with it against
-        // the local estimate of exactly what that request carried. A locally
-        // ESTIMATED usage, or a request carrying images, never moves the ratio.
-        // Only a real, positive reading counts; an errored step leaves both intact.
         if (turn.lastCallInput > 0) {
           this.lastInputByKey.set(memKey, turn.lastCallInput)
           this.ledger.observe(memKey, {
@@ -2139,8 +2105,14 @@ export class Orchestrator implements IOrchestrator {
             estimated: turn.usageEstimated,
             hasImages: turn.sentImages
           })
+          // Sync calibrated context_state to renderer immediately after observing
+          // real provider input tokens so the frontend meter matches backend state
+          // on every single step (never lagging behind compaction).
+          stepToolTokens = turn.toolTokens
+          measureContext()
+        } else {
+          stepToolTokens = turn.toolTokens
         }
-        stepToolTokens = turn.toolTokens
 
         if (turn.errored) {
           errors.push({ tool: '', message: turn.errorMessage || 'provider stream error' })
@@ -2475,12 +2447,14 @@ export class Orchestrator implements IOrchestrator {
         // pre-check gets its error payload now and is NOT executed.
         const pending: number[] = []
         for (let i = 0; i < calls.length; i++) {
-          const call = calls[i]!
+          const call = calls[i]
+          if (!call) continue
           toolsUsed.add(call.name)
           // Keep an actively-used group warm so idle-expiry never unloads a
           // capability the agent is still working with.
           this.noteToolGroupUse(memKey, call.name)
-          const inputJson = JSON.stringify(call.input)
+          const safeCallInput = call.input && typeof call.input === 'object' ? call.input : {}
+          const inputJson = JSON.stringify(safeCallInput)
           if (Buffer.byteLength(inputJson, 'utf8') > MAX_TOOL_INPUT_BYTES) {
             const text = `Tool ${call.name}: input exceeds maximum size (${MAX_TOOL_INPUT_BYTES} bytes). Provide smaller arguments.`
             this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
@@ -2508,7 +2482,7 @@ export class Orchestrator implements IOrchestrator {
           // parse-error retry into an UNBOUNDED loop (the step ceiling is the only
           // other bound, and it is configurable up to hundreds of millions). The
           // loop guard therefore always applies to a malformed call.
-          const malformedArgs = call.input[PARSE_ERROR_KEY] === true
+          const malformedArgs = safeCallInput[PARSE_ERROR_KEY] === true
           const convId = memKey.includes('#') ? memKey.slice(memKey.indexOf('#') + 1) : ''
           const isWaMaster = workspace === 'whatsapp' && isMasterConversation(convId)
           const fullAccess =
@@ -2543,28 +2517,46 @@ export class Orchestrator implements IOrchestrator {
         }
 
         // Execute pending calls in order, batching consecutive parallel-safe reads.
-        const canParallel = (idx: number): boolean =>
-          isParallelSafeAware(this.tools) && this.tools.isParallelSafe(calls[idx]!.name)
+        const canParallel = (idx: number): boolean => {
+          const c = calls[idx]
+          return !!c && isParallelSafeAware(this.tools) && this.tools.isParallelSafe(c.name)
+        }
         let pi = 0
         while (pi < pending.length) {
           if (signal.aborted) {
             if (unsealed) unsealed.note = 'the turn was cancelled mid-batch'
             return 'cancelled'
           }
-          const idx = pending[pi]!
+          const idx = pending[pi]
+          if (idx === undefined) {
+            pi++
+            continue
+          }
           if (canParallel(idx)) {
             const batch: number[] = []
-            while (pi < pending.length && canParallel(pending[pi]!)) { batch.push(pending[pi]!); pi++ }
-            await Promise.all(batch.map((bi) => execCall(bi, calls[bi]!)))
+            while (pi < pending.length) {
+              const nextIdx = pending[pi]
+              if (nextIdx === undefined || !canParallel(nextIdx)) break
+              batch.push(nextIdx)
+              pi++
+            }
+            await Promise.all(
+              batch.map((bi) => {
+                const c = calls[bi]
+                return c ? execCall(bi, c) : Promise.resolve()
+              })
+            )
           } else {
-            await execCall(idx, calls[idx]!)
+            const c = calls[idx]
+            if (c) await execCall(idx, c)
             pi++
           }
         }
         // Backfill any slot left unfilled (defensive) so the tool_result array
         // stays 1:1 with the tool_use blocks the API requires.
         for (let i = 0; i < calls.length; i++) {
-          if (!toolResults[i]) toolResults[i] = { toolUseId: calls[i]!.id, content: '(no result)', isError: true }
+          const c = calls[i]
+          if (c && !toolResults[i]) toolResults[i] = { toolUseId: c.id, content: '(no result)', isError: true }
         }
 
         // Feed tool results back as a user turn with tool_result blocks for the
@@ -3409,7 +3401,10 @@ export class Orchestrator implements IOrchestrator {
       const catalog = activeGroups === undefined ? gated : (this.tools.listFor(workspace, undefined, partitioned, opts.ownerPrivileged) as Array<{ function?: { name?: string } }>).filter((d) => allow(toolName(d)))
       const catalogNames = catalog.map(toolName)
       const present = groupsPresent(catalogNames)
-      const mcpSelectors = collectMcpSelectors(catalogNames)
+      // In Code Mode, MCP tools are discovered via the cached compact index +
+      // `find_mcp_tools` and loaded as single-tool selectors — omit the redundant
+      // server/domain selector dump from `load_tools` to save schema tokens every step.
+      const mcpSelectors = opts.codeMode ? [] : collectMcpSelectors(catalogNames)
       const loader =
         present.length > 0 || mcpSelectors.length > 0 ? loadToolsDefinitionFor(present, mcpSelectors) : null
       defs = loader
@@ -3442,9 +3437,10 @@ export class Orchestrator implements IOrchestrator {
         ownerPrivileged: opts?.ownerPrivileged
       })
       return defs.some((d) => toolName(d).startsWith('mcp__browseros__'))
-    } catch {
+    } catch (err) {
       // A failed probe answers "not visible", which is the safe direction: the
       // caller is told to check again rather than assuming it can drive.
+      swallow(err, 'orchestrator.browser_tool_visibility_failed', { workspace }, 'debug')
       logEvent('orchestrator', 'browser_tool_visibility_failed', { workspace }, 'debug')
       return false
     }
@@ -3533,16 +3529,17 @@ export class Orchestrator implements IOrchestrator {
    * Preserves `team` when Collaborative Mode is active so orchestration tools stay loaded.
    */
   private releaseToolGroupsOnCompaction(memKey: string, keepCollabTeam = false): void {
+    invalidateFileReadCache(memKey)
     const groups = this.toolGroups.get(memKey)
     if (!groups || groups.size === 0) return
     const released = [...groups.keys()].filter((g) => !(keepCollabTeam && g === 'team'))
     if (released.length > 0) {
       log.info('compaction released active tool group(s) to preserve window', { memKey, groups: released })
     }
-    if (keepCollabTeam && groups.has('team')) {
-      const last = groups.get('team')!
+    const lastTeam = keepCollabTeam ? groups.get('team') : undefined
+    if (lastTeam !== undefined) {
       groups.clear()
-      groups.set('team', last)
+      groups.set('team', lastTeam)
     } else {
       this.toolGroups.delete(memKey)
     }
@@ -3679,7 +3676,8 @@ export class Orchestrator implements IOrchestrator {
       catalogNames = (this.tools.listFor(workspace, undefined, undefined, ownerPrivileged) as Array<{ function?: { name?: string } }>)
         .map((d) => d.function?.name ?? '')
         .filter((name) => name.startsWith('mcp__'))
-    } catch {
+    } catch (err) {
+      swallow(err, 'orchestrator.mcp_load_diagnosis_failed', { workspace }, 'warn')
       return 'Could not enumerate the MCP catalog to explain the empty load.'
     }
     const whole = collectMcpSelectors(catalogNames).filter((s) => s.split(':').length === 2)
@@ -3727,7 +3725,8 @@ export class Orchestrator implements IOrchestrator {
     let inv: Record<string, Record<string, number>> | undefined
     try {
       inv = this.getDomainInventory?.()
-    } catch {
+    } catch (err) {
+      swallow(err, 'orchestrator.domain_inventory_failed', {}, 'warn')
       inv = undefined
     }
     if (!inv) return ''
@@ -3792,23 +3791,7 @@ export class Orchestrator implements IOrchestrator {
       log.debug('repaired mangled tool name', { from: call.name, to: canonical })
       call = { ...call, name: canonical }
     }
-    // Inject the conversation scope so scope-aware tools (identity recall,
-    // WhatsApp/Telegram media replies) can act on the right thread without the
-    // model having to know the underlying JID/chat id. These are stripped from
-    // the schema the model sees, so they never collide with model-supplied args.
-    const conversationId = memoryKey.includes('#') ? memoryKey.slice(memoryKey.indexOf('#') + 1) : ''
-    // Strip any model-supplied `__`-prefixed keys BEFORE injecting ours: a model
-    // that emits its own `__scope`/`__taskId` must not be able to override the
-    // trusted values (scope/identity spoofing across conversations).
-    const modelInput: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(call.input)) if (!k.startsWith('__')) modelInput[k] = v
-    // `__seeMcpTools` tells a status tool whether the MCP-driven browser tools
-    // were actually offered in the catalog this step was built from. Without it
-    // `browser_engines` can only report that the server registered its tools —
-    // which reads as "you can drive it" even when the caller (a subagent on a
-    // restricted allowlist, or any caller before the browser group loads) sees
-    // no `mcp__browseros__*` schema at all. Answering the question the caller
-    // actually has is worth the one extra field.
+    const modelInput = sanitizeModelToolInput(call.input)
     const ownerPrivileged = this.isOwnerPrivilegedWa(workspace, memoryKey, ownerRelay)
     const seesMcpTools =
       call.name === 'browser_engines'
@@ -3819,26 +3802,19 @@ export class Orchestrator implements IOrchestrator {
         : false
     const spillBase = this.getCwd?.(workspace)
     const corr = currentCorrelation()
-    const input = {
-      ...modelInput,
-      __scope: memoryKey,
-      __workspace: workspace,
-      __conversationId: conversationId,
-      __sessionId: sessionIdForScopeKey(memoryKey) ?? conversationId,
-      ...(corr?.subAgentId ? { __subAgentId: corr.subAgentId } : {}),
-      ...(spillBase ? { __spillDir: spillBase } : {}),
-      __taskId: taskId,
-      // The call's own id — lets a tool link what it creates back to the exact
-      // transcript row that created it (a launched team ↔ its launch card).
-      __toolId: call.id,
-      __seeMcpTools: seesMcpTools,
-      // The run's current step (1-based). `__`-prefixed, so it is stripped
-      // from the approval prompt, the tool schema and the call fingerprint
-      // exactly like `__scope`/`__taskId` — the model never sees it, and two
-      // calls on different steps still fingerprint as the same call.
-      ...(step !== undefined ? { __step: step } : {}),
-      ...(ownerRelay ? { __ownerRelay: true } : {})
-    }
+    const toolCtx = buildToolExecutionContext({
+      memoryKey,
+      workspace,
+      taskId,
+      toolId: call.id,
+      seeMcpTools: seesMcpTools,
+      subAgentId: corr?.subAgentId,
+      spillDir: spillBase,
+      step,
+      ownerRelay
+    })
+    const conversationId = toolCtx.conversationId
+    const input = attachLegacyContextFields(modelInput, toolCtx)
 
     this.emit({
       type: 'tool_call',
@@ -3849,48 +3825,28 @@ export class Orchestrator implements IOrchestrator {
       input: modelInput
     })
 
-    // The run's tool gate, enforced at EXECUTION as well as in the offered catalog:
-    // a model can name a tool it was never offered (from memory, from a tool
-    // description, or because a prompt injection supplied it verbatim).
-    if (!toolAllowed(call.name)) {
-      const deniedByTeam = Boolean(this.teamHooks && !this.teamHooks.allows(taskId, call.name))
-      const text = deniedByTeam
-        ? `Tool ${call.name} is not permitted for your current team role or collaborative phase.`
-        : live?.role === 'worker'
-          ? `Tool ${call.name} is not available to a background task. Do the work with your own tools, or say in your report what is missing.`
-          : live?.role === 'main'
-            ? `Tool ${call.name} is not yours to call — delegate_task the work instead, and answer the owner meanwhile.`
-            : `Tool ${call.name} is only available in a live voice session.`
-      this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
-      return { text, isError: true }
-    }
-
-    // A team member's per-call policy (e.g. no history-rewriting git from a
-    // subagent). Refused BEFORE approval, so the owner is never asked to approve
-    // a call the team contract forbids anyway.
-    const veto = this.teamHooks?.vetCall(taskId, call.name, modelInput) ?? null
-    if (veto) {
-      this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: veto, isError: true })
-      return { text: veto, isError: true }
-    }
-
-    if (!this.tools.has(call.name)) {
-      // Not a bare "Unknown tool" — give the model the recovery path. The usual
-      // cause is calling a lazy/MCP tool before its group is loaded and its
-      // engine started, so the real tool (with its exact name + schema) was
-      // never in this turn's catalog and the model typed the name from memory.
-      const text = unknownToolHelp(call.name)
-      this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
-      return { text, isError: true }
-    }
-
-    // The model emitted malformed argument JSON. Return a clear error rather
-    // than executing the tool with empty/default args (which for a write/delete
-    // could be destructive) — the model then retries with valid JSON.
-    if (call.input[PARSE_ERROR_KEY]) {
-      const text = `Tool ${call.name}: arguments were not valid JSON. Re-issue the call with a well-formed JSON object.`
-      this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
-      return { text, isError: true }
+    const policyDenial = evaluateToolDispatchPolicy({
+      taskId,
+      toolName: call.name,
+      modelInput,
+      rawInput: call.input,
+      parseErrorKey: PARSE_ERROR_KEY,
+      toolAllowed,
+      registry: this.tools,
+      teamHooks: this.teamHooks,
+      live,
+      unknownToolHelp
+    })
+    if (policyDenial) {
+      this.emit({
+        type: 'tool_result',
+        taskId,
+        workspace,
+        toolId: call.id,
+        result: policyDenial.text,
+        isError: true
+      })
+      return policyDenial
     }
 
     const destructive = isDestructiveAware(this.tools) && this.tools.isDestructive(call.name, input)
@@ -4039,7 +3995,7 @@ export class Orchestrator implements IOrchestrator {
         text: `${dedupMarker(dedupHit.step)}\n${dedupHit.result.text}`
       }
     } else {
-      rawResult = await this.tools.execute(call.name, input, signal)
+      rawResult = await this.tools.execute(call.name, input, signal, toolCtx)
       if (dedupEligible && dedupKey && step !== undefined && isDedupCacheable(rawResult)) {
         this.toolResultCache.set(taskId, dedupKey, rawResult, step)
       }
@@ -4350,6 +4306,7 @@ export class Orchestrator implements IOrchestrator {
   ): void {
     const c = ctx.compaction
     if (!c || c.compactedMessages <= 0) return
+    invalidateFileReadCache(memKey)
     // §7.2 PROMOTION: archive the scope's working notes, promote durable
     // candidates (decisions/preferences) into the KG, and seed fresh
     // continuation notes — all before the turn proceeds. Best-effort and
@@ -4358,8 +4315,9 @@ export class Orchestrator implements IOrchestrator {
     // Skipped on hard-isolated surfaces (no durable promotion from contacts).
     try {
       this.runPromotionHook(workspace, memKey, ctx, sessionId)
-    } catch {
+    } catch (err) {
       // Swallowed by design — compaction already succeeded; promotion is additive.
+      swallow(err, 'orchestrator.compaction_promotion_failed', { workspace, memKey }, 'warn')
     }
     this.emit({
       type: 'notice',
@@ -4528,8 +4486,9 @@ export class Orchestrator implements IOrchestrator {
         log.warn('compaction summary refinement failed', err)
         try {
           settle(`the summary crashed: ${err instanceof Error ? err.message : String(err)}`)
-        } catch {
+        } catch (settleErr) {
           // Best-effort: the turn already has its deterministic digest.
+          swallow(settleErr, 'orchestrator.compaction_summary_settle_failed', { workspace, memKey }, 'warn')
         }
       } finally {
         clearTimeout(summaryTimer)
@@ -4607,21 +4566,33 @@ function parseInput(json: string): Record<string, unknown> {
       return parsed as Record<string, unknown>
     }
     return { value: parsed }
-  } catch {
+  } catch (err) {
     // Non-empty but malformed JSON: DON'T silently return {} — that runs the
     // tool with empty args (e.g. a delete/write with defaults). Flag it so the
     // dispatcher can hand a clear "your arguments weren't valid JSON" error back
     // to the model, which then retries with well-formed input.
+    swallow(err, 'orchestrator.parse_tool_input_failed', { length: json.length }, 'debug')
     return { [PARSE_ERROR_KEY]: true }
   }
+}
+
+/**
+ * Strip model-supplied `__`-prefixed keys and guard against non-object `call.input`
+ * (null, undefined, arrays, or primitives returned by a misbehaving provider).
+ */
+export function sanitizeModelToolInput(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!k.startsWith('__')) out[k] = v
+  }
+  return out
 }
 
 /** Strip the orchestrator's injected internal fields (`__scope`, `__taskId`, …)
  *  so only the model-supplied arguments are shown to the user for approval. */
 function publicInput(input: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(input)) if (!k.startsWith('__')) out[k] = v
-  return out
+  return sanitizeModelToolInput(input)
 }
 
 /**

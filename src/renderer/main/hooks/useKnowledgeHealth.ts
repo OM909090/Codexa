@@ -60,7 +60,7 @@ export function useKnowledgeHealth() {
   }, [load])
 
   const retry = useCallback(async (): Promise<boolean> => {
-    if (!hasBridge) return false
+    if (!hasBridge || !alive.current) return false
     setRetrying(true)
     try {
       const h = await codexa.retryKnowledgeIngest()

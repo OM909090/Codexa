@@ -13,6 +13,8 @@
  * fits the existing CSP.
  */
 
+import { safeGetItem, safeSetItem } from './safeStorage'
+
 export type ThemePreference = 'dark' | 'light' | 'system'
 export type ResolvedTheme = 'dark' | 'light'
 
@@ -25,12 +27,8 @@ export function isThemePreference(value: unknown): value is ThemePreference {
 }
 
 export function readStoredThemePreference(): ThemePreference | null {
-  try {
-    const raw = localStorage.getItem(THEME_STORAGE_KEY)
-    return isThemePreference(raw) ? raw : null
-  } catch {
-    return null
-  }
+  const raw = safeGetItem(THEME_STORAGE_KEY)
+  return isThemePreference(raw) ? raw : null
 }
 
 export function systemTheme(): ResolvedTheme {
@@ -53,11 +51,7 @@ export function applyResolvedTheme(theme: ResolvedTheme): void {
 export function applyThemePreference(pref: ThemePreference): ResolvedTheme {
   const resolved = resolveTheme(pref)
   applyResolvedTheme(resolved)
-  try {
-    localStorage.setItem(THEME_STORAGE_KEY, pref)
-  } catch {
-    // Private mode / unavailable storage: theme still applies this session.
-  }
+  safeSetItem(THEME_STORAGE_KEY, pref)
   return resolved
 }
 

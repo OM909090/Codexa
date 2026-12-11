@@ -8,10 +8,16 @@
 import type { ChatMessage } from '@shared/types'
 import type { ProviderSettings } from '@shared/settings'
 import type { ProviderStreamEvent } from '../contracts'
-import { tokenService, estimateToolTokens } from './TokenService'
+import { tokenService, estimateToolTokens, estimateMessageTokens } from './TokenService'
 import { normalizeConvo, fitToContext } from './conversation'
 import { effortWireValue } from './reasoning'
-import { effectiveMaxTokens, isOpenRouter } from './wire'
+import {
+  effectiveMaxTokens,
+  isOpenRouter,
+  isNativeOpenAI,
+  isOpenAIReasoningModel,
+  isStrictNoTempOpenAIModel
+} from './wire'
 import { providerImageUrlSync } from './image'
 import { parseSSE } from './stream'
 import { streamReadFailureKind } from './errorKind'
@@ -25,6 +31,14 @@ export interface OpenAIBuildContext {
   rawContextLength: number | undefined
   /** Whether the model supports reasoning/thinking (default: true). */
   supportsReasoning?: boolean
+  /** Model's resolved maximum single-response output tokens. */
+  maxOutputTokens?: number
+  /** Request the model's full maxOutputTokens ceiling on this call (compaction/subagents). */
+  requestMaxOutput?: boolean
+  /** Stable cache-routing key for OpenAI prompt caching (`prompt_cache_key`). */
+  cacheKey?: string
+  /** Omit `stream_options` when an older local/compat endpoint rejected it with 400. */
+  omitStreamOptions?: boolean
   /**
    * WhatsApp compaction-only context (non-privileged): the wire fitter must
    * never drop oldest turns to fit — see {@link fitToContext}. Absent ⇒ the
@@ -69,10 +83,10 @@ export function buildOpenAIBody(
   const normalized = normalizeConvo(messages.filter((m) => m.role !== 'system'), {
     keepAllImages: ctx.keepAllImages
   })
-  const maxOut = effectiveMaxTokens('openai', maxTokens, ctx.rawContextLength)
+  const maxOutSetting = effectiveMaxTokens('openai', maxTokens, ctx.rawContextLength, ctx.maxOutputTokens)
   const systemTokens = tokenService.countText(system)
   const toolTokens = estimateToolTokens(tools)
-  const fitted = fitToContext(normalized, ctx.contextWindow, maxOut || 8192, systemTokens + toolTokens, {
+  const fitted = fitToContext(normalized, ctx.contextWindow, maxOutSetting || 8192, systemTokens + toolTokens, {
     preserveHistory: ctx.preserveHistory
   })
 
@@ -80,29 +94,54 @@ export function buildOpenAIBody(
   if (system) oaMessages.push({ role: 'system', content: system })
   for (const m of fitted) oaMessages.push(...toOpenAIMessages(m, stripImages))
 
+  const nativeOpenAI = isNativeOpenAI(p.baseURL)
   const reasoningSupported = ctx.supportsReasoning !== false
   const reasoningOn = Boolean(reasoningSupported && reasoningEffort && reasoningEffort !== 'off')
   const body: Record<string, unknown> = {
     model,
     stream: true,
-    stream_options: { include_usage: true },
+    ...(ctx.omitStreamOptions ? {} : { stream_options: { include_usage: true } }),
     messages: oaMessages
   }
-  // 0 = auto → omit max_tokens so the model uses its own default ceiling.
-  if (maxOut > 0) body.max_tokens = maxOut
+
+  // Output token ceiling:
+  //  • Explicit user/call maxTokens > 0 is honored (clamped safely to remaining room when huge).
+  //  • When requestMaxOutput is set (compaction / subagents) and maxTokens is auto (0),
+  //    explicitly request the model's full maxOutputTokens so OpenAI-compatible providers
+  //    (DeepSeek, Groq, Ollama, OpenRouter) don't silently cap replies at 4,096 tokens.
+  let wireMaxOut = maxOutSetting
+  if (wireMaxOut <= 0 && ctx.requestMaxOutput) {
+    const inputTokens =
+      systemTokens + toolTokens + fitted.reduce((n, m) => n + estimateMessageTokens(m), 0)
+    const remaining = Math.max(1024, ctx.contextWindow - inputTokens - 512)
+    const modelCeil = ctx.maxOutputTokens && ctx.maxOutputTokens > 0 ? ctx.maxOutputTokens : 32_768
+    wireMaxOut = Math.min(modelCeil, remaining)
+  } else if (wireMaxOut > 0 && ctx.maxOutputTokens && ctx.maxOutputTokens > 0) {
+    wireMaxOut = Math.min(wireMaxOut, ctx.maxOutputTokens)
+  }
+  if (wireMaxOut > 0) {
+    if (nativeOpenAI && isOpenAIReasoningModel(model)) {
+      body.max_completion_tokens = wireMaxOut
+    } else {
+      body.max_tokens = wireMaxOut
+    }
+  }
+  // Native OpenAI prompt-cache routing affinity (pins requests for the same
+  // session to the same warm cache bucket when promptCache is enabled).
+  if (p.promptCache !== false && nativeOpenAI && ctx.cacheKey) {
+    body.prompt_cache_key = ctx.cacheKey
+  }
   if (tools.length > 0) {
     body.tools = tools.map(toOpenAITool)
     body.tool_choice = 'auto'
   }
   // Reasoning: OpenRouter understands top-level `reasoning.effort`; native
-  // OpenAI-compatible endpoints use `reasoning_effort`. The level is sent
-  // verbatim — the UI only offers levels this model advertised, and the
-  // provider service clamps stale settings before they get here.
+  // OpenAI-compatible endpoints use `reasoning_effort`.
   if (reasoningOn) {
     const level = effortWireValue(reasoningEffort)
     if (isOpenRouter(p.baseURL)) body.reasoning = { effort: level }
     else body.reasoning_effort = level
-  } else {
+  } else if (!(nativeOpenAI && isStrictNoTempOpenAIModel(model))) {
     body.temperature = temperature
   }
   return body
@@ -352,7 +391,7 @@ export async function* parseOpenAIStream(
       }
       const delta = choice?.delta
       if (delta) {
-        const reasoning = delta.reasoning ?? delta.reasoning_content
+        const reasoning = delta.reasoning ?? delta.reasoning_content ?? delta.thinking
         if (typeof reasoning === 'string' && reasoning) {
           yield { type: 'reasoning', text: reasoning, ...(servedModel ? { servedModel } : {}) }
         }
@@ -387,10 +426,18 @@ export async function* parseOpenAIStream(
       }
       if (chunk.usage) {
         sawUsage = true
-        usageInput = chunk.usage.prompt_tokens ?? usageInput
-        usageOutput = chunk.usage.completion_tokens ?? usageOutput
-        usageCached = chunk.usage.prompt_tokens_details?.cached_tokens ?? usageCached
-        usageReasoning = chunk.usage.completion_tokens_details?.reasoning_tokens ?? usageReasoning
+        const u = chunk.usage
+        usageInput = u.prompt_tokens ?? u.input_tokens ?? usageInput
+        usageOutput = u.completion_tokens ?? u.output_tokens ?? usageOutput
+        usageCached =
+          u.prompt_tokens_details?.cached_tokens ??
+          u.prompt_cache_hit_tokens ??
+          u.cache_read_input_tokens ??
+          usageCached
+        usageReasoning =
+          u.completion_tokens_details?.reasoning_tokens ??
+          u.output_tokens_details?.reasoning_tokens ??
+          usageReasoning
       }
     }
     // Emit any tool that never received a name (fallback) so its args aren't

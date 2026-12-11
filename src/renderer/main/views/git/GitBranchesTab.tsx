@@ -1,8 +1,12 @@
 import { useEffect, useState } from 'react'
 import { GitBranchPlus } from 'lucide-react'
 import type { GitBranches, GitLocalBranch, GitOpResult, GitOperation, GitRemoteBranch, GitTag } from '@shared/gitTypes'
+import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../../lib/api'
+import { confirmDialog } from '../../lib/confirmDialog'
+import { errorText } from '../../lib/format'
 import { Button } from '../../components/Button'
+import { pushToast } from '../../components/Toast'
 import type { GitRepoView } from '../../hooks/useGitRepo'
 import './git.css'
 
@@ -60,7 +64,8 @@ function useBranches(root: string | null, stamp: string): { data: GitBranches | 
       .then((b) => {
         if (alive) setData(b)
       })
-      .catch(() => {
+      .catch((err) => {
+        swallow(err, 'ui.git_branches_load_failed', { root })
         if (alive) setData({ local: [], remote: [] })
       })
     return () => {
@@ -81,7 +86,8 @@ function useTags(root: string | null, stamp: string): GitTag[] | undefined {
       .then((t) => {
         if (alive) setTags(t)
       })
-      .catch(() => {
+      .catch((err) => {
+        swallow(err, 'ui.git_tags_load_failed', { root })
         if (alive) setTags([])
       })
     return () => {
@@ -128,9 +134,20 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
       const res = await act(op)
       reload()
       return res
+    } catch (err) {
+      swallow(err, 'ui.git_branch_op_failed', { op: op.op })
+      pushToast(`Git operation failed: ${errorText(err, 'unknown error')}`, 'error')
+      return { ok: false, message: errorText(err, 'Git operation failed') }
     } finally {
       setBusy(false)
     }
+  }
+
+  const fire = (p: Promise<unknown>, label: string): void => {
+    void p.catch((err) => {
+      swallow(err, 'ui.git_branch_action_failed', { label })
+      pushToast(`${label} failed: ${errorText(err, 'unknown error')}`, 'error')
+    })
   }
 
   const createBranch = async (): Promise<void> => {
@@ -152,7 +169,11 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
   const rebaseOnto = async (name: string): Promise<void> => {
     let res = await run({ op: 'rebase', onto: name })
     if (!res.ok && res.code === 'needs_confirmation') {
-      if (!window.confirm(`${res.message}\n\nRebase ${current} onto ${name}?`)) return
+      const confirmed = await confirmDialog(`${res.message}\n\nRebase ${current} onto ${name}?`, {
+        title: 'Confirm rebase',
+        confirmLabel: 'Rebase'
+      })
+      if (!confirmed) return
       res = await run({ op: 'rebase', onto: name, confirmed: true })
     }
   }
@@ -160,27 +181,47 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
   const forcePush = async (): Promise<void> => {
     const res = await run({ op: 'push', forceWithLease: true })
     if (!res.ok && res.code === 'needs_confirmation') {
-      if (!window.confirm(`${res.message}\n\nForce-push ${current} to its upstream?`)) return
+      const confirmed = await confirmDialog(`${res.message}\n\nForce-push ${current} to its upstream?`, {
+        title: 'Confirm force push',
+        confirmLabel: 'Force push'
+      })
+      if (!confirmed) return
       await run({ op: 'push', forceWithLease: true, confirmed: true })
     }
   }
 
   const deleteLocal = async (name: string): Promise<void> => {
-    if (!window.confirm(`Delete the local branch ${name}?\n\nIts commits stay in the repository until they are garbage collected. Only the name goes away.`)) return
+    const confirmed = await confirmDialog(
+      `Delete the local branch ${name}?\n\nIts commits stay in the repository until they are garbage collected. Only the name goes away.`,
+      { title: 'Delete local branch?', confirmLabel: 'Delete branch' }
+    )
+    if (!confirmed) return
     const res = await run({ op: 'branch-delete', name })
     if (!res.ok && /not fully merged/i.test(`${res.message} ${res.detail ?? ''}`)) {
-      if (!window.confirm(`${name} has commits that are not merged anywhere else.\n\nDelete it anyway? Those commits can then be recovered only from the reflog.`)) return
+      const forceConfirmed = await confirmDialog(
+        `${name} has commits that are not merged anywhere else.\n\nDelete it anyway? Those commits can then be recovered only from the reflog.`,
+        { title: 'Force-delete unmerged branch?', confirmLabel: 'Force delete' }
+      )
+      if (!forceConfirmed) return
       await run({ op: 'branch-delete', name, force: true, confirmed: true })
     }
   }
 
   const deleteTag = async (name: string): Promise<void> => {
-    if (!window.confirm(`Delete the tag ${name}?\n\nOnly the local tag goes away. A tag already pushed stays on its remote until it is deleted there too.`)) return
+    const confirmed = await confirmDialog(
+      `Delete the tag ${name}?\n\nOnly the local tag goes away. A tag already pushed stays on its remote until it is deleted there too.`,
+      { title: 'Delete tag?', confirmLabel: 'Delete tag' }
+    )
+    if (!confirmed) return
     await run({ op: 'tag-delete', name, confirmed: true })
   }
 
   const deleteRemote = async (remote: string, branch: string): Promise<void> => {
-    if (!window.confirm(`Delete ${branch} on ${remote}?\n\nCollaborators lose this branch on the remote.`)) return
+    const confirmed = await confirmDialog(
+      `Delete ${branch} on ${remote}?\n\nCollaborators lose this branch on the remote.`,
+      { title: 'Delete remote branch?', confirmLabel: 'Delete remote branch' }
+    )
+    if (!confirmed) return
     await run({ op: 'remote-branch-delete', remote, branch, confirmed: true })
   }
 
@@ -224,7 +265,7 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
           className="cdx-git__form"
           onSubmit={(e) => {
             e.preventDefault()
-            void createBranch()
+            fire(createBranch(), 'Create branch')
           }}
         >
           <input
@@ -266,7 +307,7 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
           className="cdx-git__form"
           onSubmit={(e) => {
             e.preventDefault()
-            void applyEdit()
+            fire(applyEdit(), 'Update branch')
           }}
         >
           <span className="cdx-git__stat">{editing.kind === 'rename' ? `Rename ${editing.name}` : `Upstream for ${editing.name}`}</span>
@@ -330,7 +371,7 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
                 {isOpen && (
                   <div className="cdx-git__row-actions cdx-git__row-actions--open">
                     {!b.current && (
-                      <Button size="xs" variant="outline" disabled={busy} onClick={() => void run({ op: 'checkout', ref: b.name })}>
+                      <Button size="xs" variant="outline" disabled={busy} onClick={() => fire(run({ op: 'checkout', ref: b.name }), 'Checkout')}>
                         Switch
                       </Button>
                     )}
@@ -340,7 +381,7 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
                         variant="outline"
                         disabled={busy}
                         title="Stash your uncommitted changes, switch, and leave them in the stash"
-                        onClick={() => void run({ op: 'checkout', ref: b.name, stashFirst: true })}
+                        onClick={() => fire(run({ op: 'checkout', ref: b.name, stashFirst: true }), 'Stash & switch')}
                       >
                         Stash &amp; switch
                       </Button>
@@ -351,7 +392,7 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
                         variant="outline"
                         disabled={busy}
                         title={`Merge ${b.name} into ${current}`}
-                        onClick={() => void run({ op: 'merge', ref: b.name, mode: mergeStyle })}
+                        onClick={() => fire(run({ op: 'merge', ref: b.name, mode: mergeStyle }), 'Merge')}
                       >
                         Merge into {current}
                       </Button>
@@ -362,7 +403,7 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
                         variant="outline"
                         disabled={busy}
                         title={`Replay ${current} on top of ${b.name}. Rewrites ${current}'s commits.`}
-                        onClick={() => void rebaseOnto(b.name)}
+                        onClick={() => fire(rebaseOnto(b.name), 'Rebase')}
                       >
                         Rebase {current} onto this
                       </Button>
@@ -373,7 +414,7 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
                         variant="outline"
                         disabled={busy}
                         title="Overwrite the upstream with this branch, but only if nobody pushed since your last fetch (--force-with-lease)"
-                        onClick={() => void forcePush()}
+                        onClick={() => fire(forcePush(), 'Force push')}
                       >
                         Force push (with lease)
                       </Button>
@@ -389,7 +430,7 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
                       </Button>
                     )}
                     {b.upstream && (
-                      <Button size="xs" variant="outline" disabled={busy} onClick={() => void run({ op: 'unset-upstream', branch: b.name })}>
+                      <Button size="xs" variant="outline" disabled={busy} onClick={() => fire(run({ op: 'unset-upstream', branch: b.name }), 'Unset upstream')}>
                         Unset upstream
                       </Button>
                     )}
@@ -397,7 +438,7 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
                       Rename…
                     </Button>
                     {!b.current && (
-                      <Button size="xs" variant="ghost" disabled={busy} onClick={() => void deleteLocal(b.name)}>
+                      <Button size="xs" variant="ghost" disabled={busy} onClick={() => fire(deleteLocal(b.name), 'Delete branch')}>
                         Delete…
                       </Button>
                     )}
@@ -436,16 +477,16 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
                       variant="outline"
                       disabled={busy || alreadyLocal}
                       title={alreadyLocal ? `A local branch named ${r.branch} already exists` : `Create ${r.branch} locally and track ${r.name}`}
-                      onClick={() => void run({ op: 'branch-track', remoteBranch: r.name })}
+                      onClick={() => fire(run({ op: 'branch-track', remoteBranch: r.name }), 'Track branch')}
                     >
                       Check out locally
                     </Button>
                     {current && (
-                      <Button size="xs" variant="outline" disabled={busy} onClick={() => void run({ op: 'merge', ref: r.name, mode: mergeStyle })}>
+                      <Button size="xs" variant="outline" disabled={busy} onClick={() => fire(run({ op: 'merge', ref: r.name, mode: mergeStyle }), 'Merge')}>
                         Merge into {current}
                       </Button>
                     )}
-                    <Button size="xs" variant="ghost" disabled={busy} onClick={() => void deleteRemote(r.remote, r.branch)}>
+                    <Button size="xs" variant="ghost" disabled={busy} onClick={() => fire(deleteRemote(r.remote, r.branch), 'Delete remote branch')}>
                       Delete on {r.remote}…
                     </Button>
                   </div>
@@ -484,11 +525,11 @@ export function GitBranchesTab({ view }: GitBranchesTabProps) {
                       variant="outline"
                       disabled={busy}
                       title="Move HEAD to this tag without a branch"
-                      onClick={() => void run({ op: 'checkout', ref: t.name, detach: true })}
+                      onClick={() => fire(run({ op: 'checkout', ref: t.name, detach: true }), 'Checkout tag')}
                     >
                       Check out (detached)
                     </Button>
-                    <Button size="xs" variant="ghost" disabled={busy} onClick={() => void deleteTag(t.name)}>
+                    <Button size="xs" variant="ghost" disabled={busy} onClick={() => fire(deleteTag(t.name), 'Delete tag')}>
                       Delete tag…
                     </Button>
                   </div>

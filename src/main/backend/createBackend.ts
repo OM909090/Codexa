@@ -1,4 +1,4 @@
-import { app, BrowserWindow, desktopCapturer, screen as electronScreen, session as electronSession } from 'electron'
+import { app, type BrowserWindow, desktopCapturer, screen as electronScreen, session as electronSession } from 'electron'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { dataDir, augmentedPath, dataSubdir } from '../core/paths'
@@ -6,7 +6,8 @@ import { mkdirSync, existsSync, statSync, readdirSync, renameSync, readFileSync 
 import { execFile, spawn } from 'node:child_process'
 import { createLogger, logEvent } from '@shared/logger'
 import { IPC } from '@shared/ipc'
-import { isHardIsolatedWorkspace, type ChatMessage, type WorkspaceId } from '@shared/types'
+import { isHardIsolatedWorkspace, type ChatMessage, type IslandState, type VoiceState, type WorkspaceId } from '@shared/types'
+import type { CallStatus } from '@shared/callModel'
 import { MAX_CHAT_MEDIA_PER_MESSAGE } from '@shared/attachmentLimits'
 import { Container } from '../di/Container'
 import {
@@ -134,7 +135,6 @@ import { UnifiedSourceRepository } from '../db/repositories/UnifiedSourceReposit
 import {
   configureEmbeddingProviderRegistry,
 } from '../memory/embedding/EmbeddingProviderRegistry'
-import type { CloudEmbedProviderConfig } from '../memory/embedding/CloudEmbeddingProvider'
 import { ApprovalService } from '../chat/ApprovalService'
 import { AskService } from '../chat/AskService'
 import { SessionService } from '../chat/SessionService'
@@ -411,8 +411,12 @@ export async function createBackend(container = new Container()): Promise<Backen
       discardCandidate: async (task) => {
         const candidateBranch = `${task.branchName}-candidate`
         const candidatePath = `${task.worktreePath}-candidate`
-        await gitService.removeWorktree(task.repositoryRoot, candidatePath, { force: true }).catch(() => undefined)
-        await gitService.deleteBranch(task.repositoryRoot, candidateBranch).catch(() => undefined)
+        await gitService
+          .removeWorktree(task.repositoryRoot, candidatePath, { force: true })
+          .catch((err: unknown) => swallow(err, 'backend.discard_candidate_worktree', { taskId: task.taskId }, 'debug'))
+        await gitService
+          .deleteBranch(task.repositoryRoot, candidateBranch)
+          .catch((err: unknown) => swallow(err, 'backend.discard_candidate_branch', { taskId: task.taskId }, 'debug'))
       }
     })
   )
@@ -469,7 +473,7 @@ export async function createBackend(container = new Container()): Promise<Backen
   // `access.full['telegran']` (a typo) would have compiled and silently answered
   // undefined. `ipc.ts` already declared the intended shape when resolving it;
   // stating it here too means the producer and the consumer agree.
-  const access = container.register(KEYS.access, { full: {} as Partial<Record<WorkspaceId, boolean>> })
+  const access = container.register<{ full: Partial<Record<WorkspaceId, boolean>> }>(KEYS.access, { full: {} })
   // Telegram is the owner's OWN single-purpose bridge (one authorized chat id),
   // so it runs with FULL ACCESS ALWAYS — no workspace jail, no path/credential
   // firewall — by design. That is what lets an agent on that channel reach any
@@ -573,8 +577,15 @@ export async function createBackend(container = new Container()): Promise<Backen
       pathValidator,
       isFullAccess,
       (info) => {
-        generationSnapshots.onFileWrite(info)
-        void workspaceTreeHolder.current?.onPathChanged(info.absPath)
+        Promise.resolve(generationSnapshots.onFileWrite(info)).catch((err: unknown) =>
+          swallow(err, 'backend.generation_snapshot_write', { path: info.absPath }, 'debug')
+        )
+        const treePromise = workspaceTreeHolder.current?.onPathChanged(info.absPath)
+        if (treePromise) {
+          treePromise.catch((err: unknown) =>
+            swallow(err, 'backend.workspace_tree_change', { path: info.absPath }, 'debug')
+          )
+        }
       },
       () => currentSandbox(),
       backgroundCommands,
@@ -641,7 +652,9 @@ export async function createBackend(container = new Container()): Promise<Backen
     createDocumentTools(documents, {
       // Fire-and-forget: revealing the viewer must never fail the tool.
       openInViewer: (rel, ws, conv) => {
-        void fileViewer.open(rel, ws, conv)
+        fileViewer.open(rel, ws, conv).catch((err: unknown) =>
+          swallow(err, 'backend.file_viewer_open', { workspace: ws }, 'debug')
+        )
       },
       ingestion: () => container.resolveOptional<IngestionCoordinator>(KEYS.ingestion) ?? undefined
     })
@@ -768,7 +781,8 @@ export async function createBackend(container = new Container()): Promise<Backen
         const session = container.resolveOptional<ISessionService>(KEYS.session)
         try {
           return (session?.listState() ?? []).some((s) => s.workspace === workspace && s.status === 'running')
-        } catch {
+        } catch (err) {
+          swallow(err, 'backend.call_probe_active_run', { workspace }, 'debug')
           return false
         }
       },
@@ -776,7 +790,8 @@ export async function createBackend(container = new Container()): Promise<Backen
         const approvalSvc = container.resolveOptional<IApprovalService>(KEYS.approval)
         try {
           return approvalSvc?.hasPending?.(workspace) ?? false
-        } catch {
+        } catch (err) {
+          swallow(err, 'backend.call_probe_approval', { workspace }, 'debug')
           return false
         }
       },
@@ -784,13 +799,14 @@ export async function createBackend(container = new Container()): Promise<Backen
         const store = container.resolveOptional<TaskStore>(KEYS.liveTasks)
         try {
           return (store?.list() ?? []).some((t) => t.workspace === workspace && !isLiveTerminal(t.status))
-        } catch {
+        } catch (err) {
+          swallow(err, 'backend.call_probe_live_tasks', { workspace }, 'debug')
           return false
         }
       }
     }))
     container.register(KEYS.calls, calls)
-    container.registerDisposable('calls', () => void calls.dispose())
+    container.registerDisposable('calls', () => calls.dispose())
     tools.registerAll(createCallTools(bus, calls))
 
     // The owner's call policy lives in settings (`settings.calls`) and the
@@ -821,7 +837,7 @@ export async function createBackend(container = new Container()): Promise<Backen
         correlationId: string
         workspace: WorkspaceId
         taskId: string | null
-        status: import('@shared/callModel').CallStatus
+        status: CallStatus
         endReason: string | null
         decisions: string[]
       }
@@ -855,8 +871,8 @@ export async function createBackend(container = new Container()): Promise<Backen
             content: text,
             timestamp: Date.now()
           })
-        } catch {
-          // best-effort
+        } catch (err) {
+          swallow(err, 'backend.call_outcome_ingest', { callId: completion.callId }, 'debug')
         }
 
         bus.emit('agent:event', {
@@ -891,12 +907,14 @@ export async function createBackend(container = new Container()): Promise<Backen
     // function, so it is read on the first turn rather than at construction —
     // a phone can only claim a call long after the app has booted.
     let agentTurn: CallAgentTurn | null = null
+    const gatewayHost = (process.env.CODEXA_GATEWAY_HOST ?? '127.0.0.1').trim() || '127.0.0.1'
     const gateway = new CallGatewayServer({
       orchestrator: calls,
       repo: new CallRepository(db),
       directory: createAgentDirectory(),
       bus,
-      host: '0.0.0.0',
+      host: gatewayHost,
+      allowInsecureLan: process.env.CODEXA_GATEWAY_ALLOW_LAN === '1',
       port: Number(process.env.CODEXA_GATEWAY_PORT ?? 8787),
       voice: {
         config,
@@ -909,12 +927,17 @@ export async function createBackend(container = new Container()): Promise<Backen
       // request rather than at construction, for the same reason as `chat`.
       sessions: {
         list: (limit) =>
-          (container.resolveOptional<ISessionService>(KEYS.session)?.list(limit) ?? []) as never
+          (container.resolveOptional<ISessionService>(KEYS.session)?.list(limit) ?? []).map((s) => ({
+            id: s.id,
+            title: s.title,
+            workspace: s.workspace,
+            createdAt: s.createdAt
+          }))
       }
     })
     container.register(KEYS.callGateway, gateway)
     deliveryTarget.gateway = gateway
-    container.registerDisposable('call-gateway', () => void gateway.stop())
+    container.registerDisposable('call-gateway', () => gateway.stop())
     gateway
       .start()
       .then(({ port }) => logEvent('calls', 'gateway_ready', { port }))
@@ -1084,7 +1107,7 @@ export async function createBackend(container = new Container()): Promise<Backen
       if (!embedCfg || embedCfg.provider === 'local') return
       configureEmbeddingProviderRegistry({
         primary: {
-          type: embedCfg.provider as CloudEmbedProviderConfig['type'],
+          type: embedCfg.provider,
           ...(embedCfg.apiKey ? { apiKey: embedCfg.apiKey } : {}),
           model: embedCfg.model,
           dim: embedCfg.dim,
@@ -1152,7 +1175,9 @@ export async function createBackend(container = new Container()): Promise<Backen
       )
     )
     fabricIngestor.start()
-    const unsubFabricIngest = bus.on('knowledge:changed', () => void fabricIngestor.runPass())
+    const unsubFabricIngest = bus.on('knowledge:changed', () => {
+      fabricIngestor.runPass().catch((err: unknown) => swallow(err, 'backend.fabric_ingest_pass', {}, 'debug'))
+    })
     container.registerDisposable('knowledge.fabric.ingestor', () => {
       unsubFabricIngest()
       fabricIngestor.dispose()
@@ -1244,8 +1269,8 @@ export async function createBackend(container = new Container()): Promise<Backen
             contentFormat: 'text',
             content: row.content,
           })
-        } catch {
-          // Never break the turn for the index.
+        } catch (err) {
+          swallow(err, 'backend.session_turn_ingest', { sessionId: row.sessionId }, 'debug')
         }
       }
     }
@@ -1347,8 +1372,8 @@ export async function createBackend(container = new Container()): Promise<Backen
           { status: 'error', output: typeof ev.message === 'string' ? ev.message.slice(0, 2000) : undefined },
         )
       }
-    } catch {
-      // Ledger settling must never break the event bus.
+    } catch (err) {
+      swallow(err, 'backend.schedule_settle_run', {}, 'debug')
     }
   })
 
@@ -1365,7 +1390,8 @@ export async function createBackend(container = new Container()): Promise<Backen
         if (m && m.role === 'assistant' && m.content.trim()) return m.content.slice(0, 2000)
       }
       return undefined
-    } catch {
+    } catch (err) {
+      swallow(err, 'backend.last_assistant_text', { taskId }, 'debug')
       return undefined
     }
   }
@@ -1610,7 +1636,9 @@ export async function createBackend(container = new Container()): Promise<Backen
   // setting. Degrades to a no-op when the voice venv isn't installed.
   const wakeWord = new WakeWordEngine({
     onWake: () => voice.onWakeDetected(),
-    onUtterance: (wav) => { void voice.ingestWavFile(wav) }
+    onUtterance: (wav) => {
+      voice.ingestWavFile(wav).catch((err: unknown) => swallow(err, 'backend.wakeword_ingest', {}, 'debug'))
+    }
   })
   const syncWakeWord = (): void => {
     // Settings diagnostics (§2.24): record which voice key made this consumer
@@ -1619,8 +1647,11 @@ export async function createBackend(container = new Container()): Promise<Backen
     const reacted = changedUnder(config.lastChange(), 'voice')
     if (reacted.length > 0) log.info('wakeword sync reacting to settings change:', reacted.join(', '))
     const v = config.get().voice
-    if (v.enabled && v.wakeWord) void wakeWord.start()
-    else void wakeWord.stop()
+    if (v.enabled && v.wakeWord) {
+      wakeWord.start().catch((err: unknown) => swallow(err, 'backend.wakeword_start', {}, 'warn'))
+    } else {
+      wakeWord.stop().catch((err: unknown) => swallow(err, 'backend.wakeword_stop', {}, 'debug'))
+    }
   }
   container.registerDisposable('wakeword', () => wakeWord.dispose())
   container.register(KEYS.file, new FileService(pathValidator, () => config.get().limits))
@@ -1647,7 +1678,9 @@ export async function createBackend(container = new Container()): Promise<Backen
   container.registerDisposable('telegram', () => telegram.stop())
   bus.on('settings:changed', syncWakeWord)
   // Restart the bot when telegram settings change (no-op if unchanged).
-  bus.on('settings:changed', () => { void telegram.reconfigure() })
+  bus.on('settings:changed', () => {
+    telegram.reconfigure().catch((err: unknown) => swallow(err, 'backend.telegram_reconfigure', {}, 'warn'))
+  })
 
   // ── WhatsApp master–worker system ────────────────────────────────────────
   // One master, one persistent worker per chat. The registry, the instruction
@@ -1720,7 +1753,9 @@ export async function createBackend(container = new Container()): Promise<Backen
     tools.registerAll(createWhatsAppHistoryTools({ archive: whatsapp.archive(), ownerName: () => whatsapp.ownerName() }))
   }
   // Connect/disconnect WhatsApp when its enabled flag changes.
-  bus.on('settings:changed', () => { void whatsapp.reconfigure() })
+  bus.on('settings:changed', () => {
+    whatsapp.reconfigure().catch((err: unknown) => swallow(err, 'backend.whatsapp_reconfigure', {}, 'warn'))
+  })
   // Re-arm the update re-check when its interval is changed in Settings (a
   // no-op until post-init has started the service).
   bus.on('settings:changed', () => updateService.reconfigure())
@@ -1886,10 +1921,10 @@ export async function createBackend(container = new Container()): Promise<Backen
   // state change that transferred ownership would be routed to the previous owner.
   const audio = { islandPinned: config.get().island.mode === 'persistent', islandVoice: false }
   bus.on('island:state', (s) => {
-    audio.islandPinned = (s as import('@shared/types').IslandState).mode === 'persistent'
+    audio.islandPinned = (s as IslandState).mode === 'persistent'
   })
   bus.on('voice:state', (v) => {
-    const st = v as import('@shared/types').VoiceState
+    const st = v as VoiceState
     audio.islandVoice = st.island === true || st.continuous === true
   })
   /** True when the island pill — not the main window — should play speech. This
@@ -2106,7 +2141,10 @@ export async function createBackend(container = new Container()): Promise<Backen
   // is configured; a slow/failing feed can never affect boot.
   lifecycle.onDetached('post-init', 'update.check', () => { updateService.start() }, 3_000)
   // Arm the offline wake word if the user enabled it (non-blocking).
-  lifecycle.on('post-init', 'wakeword.start', () => { const v = config.get().voice; if (v.enabled && v.wakeWord) void wakeWord.start() })
+  lifecycle.onDetached('post-init', 'wakeword.start', async () => {
+    const v = config.get().voice
+    if (v.enabled && v.wakeWord) await wakeWord.start()
+  })
   // Probe for the optional native tools the voice/desktop features rely on and
   // report which are missing so the renderer can warn the user (the event had
   // no producer before, so the dependency banner never fired).
@@ -2260,7 +2298,12 @@ async function runValidationCommand(cmd: ValidationCommand): Promise<{ ok: boole
     // leader on posix, so a timeout reaps the whole tree (npm → node → workers),
     // not just the direct child.
     const detached = process.platform !== 'win32'
-    const child = spawn(cmd.argv[0]!, cmd.argv.slice(1), {
+    const [bin, ...restArgs] = cmd.argv
+    if (!bin) {
+      resolve({ ok: false, output: 'validation command argv is empty' })
+      return
+    }
+    const child = spawn(bin, restArgs, {
       cwd: cmd.cwd,
       env: { ...scrubSecretEnv(process.env), CI: '1' },
       detached,
@@ -2280,12 +2323,13 @@ async function runValidationCommand(cmd: ValidationCommand): Promise<{ ok: boole
       try {
         if (detached && child.pid) process.kill(-child.pid, 'SIGKILL')
         else child.kill('SIGKILL')
-      } catch {
+      } catch (groupErr) {
+        swallow(groupErr, 'backend.validation_kill_group', { label: cmd.label }, 'debug')
         // The group may already be gone; fall back to the direct child.
         try {
           child.kill('SIGKILL')
-        } catch {
-          /* the process may have exited between the timeout and the kill */
+        } catch (childErr) {
+          swallow(childErr, 'backend.validation_kill_child', { label: cmd.label }, 'debug')
         }
       }
       resolve({ ok: false, output: `${output}\n[the check timed out and was stopped]` })

@@ -1,7 +1,10 @@
 import { useMemo, useState } from 'react'
 import { ChevronDown, ChevronRight, Undo2 } from 'lucide-react'
-import type { GitAttribution, GitChangeKind, GitWorkingFile, GitWorkingTree } from '@shared/gitTypes'
+import type { GitAttribution, GitChangeKind, GitOperation, GitWorkingFile, GitWorkingTree } from '@shared/gitTypes'
 import type { GitRepoView } from '../../hooks/useGitRepo'
+import { confirmDialog } from '../../lib/confirmDialog'
+import { errorText } from '../../lib/format'
+import { pushToast } from '../../components/Toast'
 
 const LETTER: Record<GitChangeKind, string> = {
   modified: 'M',
@@ -61,12 +64,21 @@ export function ChangeList({ view, selected, onSelect }: ChangeListProps) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const toggle = (k: string) => setCollapsed((c) => ({ ...c, [k]: !c[k] }))
 
-  const stage = (paths: string[]) => void act({ op: 'stage', paths })
-  const unstage = (paths: string[]) => void act({ op: 'unstage', paths })
-  const discard = (f: GitWorkingFile) => {
+  const safeAct = (op: GitOperation) => {
+    void act(op).catch((err) => {
+      pushToast(`Git operation failed: ${errorText(err, 'unknown error')}`, 'error')
+    })
+  }
+  const stage = (paths: string[]) => safeAct({ op: 'stage', paths })
+  const unstage = (paths: string[]) => safeAct({ op: 'unstage', paths })
+  const discard = async (f: GitWorkingFile) => {
     const what = f.untracked ? 'Delete the new file' : 'Throw away the edits in'
-    if (!window.confirm(`${what} ${f.path}?\n\nThis cannot be undone. Your other changes are kept.`)) return
-    void act({ op: 'discard', paths: [f.path], confirmed: true })
+    const confirmed = await confirmDialog(
+      `${what} ${f.path}?\n\nThis cannot be undone. Your other changes are kept.`,
+      { title: f.untracked ? 'Delete file?' : 'Discard changes?', confirmLabel: f.untracked ? 'Delete' : 'Discard' }
+    )
+    if (!confirmed) return
+    safeAct({ op: 'discard', paths: [f.path], confirmed: true })
   }
 
   const group = (
@@ -139,7 +151,7 @@ export function ChangeList({ view, selected, onSelect }: ChangeListProps) {
                     <button
                       type="button"
                       className="cdx-git__icon"
-                      onClick={() => discard(f)}
+                      onClick={() => { void discard(f).catch((err) => pushToast(`Discard failed: ${errorText(err, 'unknown error')}`, 'error')) }}
                       title={f.untracked ? 'Delete this new file' : 'Discard this file’s edits'}
                       aria-label={`Discard changes in ${f.path}`}
                     >
@@ -164,15 +176,15 @@ export function ChangeList({ view, selected, onSelect }: ChangeListProps) {
       {group('conflicts', 'Conflicts', groups.conflicts, 'conflict')}
       {group('staged', 'Staged changes', groups.staged, 'index', {
         label: 'Unstage all',
-        run: () => void act({ op: 'unstage-all' })
+        run: () => safeAct({ op: 'unstage-all' })
       })}
       {group('unstaged', 'Changes', groups.unstaged, 'worktree', {
         label: 'Stage all',
-        run: () => void act({ op: 'stage-all' })
+        run: () => safeAct({ op: 'stage-all' })
       })}
       {group('untracked', 'Untracked', groups.untracked, 'untracked', {
         label: 'Stage all',
-        run: () => void act({ op: 'stage-all' })
+        run: () => safeAct({ op: 'stage-all' })
       })}
     </div>
   )

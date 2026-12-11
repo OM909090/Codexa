@@ -438,6 +438,11 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
 
   const copyText = useCallback(async (text: string, label: string) => {
     try {
+      if (typeof navigator === 'undefined' || typeof navigator.clipboard?.writeText !== 'function') {
+        pushToast(`Clipboard is unavailable in this environment`, 'warning')
+        setMenu(null)
+        return
+      }
       await navigator.clipboard.writeText(text)
       pushToast(`Copied ${label}`, 'info', 1800)
     } catch (err) {

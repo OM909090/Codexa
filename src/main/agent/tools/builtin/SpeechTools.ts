@@ -4,6 +4,7 @@ import type { VoiceSettings } from '@shared/settings'
 import type { WorkspaceId } from '@shared/types'
 import { isMasterConversation } from '@shared/waMaster'
 import { createLogger } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 import type { ToolResult } from '../../../contracts'
 import type { PathValidator } from '../../../security/PathValidator'
 import type { Tool } from '../../types'
@@ -27,8 +28,9 @@ const log = createLogger('tools:speech')
 function logAudioEvent(kind: 'stt' | 'stt-done' | 'stt-error' | 'tts' | 'tts-done' | 'tts-error', fields: Record<string, unknown>): void {
   try {
     log.info(`audio ${kind}`, fields)
-  } catch {
+  } catch (err) {
     /* logging must never fail the tool call */
+    swallow(err, 'speech.log_audio_event_failed', { kind }, 'debug')
   }
 }
 
@@ -57,7 +59,8 @@ function storedWhatsAppCaption(
     const caption = typeof asset?.caption === 'string' ? asset.caption.trim() : ''
     if (!caption || caption.startsWith('[')) return undefined
     return caption
-  } catch {
+  } catch (err) {
+    swallow(err, 'speech.stored_caption_lookup_failed', { fileName }, 'debug')
     return undefined
   }
 }
@@ -138,7 +141,8 @@ export function createSpeechTools(deps: {
       let abs: string
       try {
         abs = resolveInside(input, raw)
-      } catch {
+      } catch (err) {
+        swallow(err, 'speech.resolve_input_path_failed', { raw }, 'warn')
         return { text: `Path is outside your workspace or not allowed: ${raw}`, isError: true }
       }
       let sizeBytes = 0
@@ -149,8 +153,13 @@ export function createSpeechTools(deps: {
           return { text: `Audio file is too large to transcribe (max ${Math.round(MAX_AUDIO_BYTES / 1024 / 1024)}MB).`, isError: true }
         }
         sizeBytes = info.size
-      } catch {
-        return { text: `File not found: ${raw}`, isError: true }
+      } catch (err) {
+        swallow(err, 'speech.stat_audio_failed', { abs }, 'warn')
+        const code = (err as NodeJS.ErrnoException)?.code
+        return {
+          text: code === 'ENOENT' ? `File not found: ${raw}` : `Could not inspect audio file "${raw}": ${err instanceof Error ? err.message : String(err)}`,
+          isError: true
+        }
       }
       // CAPTION-FIRST (WhatsApp voice notes only): the bridge already
       // transcribed this note on arrival and stored the transcript as the
@@ -209,8 +218,8 @@ export function createSpeechTools(deps: {
               contentRef: abs,
               timestamp: Date.now()
             })
-          } catch {
-            // best-effort
+          } catch (err) {
+            swallow(err, 'speech.ingest_transcript_failed', { file: raw }, 'warn')
           }
         }
 
@@ -258,7 +267,8 @@ export function createSpeechTools(deps: {
       let out: string
       try {
         out = resolveInside(input, filename)
-      } catch {
+      } catch (err) {
+        swallow(err, 'speech.resolve_output_path_failed', { filename }, 'warn')
         return { text: `Output path is outside your workspace or not allowed: ${filename}`, isError: true }
       }
       // Honor the configured engine: cloud TTS when the user selected it (and
@@ -321,8 +331,8 @@ export function createSpeechTools(deps: {
               workspace: (input.__workspace as string) || 'assistant',
               extractionStatus: 'completed'
             })
-          } catch {
-            // best-effort
+          } catch (err) {
+            swallow(err, 'speech.register_tts_asset_failed', { filename }, 'warn')
           }
         }
       } catch (err) {

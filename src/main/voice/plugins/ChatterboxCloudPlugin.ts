@@ -1,9 +1,15 @@
 import { createLogger } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 import type { VoiceSettings } from '@shared/settings'
 import type { VoiceOption, CloudTtsProbe, CloudTtsModel, CloudServerConfigPatch } from '@shared/types'
 import type { TTSPlugin, SynthParams, SynthAudio } from '../runtime/types'
 import { hasDevanagari } from './scriptRouting'
-import { readResponseCapped, validateConfiguredEndpoint } from '../../security/SafeFetch'
+import {
+  cancelResponseBody,
+  readErrorTextCapped,
+  readResponseCapped,
+  validateSecureEndpoint
+} from '../../security/SafeFetch'
 
 /**
  * ChatterboxCloudPlugin — the one REMOTE TTS engine, wrapped as an ordinary
@@ -74,10 +80,31 @@ const INIT_TIMEOUT_MS = 15_000
 
 /** Maximum audio payload accepted from a remote TTS endpoint (32 MiB). */
 const MAX_SYNTH_RESPONSE_BYTES = 32 * 1024 * 1024
+/** Maximum JSON metadata response size accepted from probe endpoints (2 MiB). */
+const MAX_PROBE_RESPONSE_BYTES = 2 * 1024 * 1024
 
-/** Normalize + validate a user-configured cloud TTS base URL. */
-function normalizeEndpoint(raw: string): string {
-  return validateConfiguredEndpoint(raw) ?? ''
+/** Normalize + validate a user-configured cloud TTS base URL (HTTPS required for non-loopback). */
+export function normalizeEndpoint(raw: string): string {
+  return validateSecureEndpoint(raw) ?? ''
+}
+
+async function readJsonCapped(res: Response, context: string): Promise<Record<string, unknown>> {
+  try {
+    if (res.body || typeof res.arrayBuffer === 'function') {
+      const buf = await readResponseCapped(res, MAX_PROBE_RESPONSE_BYTES)
+      const parsed: unknown = JSON.parse(buf.toString('utf8'))
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {}
+    }
+    const parsed: unknown = await res.json()
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch (err) {
+    swallow(err, context)
+    return {}
+  }
 }
 
 export interface ParsedAudio {
@@ -117,14 +144,14 @@ export function parseAudioResponse(rawBuf: Buffer): ParsedAudio | null {
 
   if (text.startsWith('{') || text.startsWith('[') || text.startsWith('"')) {
     try {
-      const json = JSON.parse(text)
+      const json: unknown = JSON.parse(text)
       if (typeof json === 'string') {
         base64Candidate = json
       } else if (json && typeof json === 'object') {
         const obj = json as Record<string, unknown>
         for (const k of ['audio_base64', 'audioBase64', 'wav', 'audio', 'audio_data', 'audioData']) {
           if (typeof obj[k] === 'string') {
-            base64Candidate = obj[k] as string
+            base64Candidate = obj[k]
             break
           }
         }
@@ -132,7 +159,7 @@ export function parseAudioResponse(rawBuf: Buffer): ParsedAudio | null {
           const d = obj.data as Record<string, unknown>
           for (const k of ['audio_base64', 'audioBase64', 'wav', 'audio', 'audio_data', 'audioData']) {
             if (typeof d[k] === 'string') {
-              base64Candidate = d[k] as string
+              base64Candidate = d[k]
               break
             }
           }
@@ -140,8 +167,8 @@ export function parseAudioResponse(rawBuf: Buffer): ParsedAudio | null {
         const sr = Number(obj.sample_rate ?? obj.sampleRate ?? obj.rate)
         if (Number.isFinite(sr) && sr > 0) jsonRate = sr
       }
-    } catch {
-      // Not valid JSON
+    } catch (err) {
+      swallow(err, 'voice.cloud_tts_audio_json_parse_fallback')
     }
   }
 
@@ -166,8 +193,8 @@ export function parseAudioResponse(rawBuf: Buffer): ParsedAudio | null {
       }
       return { wav: decoded, sampleRate: sampleRate ?? jsonRate }
     }
-  } catch {
-    // base64 decode failed
+  } catch (err) {
+    swallow(err, 'voice.cloud_tts_base64_decode_failed')
   }
 
   return null
@@ -215,6 +242,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
         redirect: 'error',
         signal: AbortSignal.timeout(INIT_TIMEOUT_MS)
       })
+      await cancelResponseBody(res, 'chatterbox:/health')
       if (res.ok) return true
       // HTTP 503 means the server is reachable and running, but still cold-starting or loading models.
       // Return true so runtime doesn't falsely report engine as uninstalled during cold starts.
@@ -230,9 +258,10 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
             redirect: 'error',
             signal: AbortSignal.timeout(INIT_TIMEOUT_MS)
           })
+          await cancelResponseBody(vres, 'chatterbox:/voices')
           if (vres.ok || vres.status === 503) return true
-        } catch {
-          /* ignore */
+        } catch (err) {
+          swallow(err, 'voice.cloud_tts_voices_fallback_failed')
         }
       }
       this.log.warn(`health check failed: HTTP ${res.status}`)
@@ -288,6 +317,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
       timedOut = true
       ctrl.abort()
     }, budget)
+    timer.unref?.()
     const startedAt = Date.now()
 
     try {
@@ -299,8 +329,8 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
         signal: ctrl.signal
       })
       if (!res.ok) {
-        // Read a short reason (503 while loading, 4xx bad params) for the log; never throw.
-        const reason = await res.text().catch(() => '')
+        // Read a short capped reason (503 while loading, 4xx bad params) for the log; never throw.
+        const reason = await readErrorTextCapped(res, 4096)
         this.log.warn(`synth failed: HTTP ${res.status}${reason ? ` — ${reason.slice(0, 200)}` : ''}`)
         return null
       }
@@ -351,8 +381,8 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
     for (const ctrl of this.inflight) {
       try {
         ctrl.abort()
-      } catch {
-        /* already settled */
+      } catch (err) {
+        swallow(err, 'voice.cloud_tts_abort_failed')
       }
     }
     this.inflight.clear()
@@ -397,13 +427,14 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
       })
       if (!health.ok && health.status !== 503) {
+        await cancelResponseBody(health, 'chatterbox:probe:/health')
         const reason =
           health.status === 401 || health.status === 403
             ? 'Authentication failed — check the bearer token.'
             : `Server returned HTTP ${health.status}.`
         return { ok: false, ready: false, error: reason, models: [], voices: [] }
       }
-      const h = (await health.json().catch(() => ({}))) as Record<string, unknown>
+      const h = await readJsonCapped(health, 'voice.cloud_tts_health_json_failed')
       const models = parseModels(h.models)
       const defaults = (h.defaults as Record<string, unknown>) ?? undefined
       const detail =
@@ -424,14 +455,16 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
           signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
         })
         if (vres.ok) {
-          const vj = (await vres.json().catch(() => ({}))) as Record<string, unknown>
+          const vj = await readJsonCapped(vres, 'voice.cloud_tts_voices_json_failed')
           voices = parseVoices(vj.voices)
           if (vj.languages && typeof vj.languages === 'object') {
             languages = vj.languages as Record<string, string>
           }
+        } else {
+          await cancelResponseBody(vres, 'chatterbox:probe:/voices')
         }
-      } catch {
-        /* /voices is best-effort; the built-in voice still works without it */
+      } catch (err) {
+        swallow(err, 'voice.cloud_tts_voices_fetch_failed')
       }
       if (voices.length === 0) voices = [{ id: BUILTIN_VOICE, label: 'Default (server voice)' }]
       this.serverVoices = voices
@@ -475,7 +508,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
         signal: AbortSignal.timeout(SYNTH_TIMEOUT_MS)
       })
       if (!res.ok) {
-        const reason = await res.text().catch(() => '')
+        const reason = await readErrorTextCapped(res, 4096)
         return {
           ok: false,
           ready: false,
@@ -484,6 +517,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
           voices: []
         }
       }
+      await cancelResponseBody(res, 'chatterbox:/config')
     } catch (err) {
       return { ok: false, ready: false, error: `Could not apply: ${(err as Error).message}`, models: [], voices: [] }
     }

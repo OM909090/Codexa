@@ -67,6 +67,9 @@ import { Spokes } from './Spokes'
 import { ComposerGitPicker, type ComposerGitPickerProps } from './ComposerGitPicker'
 import { SkillSlashMenu } from './SkillSlashMenu'
 import { joinDictated } from '../lib/dictationText'
+import { safeGetItem, safeSetItem } from '../lib/safeStorage'
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap'
+import { swallow } from '@shared/swallow'
 import './Composer.css'
 
 export interface ComposerContext {
@@ -113,19 +116,11 @@ const PASTE_ATTACH_THRESHOLD = 2000
 const CODE_MODE_LS_KEY = 'cdx.codeExecMode'
 
 function loadCodeMode(): CodeExecMode {
-  try {
-    return localStorage.getItem(CODE_MODE_LS_KEY) === 'collaborative' ? 'collaborative' : 'default'
-  } catch {
-    return 'default'
-  }
+  return safeGetItem(CODE_MODE_LS_KEY) === 'collaborative' ? 'collaborative' : 'default'
 }
 
 function saveCodeMode(mode: CodeExecMode): void {
-  try {
-    localStorage.setItem(CODE_MODE_LS_KEY, mode)
-  } catch {
-    // ignore storage errors
-  }
+  safeSetItem(CODE_MODE_LS_KEY, mode)
 }
 
 /** Count lines in a blob of text (for the pasted-text card readout). */
@@ -191,7 +186,7 @@ function compactEffortLabel(e: ReasoningEffort): string {
 /** Humanize model name for the compact pill (e.g. "Flash", "Pro", "Sonnet"). */
 function formatModelPillName(raw: string): string {
   if (!raw || raw === 'Auto') return 'Flash'
-  const clean = raw.includes('/') ? raw.split('/').pop()! : raw
+  const clean = raw.includes('/') ? (raw.split('/').pop() ?? raw) : raw
   if (/flash/i.test(clean)) return 'Flash'
   if (/pro/i.test(clean)) return 'Pro'
   if (/sonnet/i.test(clean)) return 'Sonnet'
@@ -293,7 +288,10 @@ export function Composer({
   const submittingRef = useRef(false)
   const modelBtnRef = useRef<HTMLButtonElement>(null)
   const accessBtnRef = useRef<HTMLButtonElement>(null)
+  const accessMenuRef = useRef<HTMLDivElement>(null)
   const uploadTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map())
+
+  useDialogFocusTrap(accessOpen, accessMenuRef, () => setAccessOpen(false))
 
   const slashMatch = useMemo(() => detectSlashQuery(value, caret), [value, caret])
   const slashOpen = slashMatch !== null && dismissedSlashStart !== slashMatch.start
@@ -563,10 +561,11 @@ export function Composer({
     return composerSeed.on((seed) => {
       if (seed.workspace && seed.workspace !== workspace) return
       setValue(seed.text)
-      if (seed.images && seed.images.length > 0) {
+      const seedImages = seed.images
+      if (seedImages && seedImages.length > 0) {
         setAttachments((prev) => {
           for (const a of prev) if (a.url?.startsWith('blob:')) URL.revokeObjectURL(a.url)
-          return seed.images!.slice(0, MAX_ATTACHMENTS).map((dataUrl, i) => {
+          return seedImages.slice(0, MAX_ATTACHMENTS).map((dataUrl, i) => {
             const mime = /^data:([^;,]+)/.exec(dataUrl)?.[1] ?? 'image/png'
             const name = `image-${i + 1}.${mime.split('/')[1] ?? 'png'}`
             return {
@@ -770,13 +769,19 @@ export function Composer({
     setCaret(0)
     setDismissedSlashStart(null)
     if (staged.length > 0) {
-      void Promise.all(staged.map(readAttachment))
-        .then((read) => {
+      void Promise.allSettled(staged.map(readAttachment))
+        .then((results) => {
           const payload: ChatAttachment[] = []
           const unreadable: string[] = []
-          read.forEach((a, i) => {
-            if (a) payload.push(a)
-            else unreadable.push(staged[i]?.name ?? 'a file')
+          results.forEach((res, i) => {
+            if (res.status === 'fulfilled' && res.value) {
+              payload.push(res.value)
+            } else {
+              if (res.status === 'rejected') {
+                swallow(res.reason, 'ui.composer_read_attachment_failed', { name: staged[i]?.name })
+              }
+              unreadable.push(staged[i]?.name ?? 'a file')
+            }
           })
           if (unreadable.length > 0) {
             const what = unreadable.length === 1 ? unreadable[0] : `${unreadable.length} files`
@@ -789,6 +794,10 @@ export function Composer({
           }
           if (!text && payload.length === 0) return
           onSend(text, ctx, payload)
+        })
+        .catch((err) => {
+          swallow(err, 'ui.composer_submit_attachments_failed')
+          pushToast('Failed to send attachments.', 'error')
         })
         .finally(() => {
           submittingRef.current = false
@@ -919,8 +928,11 @@ export function Composer({
         {accessOpen &&
           createPortal(
             <div
+              ref={accessMenuRef}
+              tabIndex={-1}
               className="cdx-composer__menu cdx-composer__menu--mode"
               role="dialog"
+              aria-modal="true"
               aria-label="Execution mode and permissions"
               style={accessMenuStyle}
             >

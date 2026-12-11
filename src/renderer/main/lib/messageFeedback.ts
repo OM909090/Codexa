@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react'
+import { safeGetJson, safeSetJson } from './safeStorage'
 
 /**
  * Per-agent-turn thumbs up/down feedback, stored locally.
@@ -31,27 +32,17 @@ export function feedbackKey(sessionId: string | null | undefined, taskId: string
 }
 
 export function loadMessageFeedback(): MessageFeedback {
-  try {
-    const raw = localStorage.getItem(MESSAGE_FEEDBACK_KEY)
-    if (!raw) return {}
-    const parsed: unknown = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    const out: MessageFeedback = {}
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (v === 'up' || v === 'down') out[k] = v
-    }
-    return out
-  } catch {
-    return {}
+  const parsed = safeGetJson<unknown>(MESSAGE_FEEDBACK_KEY, null)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+  const out: MessageFeedback = {}
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (v === 'up' || v === 'down') out[k] = v
   }
+  return out
 }
 
 export function saveMessageFeedback(feedback: MessageFeedback): void {
-  try {
-    localStorage.setItem(MESSAGE_FEEDBACK_KEY, JSON.stringify(feedback))
-  } catch {
-    // Storage full / unavailable: feedback is a nicety, never fatal.
-  }
+  safeSetJson(MESSAGE_FEEDBACK_KEY, feedback)
 }
 
 /**

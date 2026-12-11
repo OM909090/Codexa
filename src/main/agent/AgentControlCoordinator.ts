@@ -36,7 +36,7 @@ export class AgentControlCoordinator {
   private static readonly MAX_TASKS = 500
 
   constructor(private readonly deps: Deps) {
-    this.unsub = this.deps.bus.on('agent:event', (ev) => this.onEvent(ev as AgentEvent))
+    this.unsub = this.deps.bus.on('agent:event', (ev) => this.onEvent(ev))
   }
 
   dispose(): void {

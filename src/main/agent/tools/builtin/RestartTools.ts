@@ -87,7 +87,6 @@ export function createRestartTools(opts: RestartToolsOptions = {}): Tool[] {
             opts.relaunchApp()
           } else {
             // Electron app relaunch
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
             const { app } = require('electron')
             if (app && typeof app.relaunch === 'function') {
               app.relaunch()

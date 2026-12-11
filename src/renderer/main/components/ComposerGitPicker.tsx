@@ -22,6 +22,8 @@ import {
   X
 } from 'lucide-react'
 import type { GitBranches, GitWorktreeInfo } from '@shared/gitTypes'
+import { swallow } from '@shared/swallow'
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap'
 import { Tooltip } from './Tooltip'
 import './ComposerGitPicker.css'
 
@@ -182,6 +184,9 @@ export function ComposerGitPicker({
     }
   }, [open, createMode])
 
+  // Trap Tab inside the portaled menu and restore focus to trigger on close.
+  useDialogFocusTrap(open, menuRef)
+
   // Focus the search box when the menu opens; focus the name box when a form opens.
   useLayoutEffect(() => {
     if (!open) return
@@ -244,7 +249,10 @@ export function ComposerGitPicker({
   const onCreateKey = (e: ReactKeyboardEvent<HTMLInputElement>): void => {
     if (e.key === 'Enter') {
       e.preventDefault()
-      void submitCreate()
+      void submitCreate().catch((err) => {
+        swallow(err, 'ui.git_picker_create_failed', { createMode })
+        setError(err instanceof Error ? err.message : String(err))
+      })
     }
   }
 
@@ -277,7 +285,7 @@ export function ComposerGitPicker({
       </Tooltip>
 
       {open && createPortal(
-        <div className="cdx-gitpick__menu" role="dialog" aria-label="Branch and worktree picker" style={menuStyle} ref={menuRef}>
+        <div className="cdx-gitpick__menu" role="dialog" aria-modal="true" tabIndex={-1} aria-label="Branch and worktree picker" style={menuStyle} ref={menuRef}>
           <div className="cdx-gitpick__head">
             <div className="cdx-gitpick__search">
               <Search size={12} />
@@ -298,7 +306,18 @@ export function ComposerGitPicker({
               )}
             </div>
             {onRefresh && (
-              <button type="button" className="cdx-gitpick__iconbtn" onClick={() => { void Promise.resolve(onRefresh()).catch(() => { /* refresh is best-effort */ }) }} title="Refresh branches and worktrees" aria-label="Refresh">
+              <button
+                type="button"
+                className="cdx-gitpick__iconbtn"
+                onClick={() => {
+                  void Promise.resolve(onRefresh()).catch((err) => {
+                    swallow(err, 'ui.git_picker_refresh_failed')
+                    setError(err instanceof Error ? err.message : String(err))
+                  })
+                }}
+                title="Refresh branches and worktrees"
+                aria-label="Refresh"
+              >
                 <RefreshCw size={12} />
               </button>
             )}
@@ -329,7 +348,14 @@ export function ComposerGitPicker({
                         <button
                           type="button"
                           className={`cdx-gitpick__item${current ? ' is-current' : ''}`}
-                          onClick={() => { if (!current) void runAction(busyKey, async () => { await onCheckoutBranch(b.name) }) }}
+                          onClick={() => {
+                            if (!current) {
+                              void runAction(busyKey, async () => { await onCheckoutBranch(b.name) }).catch((err) => {
+                                swallow(err, 'ui.git_picker_checkout_failed', { branch: b.name })
+                                setError(err instanceof Error ? err.message : String(err))
+                              })
+                            }
+                          }}
                           disabled={current || actionBusy !== null || busy}
                           title={current ? 'Current branch' : `Switch to ${b.name}`}
                         >
@@ -369,7 +395,14 @@ export function ComposerGitPicker({
                         <button
                           type="button"
                           className={`cdx-gitpick__item cdx-gitpick__item--worktree${w.current ? ' is-current' : ''}`}
-                          onClick={() => { if (!w.current) void runAction(busyKey, async () => { await onSwitchWorktree(w.path) }) }}
+                          onClick={() => {
+                            if (!w.current) {
+                              void runAction(busyKey, async () => { await onSwitchWorktree(w.path) }).catch((err) => {
+                                swallow(err, 'ui.git_picker_worktree_failed', { path: w.path })
+                                setError(err instanceof Error ? err.message : String(err))
+                              })
+                            }
+                          }}
                           disabled={w.current || actionBusy !== null || busy || !w.exists}
                           title={`${w.path}${w.exists ? '' : ' (missing on disk)'}`}
                         >
@@ -452,7 +485,17 @@ export function ComposerGitPicker({
                 <button type="button" className="cdx-gitpick__ghost" onClick={() => { setCreateMode('none'); setError(null) }}>
                   Back
                 </button>
-                <button type="button" className="cdx-gitpick__primary" onClick={() => void submitCreate()} disabled={actionBusy !== null || busy}>
+                <button
+                  type="button"
+                  className="cdx-gitpick__primary"
+                  onClick={() => {
+                    void submitCreate().catch((err) => {
+                      swallow(err, 'ui.git_picker_create_failed', { createMode })
+                      setError(err instanceof Error ? err.message : String(err))
+                    })
+                  }}
+                  disabled={actionBusy !== null || busy}
+                >
                   {actionBusy ? <Loader2 size={12} className="cdx-spin" /> : createMode === 'branch' ? <GitBranchPlus size={12} /> : <GitFork size={12} />}
                   <span>{createMode === 'branch' ? 'Create branch' : 'Create worktree'}</span>
                 </button>

@@ -188,13 +188,11 @@ export { usableContextWindow, contextFillPct } from '@shared/contextFill'
  */
 let inFlightResolve: Promise<{ settings: Awaited<ReturnType<typeof codexa.getSettings>>; models: ModelInfo[] }> | null = null
 
-function sharedResolve(): Promise<{ settings: Awaited<ReturnType<typeof codexa.getSettings>>; models: ModelInfo[] }> {
-  if (inFlightResolve) return inFlightResolve
+function sharedResolve(forceFresh = false): Promise<{ settings: Awaited<ReturnType<typeof codexa.getSettings>>; models: ModelInfo[] }> {
+  if (!forceFresh && inFlightResolve) return inFlightResolve
   // `getActiveModel()` is the AUTHORITATIVE resolution — the same one the agent
   // budgets against — and it always carries a contextLength. Fetched alongside the
-  // list and prepended so the lookup below prefers it. Without it the gauge
-  // re-derived the window itself and fell back to its own default, so it could
-  // read 200K while the agent was using the model's real (e.g. 1M) window.
+  // list and prepended so the lookup below prefers it.
   const p = Promise.all([codexa.getSettings(), codexa.listModels(), codexa.getActiveModel().catch(() => null)])
     .then(([settings, models, active]) => ({
       settings,
@@ -315,24 +313,42 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
     // the next usage event resolves the new one. On an unrelated change: keep the
     // last non-empty list and the usage-derived model (no gauge flicker).
     let prevKey: string | null = null
-    const resolve = async () => {
-      // `sharedResolve` de-duplicates across hook INSTANCES. This hook is mounted
-      // three times concurrently (WorkspaceUsage, ContextGauge, ContextMeter), and
-      // each used to issue its own `listModels()` — which on the main side can fan
-      // out to one HTTP GET per model to enrich missing context windows. Every
-      // settings save therefore triggered three full model-registry refreshes.
-      const { settings, models: ms } = await sharedResolve()
+    let prevModel: string | null = null
+    const resolve = async (forceFresh = false) => {
+      const { settings, models: ms } = await sharedResolve(forceFresh)
       if (!alive) return
       const key = `${settings.provider.type}|${settings.provider.baseURL}`
+      const nextModel = settings.provider.model
       const providerChanged = prevKey !== null && key !== prevKey
+      const modelChanged = prevModel !== null && nextModel !== prevModel
       const initial = prevKey === null
       prevKey = key
+      prevModel = nextModel
       if (initial || providerChanged || ms.length > 0) setModels(ms)
-      if (initial || providerChanged) setActiveModelId(settings.provider.model)
-      else if (settings.provider.model) setActiveModelId(settings.provider.model)
+      if (initial || providerChanged) setActiveModelId(nextModel)
+      else if (nextModel) setActiveModelId(nextModel)
+      // When the user switches provider or model, drop stale backend-reported
+      // window/threshold/usable readings from the previous model so the meter
+      // immediately syncs to the newly selected model's actual context window.
+      if (providerChanged || modelChanged) {
+        setReportedWindow(0)
+        setReportedThreshold(0)
+        setReportedUsableContext(0)
+        setLedger((prev) => {
+          if (!prev) return null
+          const nextActive = ms.find((m) => m.id === nextModel)
+          const nextWin = nextActive?.contextLength
+          if (typeof nextWin === 'number' && nextWin > 0 && nextWin !== prev.contextWindow) {
+            return null
+          }
+          return prev
+        })
+      }
     }
-    void resolve().catch((err) => swallow(err, 'ui.context_window_resolve_failed', {}, 'warn'))
-    const unsub = codexa.onSettingsChanged(() => void resolve())
+    void resolve(false).catch((err) => swallow(err, 'ui.context_window_resolve_failed', {}, 'warn'))
+    const unsub = codexa.onSettingsChanged(() => {
+      void resolve(true).catch((err) => swallow(err, 'ui.context_window_resolve_failed', {}, 'warn'))
+    })
     return () => {
       alive = false
       unsub()
@@ -375,11 +391,13 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
         // only ever increase; a compaction never rolls them back.
         if (e.inputTokens > 0) setSessionInputTokens((n) => n + e.inputTokens)
         if (e.outputTokens > 0) setSessionOutputTokens((n) => n + e.outputTokens)
-        if (typeof e.reasoningTokens === 'number' && e.reasoningTokens > 0) {
-          setSessionReasoningTokens((n) => n + e.reasoningTokens!)
+        const rt = e.reasoningTokens
+        if (typeof rt === 'number' && rt > 0) {
+          setSessionReasoningTokens((n) => n + rt)
         }
-        if (typeof e.cachedTokens === 'number' && e.cachedTokens > 0) {
-          setSessionCachedTokens((n) => n + e.cachedTokens!)
+        const ct = e.cachedTokens
+        if (typeof ct === 'number' && ct > 0) {
+          setSessionCachedTokens((n) => n + ct)
         }
         if (e.inputTokens > 0 || e.outputTokens > 0) setLlmCalls((n) => n + 1)
       } else if (e.type === 'compaction_report' && e.workspace === workspace) {

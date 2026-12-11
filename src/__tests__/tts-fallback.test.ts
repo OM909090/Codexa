@@ -421,7 +421,7 @@ describe('ChatterboxCloudPlugin — flexible audio response parsing and cold-sta
   })
 
   const testConfig = (overrides?: Partial<CloudConfig>): CloudConfig => ({
-    endpoint: 'http://test-server.local',
+    endpoint: 'https://test-server.local',
     token: 'tok',
     model: 'base',
     voice: 'default',

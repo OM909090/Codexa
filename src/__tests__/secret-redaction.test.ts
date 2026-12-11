@@ -110,10 +110,10 @@ describe('isSecretEnvKey — key-name heuristic', () => {
 })
 
 describe('isSecretEnvValue — value-shape heuristic', () => {
-  it('flags secret-shaped values (JWT, AKIA, long hex, high-entropy base64)', () => {
+  it('flags secret-shaped values (JWT, AKIA, high-entropy base64)', () => {
     expect(isSecretEnvValue('AKIAIOSFODNN7EXAMPLE')).toBe(true)
-    expect(isSecretEnvValue('a'.repeat(40))).toBe(true) // 40-char hex-ish
     expect(isSecretEnvValue('abcdefABCDEF0123456789+/abcdefABCDEF0123456789')).toBe(true)
+    expect(isSecretEnvValue('e3b0c44298fc1c149afbf4c8996fb92427ae41e4')).toBe(false) // 40-char git SHA-1
   })
 
   it('ignores short values and human-readable strings with spaces', () => {

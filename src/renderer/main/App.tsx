@@ -58,6 +58,8 @@ import { MarketplaceView } from './views/MarketplaceView'
 import { ControlRoomView } from './views/ControlRoomView'
 import { BootOverlay } from './components/BootOverlay'
 import { UpdateBanner } from './components/UpdateBanner'
+import { ConfirmDialogHost } from './components/ConfirmDialogHost'
+import { safeGetItem, safeSetItem } from './lib/safeStorage'
 import './App.css'
 
 /**
@@ -78,7 +80,7 @@ const PERSISTENT_VIEWS: readonly ViewId[] = ['dashboard', 'code', 'telegram', 'w
 const LAST_VIEW_KEY = 'cdx.view'
 function initialView(): ViewId {
   if (typeof window !== 'undefined' && window.location.hash) return viewFromHash()
-  const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(LAST_VIEW_KEY) : null
+  const saved = safeGetItem(LAST_VIEW_KEY)
   return saved && isViewId(saved) ? saved : 'dashboard'
 }
 
@@ -87,7 +89,7 @@ export function App() {
   // the previous sessions have rehydrated from disk (shown across every view).
   const booting = useBootGate()
   const [view, setView] = useState<ViewId>(initialView)
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('cdx.sidebar.collapsed') === '1')
+  const [collapsed, setCollapsed] = useState(() => safeGetItem('cdx.sidebar.collapsed') === '1')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [helpOpen, setHelpOpen] = useState(false)
   const [sessions, setSessions] = useState<SessionEntry[]>([])
@@ -215,12 +217,12 @@ export function App() {
 
   // Persist collapse state.
   useEffect(() => {
-    localStorage.setItem('cdx.sidebar.collapsed', collapsed ? '1' : '0')
+    safeSetItem('cdx.sidebar.collapsed', collapsed ? '1' : '0')
   }, [collapsed])
 
   // Persist the active view so a cold boot resumes here (see initialView).
   useEffect(() => {
-    localStorage.setItem(LAST_VIEW_KEY, view)
+    safeSetItem(LAST_VIEW_KEY, view)
   }, [view])
 
   // Latch each persistent view as mounted the first time it's shown.
@@ -286,17 +288,23 @@ export function App() {
     // 200, not 50: the sidebar is the main session list, and the Dashboard
     // can load more from disk on demand — the sidebar should not silently
     // drop everything past the 50 most recent.
-    const refresh = () => codexa.listSessions(200).then((s) => alive && setSessions(s))
+    const refresh = () =>
+      codexa
+        .listSessions(200)
+        .then((s) => {
+          if (alive) setSessions(s)
+        })
+        .catch((err) => swallow(err, 'ui.list_sessions_failed'))
     void refresh()
-    const unsubCreated = codexa.onSessionCreated(() => void refresh())
+    const unsubCreated = codexa.onSessionCreated(() => { void refresh() })
     // Refresh on ANY deletion (this window, another window, or a backend cascade
     // like deleting a master that removes its child sessions), so the sidebar
     // never shows a session that no longer exists.
-    const unsubDeleted = codexa.onSessionDeleted(() => void refresh())
+    const unsubDeleted = codexa.onSessionDeleted(() => { void refresh() })
     // Refresh when a session's durable metadata changed (a rename/pin/archive
     // landed in the backend via useSessionMeta): the merged view below gives
     // backend fields precedence, so the list must re-fetch to show them.
-    const onMetaChanged = () => void refresh()
+    const onMetaChanged = () => { void refresh() }
     window.addEventListener(SESSION_META_CHANGED_EVENT, onMetaChanged)
     return () => {
       alive = false
@@ -425,7 +433,7 @@ export function App() {
         navigate('knowledge')
       } else if (mod && e.key.toLowerCase() === 'n') {
         e.preventDefault()
-        void newTask()
+        void newTask().catch((err) => pushToast(`Failed to start a new session: ${errorText(err, 'unknown error')}`, 'error'))
       }
     }
     window.addEventListener('keydown', handler)
@@ -560,9 +568,9 @@ export function App() {
       { id: 'go-controlroom', label: 'Go to Control Room', category: 'navigation', icon: Activity, action: () => navigate('controlroom') },
       { id: 'go-marketplace', label: 'Go to Marketplace', category: 'navigation', icon: Blocks, action: () => navigate('marketplace') },
       { id: 'go-settings', label: 'Go to Settings', category: 'navigation', icon: SettingsIcon, shortcut: formatShortcutById('settings'), action: () => navigate('settings') },
-      { id: 'new-task', label: 'New Task', category: 'actions', icon: Plus, shortcut: formatShortcutById('new-task'), action: () => void newTask() },
+      { id: 'new-task', label: 'New Task', category: 'actions', icon: Plus, shortcut: formatShortcutById('new-task'), action: () => { void newTask().catch((err) => pushToast(`Failed to start a new session: ${errorText(err, 'unknown error')}`, 'error')) } },
       { id: 'help', label: 'View keyboard shortcuts', description: 'Open Help', category: 'settings', icon: HelpCircle, keywords: ['help', 'shortcuts', 'keys', 'keyboard'], action: () => setHelpOpen(true) },
-      { id: 'island', label: 'Minimize to Island', category: 'actions', icon: PanelTop, action: () => void codexa.windowControl('to-island') },
+      { id: 'island', label: 'Minimize to Island', category: 'actions', icon: PanelTop, action: () => { void codexa.windowControl('to-island').catch((err) => pushToast(`Couldn't open Island: ${errorText(err, 'window control failed')}`, 'error')) } },
       { id: 'screenshot', label: 'Take a screenshot', category: 'tools', icon: Camera, keywords: ['capture', 'screen'], action: () => sendFreeText('Take a screenshot of my desktop') },
       { id: 'websearch', label: 'Search the web', category: 'tools', icon: Globe, keywords: ['browse'], action: startWebSearch },
       { id: 'find-sessions', label: 'Search sessions', category: 'navigation', icon: SearchIcon, keywords: ['sessions', 'history', 'find'], action: () => {
@@ -596,11 +604,11 @@ export function App() {
           sessionMeta={effectiveSessionMeta}
           onNavigate={navigate}
           onToggleCollapse={() => setCollapsed((v) => !v)}
-          onNewTask={() => void newTask()}
+          onNewTask={() => { void newTask().catch((err) => pushToast(`Failed to start a new session: ${errorText(err, 'unknown error')}`, 'error')) }}
           onOpenHelp={() => setHelpOpen(true)}
           onRestoreSession={restoreSession}
           onDeleteSession={deleteSession}
-          onOpenIsland={() => void codexa.windowControl('to-island')}
+          onOpenIsland={() => { void codexa.windowControl('to-island').catch((err) => pushToast(`Couldn't open Island: ${errorText(err, 'window control failed')}`, 'error')) }}
         />
         <main id="main" className="cdx-app__view">
           {/* Persistent workspace views: mounted once visited, visibility
@@ -666,6 +674,7 @@ export function App() {
       </Modal>
       <ImageViewer />
       <ToastContainer />
+      <ConfirmDialogHost />
       <AskModal />
       <UpdateBanner />
       <BootOverlay show={booting} />

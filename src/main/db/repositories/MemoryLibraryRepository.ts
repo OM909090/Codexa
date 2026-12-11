@@ -248,7 +248,7 @@ export class MemoryLibraryRepository {
       JOIN ukg_ml_chapters c ON c.id = e.chapter_id
       JOIN ukg_ml_books b ON b.id = c.book_id
       WHERE b.scope = ? AND e.is_current = 1
-        AND (e.title LIKE ? OR IFNULL(e.detail, '') LIKE ?)
+        AND (e.title LIKE ? ESCAPE '\\' OR IFNULL(e.detail, '') LIKE ? ESCAPE '\\')
       ORDER BY e.importance DESC, e.updated_at DESC
       LIMIT ?
     `)
@@ -307,14 +307,14 @@ export class MemoryLibraryRepository {
   }
 
   listBooks(scope: string): BookRow[] {
-    return (this.listBooksStmt.all(scope) as Array<Record<string, unknown>>).map((r) => mapBook(r)!)
+    return (this.listBooksStmt.all(scope) as Array<Record<string, unknown>>).map((r) => requireMapped(mapBook(r), 'book'))
   }
 
   /** Books with their live chapter/entry counts — the table of contents. */
   listBookSummaries(scope: string): BookSummary[] {
     const rows = this.listBookSummariesStmt.all(scope) as Array<Record<string, unknown>>
     return rows.map((r) => ({
-      ...mapBook(r)!,
+      ...requireMapped(mapBook(r), 'book'),
       chapterCount: Number(r.chapter_count ?? 0),
       entryCount: Number(r.entry_count ?? 0)
     }))
@@ -347,7 +347,7 @@ export class MemoryLibraryRepository {
   }
 
   listChapters(bookId: string): ChapterRow[] {
-    return (this.listChaptersStmt.all(bookId) as Array<Record<string, unknown>>).map((r) => mapChapter(r)!)
+    return (this.listChaptersStmt.all(bookId) as Array<Record<string, unknown>>).map((r) => requireMapped(mapChapter(r), 'chapter'))
   }
 
   nextOrdinal(bookId: string): number {
@@ -384,7 +384,7 @@ export class MemoryLibraryRepository {
   }
 
   listEntries(chapterId: string): EntryRow[] {
-    return (this.listEntriesStmt.all(chapterId) as Array<Record<string, unknown>>).map((r) => mapEntry(r)!)
+    return (this.listEntriesStmt.all(chapterId) as Array<Record<string, unknown>>).map((r) => requireMapped(mapEntry(r), 'entry'))
   }
 
   countChapterEntries(chapterId: string): number {
@@ -405,9 +405,9 @@ export class MemoryLibraryRepository {
    * round-trip.
    */
   searchEntries(scope: string, term: string, limit = 20): EntryRow[] {
-    const like = `%${term.replace(/[%_]/g, (m) => `\\${m}`)}%`
+    const like = `%${term.replace(/[\\%_]/g, (m) => `\\${m}`)}%`
     const rows = this.searchEntriesStmt.all(scope, like, like, limit) as Array<Record<string, unknown>>
-    return rows.map((r) => mapEntry(r)!)
+    return rows.map((r) => requireMapped(mapEntry(r), 'entry'))
   }
 
   // ── revisions ──────────────────────────────────────────────────────────────
@@ -459,18 +459,18 @@ export class MemoryLibraryRepository {
   /** Only branches still awaiting a decision. */
   listOpenBranches(scope: string, limit = 50): BranchRow[] {
     const rows = this.listBranchesStmt.all(scope, limit) as Array<Record<string, unknown>>
-    return rows.map((r) => mapBranch(r)!)
+    return rows.map((r) => requireMapped(mapBranch(r), 'branch'))
   }
 
   listAllBranches(scope: string, limit = 100): BranchRow[] {
     const rows = this.listAllBranchesStmt.all(scope, limit) as Array<Record<string, unknown>>
-    return rows.map((r) => mapBranch(r)!)
+    return rows.map((r) => requireMapped(mapBranch(r), 'branch'))
   }
 
   /** The competing evidence filed inside one branch. */
   listBranchEntries(branchId: string): EntryRow[] {
     const rows = this.listBranchEntriesStmt.all(branchId) as Array<Record<string, unknown>>
-    return rows.map((r) => mapEntry(r)!)
+    return rows.map((r) => requireMapped(mapEntry(r), 'entry'))
   }
 
   /** Wipe every book, chapter, entry and revision for a scope (privacy). */
@@ -483,6 +483,11 @@ export class MemoryLibraryRepository {
     this.delBranchesStmt.run(scope)
     this.delRevisionsStmt.run(scope)
   }
+}
+
+function requireMapped<T>(row: T | undefined, kind: string): T {
+  if (row === undefined) throw new Error(`MemoryLibraryRepository: unexpected empty ${kind} row`)
+  return row
 }
 
 function mapBranch(r: Record<string, unknown> | undefined): BranchRow | undefined {

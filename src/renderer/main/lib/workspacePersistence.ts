@@ -15,6 +15,7 @@ import {
   type WorkspaceStateV1
 } from '@shared/workspaceState'
 import { swallow } from '@shared/swallow'
+import { safeGetItem, safeGetNumber, safeRemoveItem, safeSetItem } from './safeStorage'
 const KEY_PREFIX = 'cdx.workspace.v1:'
 const LEGACY_AGENT_W = 'cdx.code.agentW'
 const LEGACY_TREE_W = 'cdx.code.treeW'
@@ -52,7 +53,7 @@ function evictIfNeeded(keepKey: string): void {
     .filter((k) => k !== keepKey)
     .map((k) => {
       try {
-        const raw = localStorage.getItem(k)
+        const raw = safeGetItem(k)
         const parsed = raw ? (JSON.parse(raw) as { updatedAt?: unknown }) : null
         return { key: k, updatedAt: typeof parsed?.updatedAt === 'number' ? parsed.updatedAt : 0 }
       } catch {
@@ -62,24 +63,14 @@ function evictIfNeeded(keepKey: string): void {
     .sort((a, b) => a.updatedAt - b.updatedAt)
   const toDrop = stamped.slice(0, stamped.length - MAX_PROJECTS + 1)
   for (const { key } of toDrop) {
-    try {
-      localStorage.removeItem(key)
-    } catch {
-      // key already gone — fine
-    }
+    safeRemoveItem(key)
   }
 }
 /** Read + normalise one project's state (round-tripped through parse so corrupt
  *  or legacy documents become a clean v1 slate rather than throwing). */
 export function readWorkspaceState(projectRoot: string): WorkspaceStateV1 {
   const key = keyFor(projectRoot)
-  let raw: string | null = null
-  try {
-    raw = localStorage.getItem(key)
-  } catch (err) {
-    swallow(err, 'ui.workspace_state_read_failed', { root: projectRoot }, 'warn')
-    return emptyWorkspaceState(projectRoot)
-  }
+  const raw = safeGetItem(key)
   if (raw === null) {
     const legacy = readLegacyState(projectRoot)
     if (legacy) return legacy
@@ -99,35 +90,26 @@ export function readWorkspaceState(projectRoot: string): WorkspaceStateV1 {
  * must never have its layout silently reset on reopen.
  */
 export function hasPersistedWorkspaceLayout(projectRoot: string): boolean {
-  try {
-    return localStorage.getItem(keyFor(projectRoot)) !== null
-  } catch (err) {
-    swallow(err, 'ui.workspace_exists_failed', { root: projectRoot }, 'warn')
-    return false
-  }
+  return safeGetItem(keyFor(projectRoot)) !== null
 }
 function readLegacyState(projectRoot: string): WorkspaceStateV1 | null {
   // Only migrate once per install: the legacy keys belong to the OLD single
   // window, not to this project, so we infer rather than copy 1:1 semantics.
-  try {
-    if (localStorage.getItem(MIGRATED_MARKER)) return null
-  } catch {
-    return null
-  }
+  if (safeGetItem(MIGRATED_MARKER)) return null
   const out = emptyWorkspaceState(projectRoot)
   let touched = false
   try {
-    const w = Number(localStorage.getItem(LEGACY_AGENT_W))
+    const w = safeGetNumber(LEGACY_AGENT_W, Number.NaN)
     if (Number.isFinite(w) && w > 0) {
       out.layout.agentWidth = Math.min(620, Math.max(260, w))
       touched = true
     }
-    const s = Number(localStorage.getItem(LEGACY_TREE_W))
+    const s = safeGetNumber(LEGACY_TREE_W, Number.NaN)
     if (Number.isFinite(s) && s > 0) {
       out.layout.sidebarWidth = Math.min(520, Math.max(160, s))
       touched = true
     }
-    const exp = localStorage.getItem(`${LEGACY_EXPANDED}:${projectRoot}`)
+    const exp = safeGetItem(`${LEGACY_EXPANDED}:${projectRoot}`)
     if (exp) {
       const paths = JSON.parse(exp) as unknown
       if (Array.isArray(paths)) {
@@ -138,11 +120,7 @@ function readLegacyState(projectRoot: string): WorkspaceStateV1 | null {
   } catch (err) {
     swallow(err, 'ui.workspace_state_legacy_failed', { root: projectRoot }, 'warn')
   }
-  try {
-    localStorage.setItem(MIGRATED_MARKER, String(Date.now()))
-  } catch {
-    // best-effort
-  }
+  safeSetItem(MIGRATED_MARKER, String(Date.now()))
   return touched ? out : null
 }
 export function writeWorkspaceState(state: WorkspaceStateV1): void {
@@ -167,20 +145,13 @@ export function writeWorkspaceState(state: WorkspaceStateV1): void {
     if (!fits(payload)) return
   }
   const key = keyFor(root)
-  try {
-    localStorage.setItem(key, payload)
+  if (safeSetItem(key, payload)) {
     evictIfNeeded(key)
-  } catch (err) {
-    swallow(err, 'ui.workspace_state_write_failed', { root }, 'warn')
   }
 }
 /** Remove a project's persisted state (e.g. on project removal). */
 export function forgetWorkspaceState(projectRoot: string): void {
-  try {
-    localStorage.removeItem(keyFor(projectRoot))
-  } catch (err) {
-    swallow(err, 'ui.workspace_state_forget_failed', { root: projectRoot }, 'warn')
-  }
+  safeRemoveItem(keyFor(projectRoot))
 }
 /** Snapshot for tests / diagnostics. */
 export const WORKSPACE_STATE_STORAGE_KEY = KEY_PREFIX

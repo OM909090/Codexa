@@ -29,8 +29,16 @@ const log = createLogger('config')
 //     tests under plain node) we fall back to today's plaintext behavior and
 //     log ONCE — never silently weaker;
 //   • migration is automatic: a legacy plaintext secret is enveloped on the
-//     next save AND re-written at boot, so no user action is required.
+//     next save AND re-written at boot, so no user action is required;
+//   • Windows ACL note: POSIX mode 0o600 has no direct ACL equivalent on
+//     Windows (`chmodIfPosix` is a no-op on win32), so on multi-user Windows
+//     hosts secret confidentiality relies on Electron `safeStorage` (Windows
+//     DPAPI per-user credential encryption) rather than filesystem mode bits.
 const ENC_PREFIX = 'enc:v1:'
+/** Plaintext escape prefix used only when safeStorage is unavailable and a
+ *  literal user secret starts with `enc:v1:` or `plain:v1:`, so reload never
+ *  mistakes it for ciphertext. */
+const PLAIN_ESCAPE_PREFIX = 'plain:v1:'
 
 interface SafeStorageLike {
   isEncryptionAvailable(): boolean
@@ -62,20 +70,26 @@ function getSafeStorage(): SafeStorageLike | null {
   return safeStorageApi
 }
 
-/** Encrypt one secret leaf value for disk, or return it unchanged when
- *  encryption is unavailable or the leaf already carries the envelope. */
+/** Encrypt one plaintext secret leaf value for disk, or escape colliding
+ *  prefixes when encryption is unavailable so reload never misreads plaintext
+ *  as ciphertext. Already-locked ciphertexts are restored by `encryptSecrets`
+ *  before calling this helper, so every input here is plaintext. */
 function sealSecret(value: string, pathLabel: string): string {
-  if (!value || value.startsWith(ENC_PREFIX)) return value
+  if (!value) return value
   const ss = getSafeStorage()
-  if (!ss || !ss.isEncryptionAvailable()) return value
-  try {
-    return ENC_PREFIX + ss.encryptString(value).toString('base64')
-  } catch (err) {
-    // Fall back to plaintext rather than losing the key entirely; loud because
-    // silent degradation of secret protection is exactly what audits flag.
-    log.warn(`could not encrypt ${pathLabel} for storage; writing plaintext (0600 file):`, err)
-    return value
+  if (ss && ss.isEncryptionAvailable()) {
+    try {
+      return ENC_PREFIX + ss.encryptString(value).toString('base64')
+    } catch (err) {
+      // Fall back to plaintext rather than losing the key entirely; loud because
+      // silent degradation of secret protection is exactly what audits flag.
+      log.warn(`could not encrypt ${pathLabel} for storage; writing plaintext (0600 file):`, err)
+    }
   }
+  if (value.startsWith(ENC_PREFIX) || value.startsWith(PLAIN_ESCAPE_PREFIX)) {
+    return PLAIN_ESCAPE_PREFIX + value
+  }
+  return value
 }
 
 /**
@@ -95,6 +109,9 @@ function sealSecret(value: string, pathLabel: string): string {
  * ciphertext and writes it back untouched.
  */
 function openSecret(value: string, pathLabel: string): string | null {
+  if (value.startsWith(PLAIN_ESCAPE_PREFIX)) {
+    return value.slice(PLAIN_ESCAPE_PREFIX.length)
+  }
   if (!value.startsWith(ENC_PREFIX)) return value
   const ss = getSafeStorage()
   if (!ss || !ss.isEncryptionAvailable()) {
@@ -185,6 +202,14 @@ export class ConfigService implements IConfigService {
   private readonly lockedSecrets = new Map<string, string>()
 
   /**
+   * True when `settings.json` failed to read with a non-ENOENT I/O error
+   * (EACCES, EBUSY, antivirus lock, etc.). While degraded, `save()` refuses to
+   * overwrite the existing settings file with defaults so stored credentials
+   * and preferences cannot be destroyed by a transient file lock.
+   */
+  private degradedReadOnly = false
+
+  /**
    * @param configDir Config directory. Defaults to `~/.config/codexa`; tests
    *   pass an OS temp dir so a save never touches the real user settings file.
    */
@@ -192,6 +217,22 @@ export class ConfigService implements IConfigService {
     this.dir = configDir ?? dataDir()
     this.file = path.join(this.dir, 'settings.json')
     this.settings = this.load()
+  }
+
+  /** True when startup failed to read `settings.json` due to a non-ENOENT I/O error. */
+  isDegradedReadOnly(): boolean {
+    return this.degradedReadOnly
+  }
+
+  /** Retry reading `settings.json` from disk; clears degraded read-only mode if successful. */
+  reload(): boolean {
+    this.settings = this.load()
+    return !this.degradedReadOnly
+  }
+
+  /** Explicit user opt-in to clear degraded read-only protection and allow overwriting `settings.json`. */
+  resetDegradedReadOnly(): void {
+    this.degradedReadOnly = false
   }
 
   /**
@@ -208,15 +249,20 @@ export class ConfigService implements IConfigService {
     let raw: string
     try {
       raw = fs.readFileSync(this.file, 'utf8')
+      this.degradedReadOnly = false
     } catch (err) {
       // A MISSING file is the normal first run — defaults, silently.
-      // Anything else (EACCES, EIO, a directory in the way) previously took the
-      // SAME path, so an unreadable settings file was indistinguishable from a
-      // fresh install: the app silently reverted every preference AND every
-      // stored secret to defaults, and the next save would overwrite the real
-      // file. That must be loud.
+      // Anything else (EACCES, EIO, EBUSY, a directory in the way) enters
+      // degraded read-only mode so a subsequent save() cannot silently clobber
+      // the real settings file (and all stored secrets) with blank defaults.
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        log.error(`could not read settings at ${this.file} — starting from DEFAULTS this session:`, err)
+        this.degradedReadOnly = true
+        log.error(
+          `could not read settings at ${this.file} — entering degraded read-only mode (starting from DEFAULTS; saves refused until readable or reset):`,
+          err
+        )
+      } else {
+        this.degradedReadOnly = false
       }
       return defaultSettings()
     }
@@ -346,6 +392,11 @@ export class ConfigService implements IConfigService {
   }
 
   save(patch: DeepPartialSettings): Settings {
+    if (this.degradedReadOnly) {
+      throw new Error(
+        `Refusing to overwrite ${this.file} while in degraded read-only mode (settings could not be read on startup). Resolve file access and reload, or explicitly reset settings.`
+      )
+    }
     // The renderer holds a REDACTED copy (secrets blanked to ''). If it saves
     // that back, an empty secret must NOT overwrite the stored one — strip
     // empty secret leaves from the patch so existing secrets are preserved.
@@ -437,7 +488,7 @@ export class ConfigService implements IConfigService {
     for (const dotted of SECRET_PATHS) {
       const segs = dotted.split('.')
       const v = readPath(clone, segs)
-      if (typeof v !== 'string' || !v.startsWith(ENC_PREFIX)) continue
+      if (typeof v !== 'string' || (!v.startsWith(ENC_PREFIX) && !v.startsWith(PLAIN_ESCAPE_PREFIX))) continue
       const opened = openSecret(v, dotted)
       if (opened === null) {
         this.lockedSecrets.set(dotted, v)
@@ -512,12 +563,14 @@ function writePath(obj: Record<string, unknown>, segments: string[], value: unkn
   let cur: Record<string, unknown> = obj
   for (let i = 0; i < segments.length - 1; i++) {
     const seg = segments[i]
-    if (seg === undefined) return
+    if (seg === undefined || seg === '__proto__' || seg === 'constructor' || seg === 'prototype') return
     if (!isPlainObject(cur[seg])) cur[seg] = {}
     cur = cur[seg] as Record<string, unknown>
   }
   const last = segments[segments.length - 1]
-  if (last !== undefined) cur[last] = value
+  if (last !== undefined && last !== '__proto__' && last !== 'constructor' && last !== 'prototype') {
+    cur[last] = value
+  }
 }
 
 /**

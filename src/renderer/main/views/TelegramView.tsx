@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
 import { Send, Power, MessageSquare, Bot, Activity, Wifi, WifiOff, Loader2, Users, ShieldAlert, FolderOpen, PanelRight } from 'lucide-react'
-import type { SessionEntry } from '@shared/ipc'
+import type { ChatAttachment, SessionEntry } from '@shared/ipc'
 import type { ChannelHealth } from '@shared/types'
 import { isSecretSet } from '@shared/settings'
 import { codexa, hasBridge } from '../lib/api'
@@ -142,7 +142,7 @@ export function TelegramView() {
     void codexa.openWorkspaceFile('telegram', path).catch(() => pushToast('Could not open that file', 'error'))
   }, [])
 
-  const send = (text: string, attachments?: import('@shared/ipc').ChatAttachment[]) => {
+  const send = (text: string, attachments?: ChatAttachment[]) => {
     if (!hasBridge) return
     void codexa.sendTaskToWorkspace('telegram', text, attachments).catch(() => pushToast('Failed to send', 'error'))
   }

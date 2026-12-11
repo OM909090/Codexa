@@ -631,8 +631,8 @@ export class KnowledgeRepository {
       const ors: string[] = [`scope = 'global'`]
       for (const w of filter.workspaces) {
         ors.push(`scope = ?`)
-        ors.push(`scope LIKE ?`)
-        params.push(w, `${w}#%`)
+        ors.push(`scope LIKE ? ESCAPE '\\'`)
+        params.push(w, `${w.replace(/[\\%_]/g, (m) => `\\${m}`)}#%`)
       }
       clauses.push(`(${ors.join(' OR ')})`)
     }
@@ -1096,7 +1096,7 @@ export class KnowledgeRepository {
   private nodeRowsByIds(ids: string[], scope?: { sql: string; params: unknown[] } | null): NodeRow[] {
     if (ids.length === 0) return []
     const fixed = scope?.params?.length ?? 0
-    if (ids.length + fixed <= SQLITE_MAX_VARIABLES) return this.nodeRowsByIdsChunk(ids, scope)
+    if (ids.length <= 500 && ids.length + fixed <= SQLITE_MAX_VARIABLES) return this.nodeRowsByIdsChunk(ids, scope)
     const out: NodeRow[] = []
     const seen = new Set<string>()
     for (const chunk of chunkForSqlite(ids, fixed, 1)) {
@@ -1111,10 +1111,10 @@ export class KnowledgeRepository {
 
   private nodeRowsByIdsChunk(ids: string[], scope?: { sql: string; params: unknown[] } | null): NodeRow[] {
     if (ids.length === 0) return []
-    const placeholders = ids.map(() => '?').join(',')
+    const ph = placeholders(ids.length)
     const scopeSql = scope ? ` AND ${scope.sql}` : ''
     return this.db
-      .prepare(`SELECT * FROM kg_nodes WHERE id IN (${placeholders}) AND invalidated_at IS NULL${scopeSql}`)
+      .prepare(`SELECT * FROM kg_nodes WHERE id IN (${ph}) AND invalidated_at IS NULL${scopeSql}`)
       .all(...ids, ...(scope?.params ?? [])) as NodeRow[]
   }
 

@@ -9,7 +9,7 @@ import { resolveDefaultModel } from './resolveDefaultModel'
 import type { OpenAIModel } from './types'
 import { readContextLength, sameModelId, type ModelCapabilities } from './modelRegistry'
 import type { ModelProfile } from './profile'
-import { buildProfile } from './resolve'
+import { buildProfile, isLocalBaseURL } from './resolve'
 import {
   trimSlash,
   resolveFormat,
@@ -43,6 +43,42 @@ import {
   isContextOverflowError,
   parseOverflowTokens
 } from './adaptiveWindow'
+
+/** Default ceiling for abort/mismatch stream body teardown (`cancel()` + `destroy()`). */
+export const STREAM_TEARDOWN_TIMEOUT_MS = 1_500
+
+/** Race stream body `cancel()` and `destroy()` against a short timeout so a
+ *  stalled HTTP/2 or undici socket never delays retry/fallback. */
+export async function teardownStreamWithTimeout(
+  resBody: unknown,
+  timeoutMs: number = STREAM_TEARDOWN_TIMEOUT_MS
+): Promise<void> {
+  if (!resBody || typeof resBody !== 'object') return
+  const maybeCancelable = resBody as { cancel?: () => Promise<unknown> }
+  const maybeDestroyable = resBody as { destroy?: () => void }
+  try {
+    if (typeof maybeCancelable.cancel === 'function') {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cancelPromise = Promise.resolve()
+        .then(() => maybeCancelable.cancel?.())
+        .catch((err: unknown) => swallow(err, 'provider.body_cancel', {}, 'debug'))
+      const timeoutPromise = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(10, timeoutMs))
+        ;(timer as { unref?: () => void }).unref?.()
+      })
+      try {
+        await Promise.race([cancelPromise, timeoutPromise])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    }
+    if (typeof maybeDestroyable.destroy === 'function') {
+      maybeDestroyable.destroy()
+    }
+  } catch (err) {
+    swallow(err, 'provider.body_cleanup', {}, 'debug')
+  }
+}
 import { usageCostUsd } from './cost'
 import { normalizeImageUrl } from './image'
 import { ProviderGateway, summarizeWireBody, type VisionCapability } from './gateway'
@@ -271,10 +307,17 @@ export class ProviderService implements IProviderService {
   outputReserveFor(model?: string): number {
     const p = this.provider()
     const m = this.resolveModel(model)
-    // Same inputs the stream path uses: the EFFECTIVE base URL (not the raw
-    // setting) decides the wire format, and the resolved window sizes the cap.
     const format = resolveFormat(p.wireFormat, effectiveBaseURL(p), m)
-    return effectiveMaxTokens(format, p.maxTokens, this.contextWindowFor(m))
+    return effectiveMaxTokens(format, p.maxTokens, this.contextWindowFor(m), this.maxOutputTokensFor(m))
+  }
+
+  /** Maximum single-response output tokens for the active or specified model. */
+  maxOutputTokensFor(model?: string): number {
+    const m = this.resolveModel(model)
+    const window = this.contextWindowFor(m)
+    const prof = this.resolvedProfile(m)
+    const resolved = prof.maxOutputTokens?.value ?? Math.min(32_768, Math.max(4_096, Math.floor(window / 4)))
+    return Math.min(resolved, Math.max(1024, Math.floor(window * 0.75)))
   }
 
   contextWindowFor(model?: string): number {
@@ -291,33 +334,22 @@ export class ProviderService implements IProviderService {
     return adaptiveWindows.adapt(this.windowKey(m), resolved.value, resolved.source)
   }
 
-  /**
-   * The EXACT history-fitting reserve the wire builders use on the next request
-   * — i.e. the `maxTokens` argument `fitToContext` receives — mirroring both
-   * paths so the compaction trigger is always sized against the room history
-   * really has:
-   *   • Anthropic: the output cap (+ native thinking headroom, exactly as
-   *     `buildAnthropicBody` computes `fitReserve`);
-   *   • OpenAI-compatible: `maxOut || 8192` (the builder's own fallback when the
-   *     cap is omitted on auto — `outputReserveFor` returns 0 there, which left
-   *     the trigger ~8k ABOVE the wire's fitting ceiling so the wire silently
-   *     trimmed turns below it with no digest fold).
-   */
   fitReserveFor(model?: string): number {
     const p = this.provider()
     const m = this.resolveModel(model)
     const baseURL = effectiveBaseURL(p)
     const format = resolveFormat(p.wireFormat, baseURL, m)
     const window = this.contextWindowFor(m)
+    const maxOutModel = this.maxOutputTokensFor(m)
     if (format === 'anthropic') {
-      const reserveBase = effectiveMaxTokens('anthropic', p.maxTokens, window)
+      const reserveBase = effectiveMaxTokens('anthropic', p.maxTokens, window, maxOutModel)
       const reasoningOn = Boolean(p.reasoningEffort && p.reasoningEffort !== 'off')
       const thinkBudget =
         reasoningOn && isNativeAnthropic(baseURL) ? Math.max(1024, thinkingBudget(p.reasoningEffort)) : 0
       return thinkBudget > 0 ? Math.max(reserveBase, thinkBudget + 1024) : reserveBase
     }
     const raw = this.rawContextLength(m)
-    const maxOut = effectiveMaxTokens('openai', p.maxTokens, raw)
+    const maxOut = effectiveMaxTokens('openai', p.maxTokens, raw, maxOutModel)
     return maxOut || 8192
   }
 
@@ -486,6 +518,7 @@ export class ProviderService implements IProviderService {
       // Routed through contextWindowFor so the override (and default) are applied
       // identically — capabilitiesFor.contextLength must equal contextWindowFor.
       contextLength: this.contextWindowFor(m),
+      maxOutputTokens: this.maxOutputTokensFor(m),
       vision,
       visionState,
       ...(p.audio ? { audio: p.audio.value } : {}),
@@ -525,11 +558,9 @@ export class ProviderService implements IProviderService {
     // (never the possibly-changed current type).
     const ownerIdentity = this.providerKey(p)
     const ownerType = p.type
-    // Model discovery needs a key — EXCEPT opencode, whose catalog endpoint is
-    // public (verified: `GET https://opencode.ai/inference/v1/models` → 200
-    // keyless, full capability metadata). An empty Bearer is worse than none
-    // there ("Invalid credential"), so the gateway omits the header when empty.
-    if (!apiKey && ownerType !== 'opencode') return []
+    // Model discovery needs a key — EXCEPT opencode (public catalog) and local
+    // self-hosted servers (Ollama, LM Studio, vLLM, llama.cpp on localhost/LAN).
+    if (!apiKey && ownerType !== 'opencode' && !isLocalBaseURL(baseURL)) return []
 
     // Providers host /models at different paths relative to the chat base URL
     // (OpenRouter: <base>/models; Minimax: <base>/v1/models; some at the origin).
@@ -614,7 +645,8 @@ export class ProviderService implements IProviderService {
     let cursor = 0
     const worker = async (): Promise<void> => {
       while (cursor < targets.length) {
-        const idx = targets[cursor++]!
+        const idx = targets[cursor++]
+        if (idx === undefined) break
         const listed = data[idx] as OpenAIModel
         const detail = await this.fetchModelDetail(baseURL, apiKey, listed.id)
         // Merge the detail's capability fields but PIN the listed id — a detail
@@ -715,9 +747,9 @@ export class ProviderService implements IProviderService {
 
     // First-run UX: with no API key, an empty Bearer just earns a raw 401.
     // Short-circuit with an actionable message and skip the doomed round-trip.
-    // Opencode is exempt: its catalog is public and its server returns an
-    // actionable `FreeTierError` for keyless chat, so let it through.
-    if (apiKey.trim() === '' && base.type !== 'opencode') {
+    // Exempt: opencode (public catalog / FreeTierError) and local self-hosted
+    // servers (Ollama, LM Studio, vLLM, llama.cpp on localhost/LAN).
+    if (apiKey.trim() === '' && base.type !== 'opencode' && !isLocalBaseURL(effectiveBaseURL(base))) {
       yield { type: 'error', message: 'No provider API key — add one in Settings (Provider ▸ API key).', kind: 'auth' }
       return
     }
@@ -772,6 +804,7 @@ export class ProviderService implements IProviderService {
       ...base,
       baseURL: effectiveBaseURL(base),
       model,
+      maxTokens: opts?.maxTokens !== undefined && opts.maxTokens > 0 ? opts.maxTokens : base.maxTokens,
       reasoningEffort: clampEffort(opts?.reasoningEffort ?? base.reasoningEffort, supported)
     }
     // Resolve the base URL through the SAME contract every other consumer uses
@@ -941,16 +974,21 @@ export class ProviderService implements IProviderService {
       // Orchestrator.streamTurn): the wire fitter never drops turns and the
       // image pruner never strips the live turn's media. Every other caller
       // leaves both unset and keeps the historical behaviour.
-      const builtBody =
+      const buildWireBody = (omitStreamOptions = false): Record<string, unknown> =>
         format === 'anthropic'
           ? this.buildBody(convo, tools, p, stripImages, {
               preserveHistory: opts?.preserveHistory,
-              keepAllImages: opts?.keepAllImages
+              keepAllImages: opts?.keepAllImages,
+              requestMaxOutput: opts?.requestMaxOutput
             })
           : this.buildOpenAIBody(convo, tools, p, stripImages, {
               preserveHistory: opts?.preserveHistory,
-              keepAllImages: opts?.keepAllImages
+              keepAllImages: opts?.keepAllImages,
+              requestMaxOutput: opts?.requestMaxOutput,
+              cacheKey: opts?.cacheKey,
+              omitStreamOptions
             })
+      const builtBody = buildWireBody(false)
       const pf = this.gateway.preflightBody(builtBody, format)
       if (!pf.ok) {
         // Terminal + local: do NOT hit the provider. Retrying an invalid body
@@ -963,8 +1001,9 @@ export class ProviderService implements IProviderService {
         }
         return
       }
-      const safeBody = pf.body
-      const bodyJson = JSON.stringify(safeBody)
+      let safeBody = pf.body
+      let bodyJson = JSON.stringify(safeBody)
+      let retriedWithoutStreamOptions = false
 
       // Debug capture: dump the EXACT wire body (post-fit, post-sanitize) when
       // CODEXA_CAPTURE=1 — this is what the model actually receives.
@@ -1234,7 +1273,11 @@ export class ProviderService implements IProviderService {
               item.usage.latencyMs = Date.now() - streamStartedAt
 
               const estimatedSentTokens = convo.reduce((n, m) => n + estimateMessageTokens(m), 0) + estimateToolTokens(tools)
-              const reportedTotalPrompt = (item.usage.inputTokens ?? 0) + (item.usage.cachedTokens ?? 0)
+              // Both parseAnthropicStream and parseOpenAIStream normalize
+              // `usage.inputTokens` as the TOTAL prompt tokens (with `cachedTokens`
+              // as a subset). Adding `cachedTokens` again double-counted cached
+              // input and corrupted truncation detection.
+              const reportedTotalPrompt = item.usage.inputTokens ?? 0
               let isTruncated = false
               if (estimatedSentTokens >= 8_000 && reportedTotalPrompt > 0 && reportedTotalPrompt < estimatedSentTokens * 0.70) {
                 isTruncated = true
@@ -1276,9 +1319,20 @@ export class ProviderService implements IProviderService {
             return out
           }
 
+          const flushEarlyBuffer = (processItems: boolean): ProviderStreamEvent[] => {
+            if (earlyBuffer.length === 0) return []
+            const drained = earlyBuffer.splice(0, earlyBuffer.length)
+            if (!processItems) return drained
+            const out: ProviderStreamEvent[] = []
+            for (const item of drained) {
+              for (const outEv of processVerifiedEvent(item)) out.push(outEv)
+            }
+            return out
+          }
+
           for await (const ev of source) {
             if (signal.aborted) {
-              for (const b of earlyBuffer) yield b
+              for (const b of flushEarlyBuffer(false)) yield b
               for (const b of buffered) yield b
               yield { type: 'stop' }
               return
@@ -1305,18 +1359,12 @@ export class ProviderService implements IProviderService {
                   break // Stop reading this stream immediately!
                 }
                 modelVerified = true
-                for (const b of earlyBuffer) {
-                  for (const outEv of processVerifiedEvent(b)) yield outEv
-                }
-                earlyBuffer.length = 0
+                for (const outEv of flushEarlyBuffer(true)) yield outEv
               } else {
                 earlyBuffer.push(ev)
                 if (eventIndex >= 5) {
                   modelVerified = true
-                  for (const b of earlyBuffer) {
-                    for (const outEv of processVerifiedEvent(b)) yield outEv
-                  }
-                  earlyBuffer.length = 0
+                  for (const outEv of flushEarlyBuffer(true)) yield outEv
                 }
                 continue
               }
@@ -1333,14 +1381,7 @@ export class ProviderService implements IProviderService {
           }
 
           if (modelMismatched && servedModel) {
-            try {
-              if (typeof (resBody as any).cancel === 'function') {
-                await (resBody as any).cancel().catch((err: unknown) => swallow(err, 'provider.body_cancel', {}, 'debug'))
-              }
-              if (typeof (resBody as any).destroy === 'function') (resBody as any).destroy()
-            } catch (err) {
-              swallow(err, 'provider.body_cleanup', {}, 'debug')
-            }
+            await teardownStreamWithTimeout(resBody)
             earlyBuffer.length = 0
             buffered.length = 0
 
@@ -1379,10 +1420,7 @@ export class ProviderService implements IProviderService {
           // tool-choice escalation so text, tool calls, and usage are never dropped.
           if (earlyBuffer.length > 0) {
             modelVerified = true
-            for (const b of earlyBuffer) {
-              for (const outEv of processVerifiedEvent(b)) yield outEv
-            }
-            earlyBuffer.length = 0
+            for (const outEv of flushEarlyBuffer(true)) yield outEv
           }
 
           const willEscalate =
@@ -1520,6 +1558,23 @@ export class ProviderService implements IProviderService {
         // opaque: the offending tool schema or message structure is right here.
         if (res.status === 400 || cooldown) {
           log.warn(`provider rejected the request body (status ${res.status}); ${summarizeWireBody(safeBody, format)}`)
+        }
+        // Compatibility fallback: some older local/proxy OpenAI-compatible servers
+        // reject `stream_options: { include_usage: true }` with HTTP 400. Retry once
+        // without `stream_options` so those endpoints work seamlessly.
+        if (
+          format === 'openai' &&
+          res.status === 400 &&
+          !retriedWithoutStreamOptions &&
+          /stream_options/i.test(detail)
+        ) {
+          const fallbackPf = this.gateway.preflightBody(buildWireBody(true), format)
+          if (fallbackPf.ok) {
+            retriedWithoutStreamOptions = true
+            safeBody = fallbackPf.body
+            bodyJson = JSON.stringify(safeBody)
+            continue
+          }
         }
 
         // Does the provider's OWN error text implicate an image we sent
@@ -1661,11 +1716,13 @@ export class ProviderService implements IProviderService {
     tools: unknown[],
     p: ProviderSettings,
     stripImages: boolean,
-    opts?: { preserveHistory?: boolean; keepAllImages?: boolean }
+    opts?: { preserveHistory?: boolean; keepAllImages?: boolean; requestMaxOutput?: boolean }
   ): Record<string, unknown> {
     return buildAnthropicBody(messages, tools, p, stripImages, {
       contextWindow: this.contextWindowFor(p.model),
       rawContextLength: this.rawContextLength(p.model),
+      maxOutputTokens: this.maxOutputTokensFor(p.model),
+      ...(opts?.requestMaxOutput ? { requestMaxOutput: true } : {}),
       ...(opts?.preserveHistory ? { preserveHistory: true } : {}),
       ...(opts?.keepAllImages ? { keepAllImages: true } : {})
     })
@@ -1680,7 +1737,13 @@ export class ProviderService implements IProviderService {
     tools: unknown[],
     p: ProviderSettings,
     stripImages: boolean,
-    opts?: { preserveHistory?: boolean; keepAllImages?: boolean }
+    opts?: {
+      preserveHistory?: boolean
+      keepAllImages?: boolean
+      requestMaxOutput?: boolean
+      cacheKey?: string
+      omitStreamOptions?: boolean
+    }
   ): Record<string, unknown> {
     const m = this.resolveModel(p.model)
     const prof = this.resolvedProfile(m)
@@ -1689,7 +1752,11 @@ export class ProviderService implements IProviderService {
     return buildOpenAIWireBody(messages, tools, p, stripImages, {
       contextWindow: this.contextWindowFor(p.model),
       rawContextLength: this.rawContextLength(p.model),
+      maxOutputTokens: this.maxOutputTokensFor(p.model),
       supportsReasoning,
+      ...(opts?.requestMaxOutput ? { requestMaxOutput: true } : {}),
+      ...(opts?.cacheKey ? { cacheKey: opts.cacheKey } : {}),
+      ...(opts?.omitStreamOptions ? { omitStreamOptions: true } : {}),
       ...(opts?.preserveHistory ? { preserveHistory: true } : {}),
       ...(opts?.keepAllImages ? { keepAllImages: true } : {})
     })

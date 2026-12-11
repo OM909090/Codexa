@@ -22,37 +22,39 @@ export function UpdateBanner(): ReactElement | null {
   }, [])
 
   if (!info || !info.available) return null
-  if (dismissed && dismissed === info.latestVersion) return null
+  const dismissKey = info.latestVersion || info.downloadUrl || info.url || 'dismissed'
+  if (dismissed && dismissed === dismissKey) return null
 
   // The update feed is REMOTE and operator-controlled, so the URL it hands us
-  // is untrusted input. It reaches `window.open`, which can open arbitrary
-  // schemes. Gate it with the same scheme allowlist every other link in the
-  // app uses (`@shared/href`) — an unsafe scheme simply renders no Download
-  // button rather than opening something unexpected.
+  // is untrusted input. Gate it with the scheme allowlist (`@shared/href`) and
+  // render a safe anchor (`rel="noreferrer noopener"`) instead of `window.open`
+  // so Electron's external-URL handler intercepts it cleanly and iframes aren't
+  // blocked.
   const link = sanitizeHref(info.downloadUrl || info.url)
 
   return (
     <div className="cdx-update-banner" role="status" aria-live="polite">
       <span className="cdx-update-banner__dot" aria-hidden="true" />
       <span className="cdx-update-banner__text">
-        Update available — <strong>v{info.latestVersion}</strong>
+        Update available — <strong>v{info.latestVersion || 'new'}</strong>
         <span className="cdx-update-banner__cur"> (you have v{info.currentVersion})</span>
         {info.notes ? <span className="cdx-update-banner__notes"> · {info.notes}</span> : null}
       </span>
       {link ? (
-        <button
-          type="button"
+        <a
+          href={link}
+          target="_blank"
+          rel="noreferrer noopener"
           className="cdx-update-banner__cta"
-          onClick={() => window.open(link, '_blank', 'noopener')}
         >
           Download
-        </button>
+        </a>
       ) : null}
       <button
         type="button"
         className="cdx-update-banner__close"
         aria-label="Dismiss update notice"
-        onClick={() => setDismissed(info.latestVersion ?? '')}
+        onClick={() => setDismissed(dismissKey)}
       >
         ×
       </button>

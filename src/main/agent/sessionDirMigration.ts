@@ -18,6 +18,10 @@ const log = createLogger('agent:session-dirs')
  * copy is renamed `<name>.legacy`), never throw (boot proceeds), and remove a
  * legacy folder only once it is empty.
  */
+export function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 export function normalizeSessionDirs(workspacesRootDir: string, workspaces: readonly string[]): number {
   let moved = 0
   for (const ws of workspaces) {
@@ -28,7 +32,8 @@ export function normalizeSessionDirs(workspacesRootDir: string, workspaces: read
     } catch {
       continue
     }
-    const legacy = new RegExp(`^${ws}-(ws-${ws}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`, 'i')
+    const escWs = escapeRegExp(ws)
+    const legacy = new RegExp(`^${escWs}-(ws-${escWs}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`, 'i')
     for (const name of names) {
       const m = legacy.exec(name)
       if (!m || !m[1]) continue

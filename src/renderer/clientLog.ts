@@ -75,20 +75,20 @@ function isCancellation(reason: unknown): boolean {
   return reason instanceof Error && reason.name === 'Canceled' && reason.message === 'Canceled'
 }
 
-let installed = false
+let installedCleanup: (() => void) | null = null
 
 /**
  * Install the renderer log sink + global crash handlers for `surface`.
- * Idempotent — a second call is a no-op. `onUserVisible` is an optional hook
+ * Idempotent — a second call returns the existing cleanup handle without
+ * registering duplicate window listeners. `onUserVisible` is an optional hook
  * (the main window passes `pushToast`) so a crash is not only recorded but SEEN;
  * the island/overlay omit it and stay silent-but-logged.
  */
 export function installClientLogging(
   surface: RendererSurface,
   onUserVisible?: (message: string) => void
-): void {
-  if (installed) return
-  installed = true
+): () => void {
+  if (installedCleanup) return installedCleanup
 
   const queue: Pending[] = []
   let timer: ReturnType<typeof setTimeout> | null = null
@@ -126,16 +126,12 @@ export function installClientLogging(
   })
 
   // ── Global crash backstop ────────────────────────────────────────────────
-  // 117 floating promises live in the renderer with no handler at all; a script
-  // error blanked the window with nothing on disk. Both now land in the trace.
   const report = (kind: string, detail: unknown, extra?: Record<string, unknown>): void => {
     const text = fmtArg(detail).slice(0, MAX_LINE)
     const api = bridge()
     if (api) void api.logClient(`${surface}.crash`, kind, { m: text, ...extra }).catch(() => undefined)
     // Keep the console line too — it is the only signal in a dev browser tab.
     console.error(`[codexa:${surface}] ${kind}:`, detail)
-    // The toast names the actual failure (first line, bounded) instead of a
-    // bare "operation failed" — Om asked for the toast to say WHAT broke.
     const firstLine = text.split('\n')[0]?.slice(0, 120) ?? ''
     onUserVisible?.(
       kind === 'unhandled_rejection'
@@ -144,19 +140,36 @@ export function installClientLogging(
     )
   }
 
-  window.addEventListener('error', (e: ErrorEvent) => {
+  const onError = (e: ErrorEvent): void => {
     report('script_error', e.error ?? e.message, {
       src: typeof e.filename === 'string' ? e.filename.slice(-120) : undefined,
       line: typeof e.lineno === 'number' ? e.lineno : undefined
     })
-  })
-  window.addEventListener('unhandledrejection', (e: PromiseRejectionEvent) => {
+  }
+  const onUnhandledRejection = (e: PromiseRejectionEvent): void => {
     if (isCancellation(e.reason)) {
       e.preventDefault()
       return
     }
     report('unhandled_rejection', e.reason)
-  })
+  }
+
+  window.addEventListener('error', onError)
+  window.addEventListener('unhandledrejection', onUnhandledRejection)
+
+  const cleanup = (): void => {
+    if (installedCleanup !== cleanup) return
+    installedCleanup = null
+    window.removeEventListener('error', onError)
+    window.removeEventListener('unhandledrejection', onUnhandledRejection)
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    queue.length = 0
+  }
+  installedCleanup = cleanup
+  return cleanup
 }
 
 /**

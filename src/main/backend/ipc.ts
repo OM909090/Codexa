@@ -59,7 +59,7 @@ import type { FileViewer } from '../documents/FileViewer'
 import type { WhiteboardDrawBuffer } from '../documents/WhiteboardDrawBuffer'
 import type { MemoryBookService } from '../knowledge/MemoryBookService'
 import { GitService } from '../services/GitService'
-import { WorkspaceGitService, emptyRepoState } from '../services/WorkspaceGitService'
+import { type WorkspaceGitService, emptyRepoState } from '../services/WorkspaceGitService'
 import { sanitizeGraphQuery } from '../services/gitParsers'
 import type { GitWatcher } from '../services/GitWatcher'
 import type { ChangeAttribution } from '../services/ChangeAttribution'
@@ -68,7 +68,7 @@ import type { GitOperation } from '@shared/gitTypes'
 import type { TeamDocName } from '@shared/team'
 import type { AgentWorkspaceManager } from '../services/AgentWorkspaceManager'
 import type { IntegrationPipeline } from '../services/IntegrationPipeline'
-import { BackgroundCommands } from '../services/BackgroundCommands'
+import type { BackgroundCommands } from '../services/BackgroundCommands'
 
 const log = createLogger('ipc')
 
@@ -547,7 +547,9 @@ export function registerIpc(c: Container): void {
     const documents = c.resolve<DocumentService>(KEYS.documents)
     const rel = `whiteboard-${Date.now()}.png`
     const doc = await documents.writeBinary(rel, buf, false, workspace)
-    c.resolveOptional<FileViewer>(KEYS.fileViewer)?.open(doc.path, workspace)
+    c.resolveOptional<FileViewer>(KEYS.fileViewer)
+      ?.open(doc.path, workspace)
+      .catch((err: unknown) => swallow(err, 'ipc.whiteboard_viewer_open', { workspace }, 'debug'))
     return doc.path
   })
 
@@ -607,7 +609,9 @@ export function registerIpc(c: Container): void {
         format === 'docx'
           ? await wbDocs.createDocx(rel, md, { title, ws: workspace })
           : await wbDocs.createPdf(rel, md, { title, ws: workspace })
-      c.resolveOptional<FileViewer>(KEYS.fileViewer)?.open(doc.path, workspace)
+      c.resolveOptional<FileViewer>(KEYS.fileViewer)
+        ?.open(doc.path, workspace)
+        .catch((err: unknown) => swallow(err, 'ipc.artifact_viewer_open', { workspace }, 'debug'))
       return { ok: true, path: doc.path }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -688,7 +692,7 @@ export function registerIpc(c: Container): void {
         // Leaving the island for the main window ends hands-free voice control:
         // stop listening / barge in on any spoken reply so no hot mic or JARVIS
         // island session lingers behind the restored app.
-        void voice.stop()
+        voice.stop().catch((err: unknown) => swallow(err, 'ipc.window_restore_voice_stop', {}, 'debug'))
         break
     }
   })
@@ -1210,7 +1214,8 @@ export function registerIpc(c: Container): void {
     let truncated = false
     const stack: string[] = [validatedRoot]
     while (stack.length > 0 && !truncated) {
-      const dir = stack.pop()!
+      const dir = stack.pop()
+      if (dir === undefined) break
       let entries
       try {
         entries = await readdir(dir, { withFileTypes: true })
@@ -1264,7 +1269,7 @@ export function registerIpc(c: Container): void {
         scannedFiles++
         const lines = buf.toString('utf8').split(/\r?\n/)
         for (let lineIdx = 0; lineIdx < lines.length && !truncated; lineIdx++) {
-          const lineText = lines[lineIdx]!
+          const lineText = lines[lineIdx] ?? ''
           if (regex) {
             regex.lastIndex = 0
             let m: RegExpExecArray | null

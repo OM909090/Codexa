@@ -119,7 +119,16 @@ function McpTab() {
       ) : (
         <div className="cdx-mkt__grid">
           {items.map((it) => (
-            <McpCard key={it.id} item={it} busy={busyIds.has(it.id)} onAct={(fn) => void act(it.id, fn)} />
+            <McpCard
+              key={it.id}
+              item={it}
+              busy={busyIds.has(it.id)}
+              onAct={(fn) => {
+                void act(it.id, fn).catch((err) => {
+                  swallow(err, 'ui.marketplace_mcp_act_failed', { id: it.id })
+                })
+              }}
+            />
           ))}
         </div>
       )}
@@ -277,7 +286,17 @@ function AddMcpModal({ onClose, onAdded }: { onClose: () => void; onAdded: (c: M
       footer={
         <>
           <Button variant="ghost" onClick={requestClose}>Cancel</Button>
-          <Button variant="solid" disabled={busy || !name.trim()} leading={busy ? <Loader2 size={14} className="cdx-spin" /> : <Plus size={14} />} onClick={submit}>
+          <Button
+            variant="solid"
+            disabled={busy || !name.trim()}
+            leading={busy ? <Loader2 size={14} className="cdx-spin" /> : <Plus size={14} />}
+            onClick={() => {
+              void submit().catch((err) => {
+                swallow(err, 'ui.marketplace_add_mcp_failed')
+                setBusy(false)
+              })
+            }}
+          >
             Add & connect
           </Button>
         </>
@@ -468,15 +487,32 @@ function SkillsTab() {
         <input
           value={repoRef}
           onChange={(e) => setRepoRef(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && installingRepo === null) void installRepo() }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && installingRepo === null) {
+              void installRepo().catch((err) => {
+                swallow(err, 'ui.marketplace_install_repo_failed')
+                setInstallingRepo(null)
+              })
+            }
+          }}
           placeholder="Install a skill repo… (owner/repo or https URL)"
         />
         <Button size="xs" variant="solid" disabled={installingRepo !== null || !repoRef.trim()}
           leading={installingRepo === repoRef.trim() ? <Loader2 size={13} className="cdx-spin" /> : <Download size={13} />}
-          onClick={() => void installRepo()}>Install repo</Button>
+          onClick={() => {
+            void installRepo().catch((err) => {
+              swallow(err, 'ui.marketplace_install_repo_failed')
+              setInstallingRepo(null)
+            })
+          }}>Install repo</Button>
         <Button size="xs" variant="ghost" disabled={syncing}
           leading={syncing ? <Loader2 size={13} className="cdx-spin" /> : <Sparkles size={13} />}
-          onClick={() => void syncLocal()}>Scan local</Button>
+          onClick={() => {
+            void syncLocal().catch((err) => {
+              swallow(err, 'ui.marketplace_sync_local_failed')
+              setSyncing(false)
+            })
+          }}>Scan local</Button>
       </div>
       {/* GitHub high-star discovery: find the most-starred skill libraries for a
           topic and install one with a click. Powered by the GitHub search API. */}
@@ -485,12 +521,24 @@ function SkillsTab() {
         <input
           value={discoverQuery}
           onChange={(e) => setDiscoverQuery(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !discovering) void discover() }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !discovering) {
+              void discover().catch((err) => {
+                swallow(err, 'ui.marketplace_discover_failed')
+                setDiscovering(false)
+              })
+            }
+          }}
           placeholder="Discover high-star skill repos on GitHub… (e.g. devops, research, frontend)"
         />
         <Button size="xs" variant="solid" disabled={discovering}
           leading={discovering ? <Loader2 size={13} className="cdx-spin" /> : <Star size={13} />}
-          onClick={() => void discover()}>Discover</Button>
+          onClick={() => {
+            void discover().catch((err) => {
+              swallow(err, 'ui.marketplace_discover_failed')
+              setDiscovering(false)
+            })
+          }}>Discover</Button>
       </div>
       {discovered.length > 0 && (
         <div className="cdx-mkt__grid">
@@ -513,7 +561,12 @@ function SkillsTab() {
                   ) : (
                     <Button size="xs" variant="solid" disabled={installingRepo !== null}
                       leading={installingRepo === r.ref ? <Loader2 size={13} className="cdx-spin" /> : <Download size={13} />}
-                      onClick={() => void installRepo(r.ref)}>Install</Button>
+                      onClick={() => {
+                        void installRepo(r.ref).catch((err) => {
+                          swallow(err, 'ui.marketplace_install_repo_failed', { ref: r.ref })
+                          setInstallingRepo(null)
+                        })
+                      }}>Install</Button>
                   )}
                 </span>
               </div>
@@ -550,7 +603,12 @@ function SkillsTab() {
                   ) : (
                     <Button size="xs" variant="solid" disabled={installing === s.slug}
                       leading={installing === s.slug ? <Loader2 size={13} className="cdx-spin" /> : <Download size={13} />}
-                      onClick={() => install(s.slug)}>Install</Button>
+                      onClick={() => {
+                        void install(s.slug).catch((err) => {
+                          swallow(err, 'ui.marketplace_install_skill_failed', { slug: s.slug })
+                          setInstalling(null)
+                        })
+                      }}>Install</Button>
                   )}
                 </span>
               </div>
@@ -559,7 +617,7 @@ function SkillsTab() {
         </div>
       )}
       <p className="cdx-mkt__attrib">
-        Skills from <a href="https://clawhub.ai" target="_blank" rel="noreferrer">ClawHub</a>, any public git repo,
+        Skills from <a href="https://clawhub.ai" target="_blank" rel="noreferrer noopener">ClawHub</a>, any public git repo,
         or your local skills directories. The agent sees a category index and loads a skill in full only when it needs it.
       </p>
     </div>
@@ -697,7 +755,12 @@ function SkillLibraryTab() {
         <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter your skills by name, summary, category, or topic…" />
         <Button size="xs" variant="ghost" disabled={syncing}
           leading={syncing ? <Loader2 size={13} className="cdx-spin" /> : <RefreshCw size={13} />}
-          onClick={() => void rescan()}>Rescan local</Button>
+          onClick={() => {
+            void rescan().catch((err) => {
+              swallow(err, 'ui.marketplace_rescan_failed')
+              setSyncing(false)
+            })
+          }}>Rescan local</Button>
       </div>
 
       {loading ? (
@@ -760,7 +823,12 @@ function SkillLibraryTab() {
                             )}
                             <Button size="xs" variant="ghost" disabled={busy === s.id}
                               title={s.enabled ? 'Disable' : 'Enable'}
-                              leading={<Power size={13} />} onClick={() => void toggle(s)}>
+                              leading={<Power size={13} />} onClick={() => {
+                                void toggle(s).catch((err) => {
+                                  swallow(err, 'ui.marketplace_toggle_skill_failed', { id: s.id })
+                                  setBusy(null)
+                                })
+                              }}>
                               {s.enabled ? 'On' : 'Off'}
                             </Button>
                             <Button size="xs" variant="ghost" leading={<Pencil size={13} />} onClick={() => setEditing(s)}>Edit</Button>
@@ -799,7 +867,12 @@ function SkillLibraryTab() {
           footer={
             <>
               <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(null)}>Cancel</Button>
-              <Button variant="solid" size="sm" onClick={() => void remove(confirmDelete)}>Delete</Button>
+              <Button variant="solid" size="sm" onClick={() => {
+                void remove(confirmDelete).catch((err) => {
+                  swallow(err, 'ui.marketplace_delete_skill_failed', { id: confirmDelete.id })
+                  setBusy(null)
+                })
+              }}>Delete</Button>
             </>
           }
         >
@@ -882,7 +955,12 @@ function SkillEditor({
           <Button size="sm" variant="ghost" onClick={requestClose}>Cancel</Button>
           <Button size="sm" variant="solid" disabled={saving || !name.trim() || !body.trim()}
             leading={saving ? <Loader2 size={13} className="cdx-spin" /> : <Save size={13} />}
-            onClick={() => void save()}>Save</Button>
+            onClick={() => {
+              void save().catch((err) => {
+                swallow(err, 'ui.marketplace_save_skill_failed', { id: skill.id })
+                setSaving(false)
+              })
+            }}>Save</Button>
         </>
       }
     >

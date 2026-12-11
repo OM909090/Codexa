@@ -17,7 +17,14 @@
  *    falls back to a generic greeting. The app never crashes on calendar.
  */
 
-import { readFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { createLogger } from '@shared/logger'
+import { dataDir } from '../core/paths'
+
+const log = createLogger('welcome:calendar')
 
 export interface CalendarEvent {
   /** UTC ms (from dateTime / date.start.dateTime). */
@@ -39,15 +46,159 @@ export interface TodaySnapshot {
   now: string
   /** Today's upcoming/current Google Calendar events, ordered by start. */
   events: CalendarEvent[]
-  /** True when a refreshed access_token was obtained this call. */
+  /** True only when both token refresh and the Calendar API call succeeded. */
   synced: boolean
 }
 
-const CRED_PATH = '/home/om/.google_workspace_mcp/credentials/os4558966@gmail.com.json'
+export interface CalendarOAuthCredentials {
+  client_id: string
+  client_secret: string
+  refresh_token: string
+}
+
+export interface CalendarSafeStorageLike {
+  isEncryptionAvailable(): boolean
+  encryptString(plainText: string): Buffer
+  decryptString(encrypted: Buffer): string
+}
+
+export interface FetchTodayEventsOptions {
+  /** Override path for the safeStorage-sealed credential file. */
+  sealedCredPath?: string
+  /** Optional legacy plaintext OAuth JSON path to migrate into sealed storage. */
+  legacyCredPath?: string
+  /** Per-request timeout in ms (defaults to {@link CALENDAR_FETCH_TIMEOUT_MS}). */
+  timeoutMs?: number
+}
+
+/** Timeout applied to both OAuth token refresh and Google Calendar API fetches. */
+export const CALENDAR_FETCH_TIMEOUT_MS = 10_000
+
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
 const CALENDAR_ENDPOINT =
   'https://www.googleapis.com/calendar/v3/calendars/primary/events' +
   '?singleEvents=true&orderBy=startTime&timeMin=%TIME_MIN%&timeMax=%TIME_MAX%&maxResults=10'
+
+const nodeRequire = createRequire(__filename)
+let testSafeStorage: CalendarSafeStorageLike | null | undefined
+
+/** Test seam for injecting a mock Electron `safeStorage` outside Electron. */
+export function __setCalendarSafeStorageForTests(impl: CalendarSafeStorageLike | null | undefined): void {
+  testSafeStorage = impl
+}
+
+function getSafeStorage(): CalendarSafeStorageLike | null {
+  if (testSafeStorage !== undefined) return testSafeStorage
+  try {
+    const electron = nodeRequire('electron') as { safeStorage?: CalendarSafeStorageLike }
+    return electron?.safeStorage ?? null
+  } catch (err) {
+    log.debug('electron safeStorage unavailable in this runtime:', (err as Error).message)
+    return null
+  }
+}
+
+export function defaultSealedCalendarCredPath(): string {
+  return join(dataDir(), 'calendar-oauth.sealed.json')
+}
+
+function parseCredObject(raw: unknown): CalendarOAuthCredentials | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const client_id = typeof rec.client_id === 'string' ? rec.client_id.trim() : ''
+  const client_secret = typeof rec.client_secret === 'string' ? rec.client_secret.trim() : ''
+  const refresh_token = typeof rec.refresh_token === 'string' ? rec.refresh_token.trim() : ''
+  if (!client_id || !client_secret || !refresh_token) return null
+  return { client_id, client_secret, refresh_token }
+}
+
+/**
+ * Encrypt and atomically persist Google Calendar OAuth credentials using the OS
+ * keychain (`safeStorage`). Throws if OS keychain encryption is unavailable so
+ * secrets are never silently written in plaintext.
+ */
+export async function sealCalendarCredentials(
+  creds: CalendarOAuthCredentials,
+  sealedPath: string = defaultSealedCalendarCredPath()
+): Promise<void> {
+  const valid = parseCredObject(creds)
+  if (!valid) throw new Error('Invalid Google Calendar OAuth credentials')
+  const ss = getSafeStorage()
+  if (!ss || !ss.isEncryptionAvailable()) {
+    throw new Error('OS keychain safeStorage is unavailable; refusing to persist plaintext OAuth credentials')
+  }
+  const encrypted = ss.encryptString(JSON.stringify(valid))
+  const envelope = JSON.stringify({
+    version: 1,
+    enc: 'safeStorage',
+    payload: encrypted.toString('base64')
+  })
+  const dir = dirname(sealedPath)
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const tmp = `${sealedPath}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    await writeFile(tmp, envelope, { encoding: 'utf8', mode: 0o600 })
+    await rename(tmp, sealedPath)
+  } catch (err) {
+    await rm(tmp, { force: true }).catch((rmErr) =>
+      log.debug('failed to remove temp calendar credentials file:', (rmErr as Error).message)
+    )
+    throw err
+  }
+}
+
+/**
+ * Load Google Calendar OAuth credentials from the OS keychain-sealed store.
+ * If not yet sealed and an explicit legacy credential path is configured
+ * (`opts.legacyCredPath` or `CODEXA_CALENDAR_CRED_PATH`), reads it once and
+ * migrates it into the encrypted store when `safeStorage` is available.
+ */
+export async function loadCalendarCredentials(
+  opts?: Pick<FetchTodayEventsOptions, 'sealedCredPath' | 'legacyCredPath'>
+): Promise<CalendarOAuthCredentials | null> {
+  const sealedPath = opts?.sealedCredPath ?? defaultSealedCalendarCredPath()
+  const ss = getSafeStorage()
+
+  // 1. Prefer keychain-sealed credentials.
+  try {
+    const raw = await readFile(sealedPath, 'utf8')
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const env = parsed as Record<string, unknown>
+      if (env.enc === 'safeStorage' && typeof env.payload === 'string' && ss?.isEncryptionAvailable()) {
+        const plain = ss.decryptString(Buffer.from(env.payload, 'base64'))
+        const creds = parseCredObject(JSON.parse(plain))
+        if (creds) return creds
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      log.warn('failed to read/unseal calendar credentials:', (err as Error).message)
+    }
+  }
+
+  // 2. Optional migration from an explicitly configured legacy credential file.
+  const legacyPath = (opts?.legacyCredPath ?? process.env.CODEXA_CALENDAR_CRED_PATH ?? '').trim()
+  if (!legacyPath) return null
+  try {
+    const raw = await readFile(legacyPath, 'utf8')
+    const creds = parseCredObject(JSON.parse(raw))
+    if (!creds) return null
+    if (ss?.isEncryptionAvailable()) {
+      try {
+        await sealCalendarCredentials(creds, sealedPath)
+      } catch (sealErr) {
+        log.warn('could not seal migrated calendar credentials:', (sealErr as Error).message)
+      }
+    }
+    return creds
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      log.warn('failed to read legacy calendar credentials:', (err as Error).message)
+    }
+    return null
+  }
+}
 
 interface RawEvent {
   start?: { dateTime?: string; date?: string }
@@ -92,19 +243,20 @@ function parseEventTime(t: RawEvent['start'] | RawEvent['end']): number | null {
 }
 
 /** Refresh the short-lived access_token and list today's events. Never throws;
- *  returns null on any failure so callers emit a generic greeting. */
-export async function fetchTodayEvents(): Promise<TodaySnapshot | null> {
+ *  returns null when credentials/token refresh fail, or `synced: false` if the
+ *  Calendar API request fails so callers never report a false sync. */
+export async function fetchTodayEvents(opts?: FetchTodayEventsOptions): Promise<TodaySnapshot | null> {
   const now = new Date()
   const weekday = now.toLocaleDateString('en-US', { weekday: 'long' })
   const monthDay = now.toLocaleDateString('en-US', { month: 'long', day: 'numeric' })
   const nowTime = now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
   const dateKey = toLocalDateKey(now)
+  const timeoutMs = opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : CALENDAR_FETCH_TIMEOUT_MS
 
   let accessToken: string
   try {
-    const raw = await readFile(CRED_PATH, 'utf8')
-    const creds = JSON.parse(raw) as { client_id?: string; client_secret?: string; refresh_token?: string }
-    if (!creds.refresh_token || !creds.client_id || !creds.client_secret) return null
+    const creds = await loadCalendarCredentials(opts)
+    if (!creds) return null
     const body = new URLSearchParams({
       client_id: creds.client_id,
       client_secret: creds.client_secret,
@@ -114,13 +266,18 @@ export async function fetchTodayEvents(): Promise<TodaySnapshot | null> {
     const res = await fetch(TOKEN_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body
+      body,
+      signal: AbortSignal.timeout(timeoutMs)
     })
-    if (!res.ok) return null
+    if (!res.ok) {
+      log.warn(`calendar OAuth token refresh failed: HTTP ${res.status}`)
+      return null
+    }
     const tok = (await res.json()) as { access_token?: string }
     if (!tok.access_token) return null
     accessToken = tok.access_token
-  } catch {
+  } catch (err) {
+    log.warn('calendar OAuth token refresh error:', (err as Error).message)
     return null
   }
 
@@ -130,9 +287,13 @@ export async function fetchTodayEvents(): Promise<TodaySnapshot | null> {
       .replace('%TIME_MIN%', encodeURIComponent(toLocalISO(now, false)))
       .replace('%TIME_MAX%', encodeURIComponent(toLocalISO(now, true)))
     const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${accessToken}` }
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(timeoutMs)
     })
-    if (!res.ok) return { dateKey, weekday, monthDay, now: nowTime, events: [], synced: true }
+    if (!res.ok) {
+      log.warn(`calendar events fetch failed: HTTP ${res.status}`)
+      return { dateKey, weekday, monthDay, now: nowTime, events: [], synced: false }
+    }
     const payload = (await res.json()) as { items?: RawEvent[] }
     events = (payload.items ?? [])
       .map((e) => {
@@ -147,8 +308,9 @@ export async function fetchTodayEvents(): Promise<TodaySnapshot | null> {
       })
       .filter((e) => e.summary && Number.isFinite(e.start))
       .sort((a, b) => a.start - b.start)
-  } catch {
-    events = []
+  } catch (err) {
+    log.warn('calendar events fetch error:', (err as Error).message)
+    return { dateKey, weekday, monthDay, now: nowTime, events: [], synced: false }
   }
 
   return { dateKey, weekday, monthDay, now: nowTime, events, synced: true }
@@ -211,7 +373,7 @@ export async function refreshToday(): Promise<TodaySnapshot | null> {
   if (todayInflight) return todayInflight
   todayInflight = fetchTodayEvents().finally(() => { todayInflight = null })
   const fresh = await todayInflight
-  if (fresh) {
+  if (fresh && fresh.synced) {
     todayCache = fresh
     todayCacheKey = key
   }

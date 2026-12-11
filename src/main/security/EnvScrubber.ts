@@ -142,13 +142,14 @@ const STRUCTURED_SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   // URLs with credentials embedded
   /^[a-z][a-z0-9+.-]*:\/\/[^@/]+:[^@/]+@/i,
   // AWS-style keys: AKIA followed by 16 alphanum chars
-  /^AKIA[0-9A-Z]{16}$/,
-  // Long hex string (likely a hash/secret)
-  /^[0-9a-f]{40,}$/i
+  /^AKIA[0-9A-Z]{16}$/
 ]
 
 /** Generic high-entropy base64/token heuristic (>= 40 chars, no spaces). */
 const GENERIC_BASE64_SECRET_RE = /^[A-Za-z0-9+/=_-]{40,}$/
+
+/** Pure hexadecimal strings (e.g., 40-char git SHA-1 or 64-char SHA-256 commit/artifact hashes). */
+const PURE_HEX_RE = /^[0-9a-f]+$/i
 
 /**
  * Matches an absolute POSIX filesystem path (e.g.
@@ -157,6 +158,22 @@ const GENERIC_BASE64_SECRET_RE = /^[A-Za-z0-9+/=_-]{40,}$/
  * `VIRTUAL_ENV` are not misclassified as base64 secrets when >= 40 chars.
  */
 const POSIX_PATH_RE = /^\/(?:[A-Za-z0-9._@+-]+\/)+[A-Za-z0-9._@+-]*$/
+
+/**
+ * True when a 40+ char token candidate has mixed character classes and enough
+ * distinct symbols to look like a real secret rather than a git SHA-1/SHA-256
+ * hex hash or repeated placeholder string.
+ */
+function hasHighEntropyTokenShape(value: string): boolean {
+  if (PURE_HEX_RE.test(value)) return false
+  let classes = 0
+  if (/[a-z]/.test(value)) classes++
+  if (/[A-Z]/.test(value)) classes++
+  if (/[0-9]/.test(value)) classes++
+  if (/[+/=_-]/.test(value)) classes++
+  if (classes < 3) return false
+  return new Set(value).size >= 12
+}
 
 /** True when an env var name looks like it holds a credential. */
 export function isSecretEnvKey(key: string): boolean {
@@ -182,7 +199,7 @@ export function isSecretEnvValue(value: string): boolean {
   if (POSIX_PATH_RE.test(value) && !value.includes('+') && !value.includes('=')) {
     return false
   }
-  return GENERIC_BASE64_SECRET_RE.test(value)
+  return GENERIC_BASE64_SECRET_RE.test(value) && hasHighEntropyTokenShape(value)
 }
 
 /**

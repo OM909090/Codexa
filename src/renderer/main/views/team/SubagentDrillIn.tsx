@@ -44,9 +44,14 @@ function tokens(n: number): string {
   return `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k`
 }
 
+type SubagentContextBarState = Pick<
+  ContextState,
+  'contextTokens' | 'contextWindow' | 'usableContext' | 'compactionThreshold' | 'model'
+>
+
 /** The member's live context fill, from the same ledger the parent meter uses. */
 function SessionContextBar({ sessionId }: { sessionId: string }) {
-  const [state, setState] = useState<ContextState | null>(null)
+  const [state, setState] = useState<SubagentContextBarState | null>(null)
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
@@ -57,7 +62,15 @@ function SessionContextBar({ sessionId }: { sessionId: string }) {
       })
       .catch(() => undefined)
     const unsub = codexa.onAgentEvent((e) => {
-      if (e.type === 'context_state' && e.sessionId === sessionId) setState(e as unknown as ContextState)
+      if (e.type === 'context_state' && e.sessionId === sessionId) {
+        setState({
+          contextTokens: e.contextTokens,
+          contextWindow: e.contextWindow,
+          usableContext: e.usableContext,
+          compactionThreshold: e.compactionThreshold,
+          model: e.model
+        })
+      }
     })
     return () => {
       alive = false

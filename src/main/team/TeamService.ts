@@ -58,7 +58,7 @@ const log = createLogger('team')
 /** Workspaces that can run teams (WhatsApp never: a contact must not drive the owner's agents). */
 export const TEAM_WORKSPACES: readonly WorkspaceId[] = ['code', 'assistant', 'telegram']
 
-const MAX_REPORT_CHARS = 12_000
+const MAX_REPORT_CHARS = 64_000
 const MAX_BOARD_ENTRIES = 600
 const MAX_CHANGE_LOG = 2_000
 const MAX_PRIVATE_READ = 256 * 1024
@@ -1408,7 +1408,10 @@ export class TeamService implements ITeamRunHooks {
           // The member keeps its own child session for its transcript; only
           // the budget attribution points at the parent.
           parentSessionId: rec.t.parentSessionId,
-          parentMemKey: rec.t.parentMemKey
+          parentMemKey: rec.t.parentMemKey,
+          // Request the model's full maxOutputTokens so subagents and team members
+          // generate complete, detailed reports rather than hitting low default caps.
+          requestMaxOutput: true
         })
     )
     void settled
@@ -1513,7 +1516,7 @@ export class TeamService implements ITeamRunHooks {
       `Subagent "${m.name}" (${m.role}) finished with status: ${m.status}.`,
       m.files.length > 0 ? `Files modified: ${m.files.map((f) => f.path).join(', ')}` : 'No files modified.',
       m.error ? `Error: ${m.error}` : '',
-      m.report ? `Report:\n${m.report.slice(0, 3000)}` : ''
+      m.report ? `Report:\n${m.report.slice(0, 32_000)}` : ''
     ]
       .filter(Boolean)
       .join('\n')
@@ -1552,7 +1555,7 @@ export class TeamService implements ITeamRunHooks {
           to: q.plannerId,
           kind: 'answer',
           channel: 'council',
-          text: `[Drill-Down Answer from ${m.name}] ${finalOutput.slice(0, 3000)}`
+          text: `[Drill-Down Answer from ${m.name}] ${finalOutput.slice(0, 24_000)}`
         })
       }
       m.status = 'holding'
@@ -1576,7 +1579,7 @@ export class TeamService implements ITeamRunHooks {
         to: esc.fromAgentId,
         kind: 'answer',
         channel: 'workroom',
-        text: `[Chair Escalation Guidance] ${guidance.slice(0, 3000)}`
+        text: `[Chair Escalation Guidance] ${guidance.slice(0, 24_000)}`
       })
       m.status = 'holding'
       m.holdState = 'holding_silent'
@@ -1591,7 +1594,7 @@ export class TeamService implements ITeamRunHooks {
           [
             `Chair Planner (**${m.name}**) responded to your escalation ("${esc.reason.slice(0, 200)}"):`,
             '',
-            guidance.slice(0, 3000),
+            guidance.slice(0, 24_000),
             '',
             'Continue executing your work order (and coordinate any affected workers on `#workroom`), then call `collab_work_order_ready` when done.'
           ].join('\n')
@@ -1621,7 +1624,7 @@ export class TeamService implements ITeamRunHooks {
           to: 'planners',
           kind: 'council',
           channel: 'council',
-          text: finalOutput.slice(0, 3500)
+          text: finalOutput.slice(0, 24_000)
         })
       }
       m.status = 'holding'
@@ -1670,7 +1673,7 @@ export class TeamService implements ITeamRunHooks {
           to: 'planners',
           kind: 'council',
           channel: 'council',
-          text: `[Plan Refinement · Round ${t.reviewRound ?? 1}] ${finalOutput.slice(0, 3500)}`
+          text: `[Plan Refinement · Round ${t.reviewRound ?? 1}] ${finalOutput.slice(0, 24_000)}`
         })
       }
       m.status = 'holding'
@@ -1691,7 +1694,7 @@ export class TeamService implements ITeamRunHooks {
       }
       // Otherwise (Lead published contracts or finished without calling collab_publish_contracts), advance to execute cleanly.
       if (!t.interfacePack && finalOutput) {
-        t.interfacePack = finalOutput.slice(0, 6000)
+        t.interfacePack = finalOutput.slice(0, 32_000)
       }
       this.transitionToExecute(rec)
       return
@@ -1709,7 +1712,7 @@ export class TeamService implements ITeamRunHooks {
           to: t.leadAgentId ?? 'workers',
           kind: 'join_accept',
           channel: 'mobilize',
-          text: `[Mobilize Notes · ${m.name}] ${finalOutput.slice(0, 1500)}`
+          text: `[Mobilize Notes · ${m.name}] ${finalOutput.slice(0, 8_000)}`
         })
       }
       this.advanceCollabIfReady(rec)
@@ -1733,7 +1736,7 @@ export class TeamService implements ITeamRunHooks {
         to: t.leadAgentId ?? 'workers',
         kind: 'status',
         channel: 'workroom',
-        text: `Worktree ready (${m.files.length} file(s) changed: ${m.files.map((f) => f.path).join(', ') || 'none'}). ${finalOutput.slice(0, 1200)}`
+        text: `Worktree ready (${m.files.length} file(s) changed: ${m.files.map((f) => f.path).join(', ') || 'none'}). ${finalOutput.slice(0, 12_000)}`
       })
       this.advanceCollabIfReady(rec)
       return
@@ -2596,7 +2599,7 @@ export class TeamService implements ITeamRunHooks {
     }
 
     const changedSummary = mobilized
-      .map((m) => `- **${m.name}** (\`${m.agentId}\`): ${m.files.length ? m.files.map((f) => `${f.path} (+${f.added}/-${f.removed})`).join(', ') : 'no file diffs recorded'} — ${(m.report ?? '').slice(0, 600)}`)
+      .map((m) => `- **${m.name}** (\`${m.agentId}\`): ${m.files.length ? m.files.map((f) => `${f.path} (+${f.added}/-${f.removed})`).join(', ') : 'no file diffs recorded'} — ${(m.report ?? '').slice(0, 8_000)}`)
       .join('\n')
 
     const verifyPrompt = collabPhaseWakePrompt(
@@ -2796,7 +2799,7 @@ export class TeamService implements ITeamRunHooks {
       `• ${this.budgetLine(rec)}`,
       `• Lifecycle: Triage → Audit (${workers.length} dossiers) → Council → Worker Review (${t.reviewRound ?? 1} round(s)${t.planFrozenWithObjections ? ', frozen WITH UNRESOLVED OBJECTIONS' : ' to 100% ACK'}) → Freeze → Mobilize (Lead: ${lead?.name ?? 'n/a'}) → Execution (${mobilized.length} joined) → Merge Train (\`${t.integrationBranch}\`) → Independent Verifier.`,
       `• Files Modified (${allFiles.length}): ${allFiles.length > 0 ? allFiles.join(', ') : 'none'}`,
-      `• Lead Worker Summary: ${(lead?.report ?? 'All assigned work orders completed.').slice(0, 1200)}`,
+      `• Lead Worker Summary: ${(lead?.report ?? 'All assigned work orders completed.').slice(0, 16_000)}`,
       ...(t.planFrozenWithObjections ? [`• Unresolved objections at freeze: ${t.planFrozenWithObjections.unresolved.join(' | ')}`] : []),
       `• Independent Verifier Verdict: ${t.verifierVerdict?.passed === true ? 'VERIFIED' : 'GAPS NOTED'} — ${t.verifierVerdict?.summary ?? 'No explicit verdict recorded.'}`
     ].join('\n')
@@ -4036,7 +4039,7 @@ export class TeamService implements ITeamRunHooks {
     })
 
     if (rec.t.mode !== 'collaborative' && (to === 'orchestrator' || !to)) {
-      this.enqueueLeadNotice(rec, `Message from "${m.name}" (${kind}): ${text.slice(0, 1000)}`, true)
+      this.enqueueLeadNotice(rec, `Message from "${m.name}" (${kind}): ${text.slice(0, 16_000)}`, true)
     }
 
     return `Posted to ${effectiveTo ? (rec.t.members.find((x) => x.agentId === effectiveTo)?.name ?? effectiveTo) : 'the team board'}.`
@@ -4716,7 +4719,7 @@ export class TeamService implements ITeamRunHooks {
         out.push(`    Tokens: ${((m.tokens.input || 0) + (m.tokens.output || 0)).toLocaleString()} (in ${(m.tokens.input || 0).toLocaleString()} / out ${(m.tokens.output || 0).toLocaleString()}) · tool calls: ${m.toolCalls}`)
         if (m.error) out.push(`    Error: ${m.error}`)
         if (m.report && (t.mode !== 'collaborative' || m.collabRole === 'lead' || m.collabRole === 'verifier')) {
-          out.push(`    Report: ${m.report.slice(0, 1200)}`)
+          out.push(`    Report: ${m.report.slice(0, 16_000)}`)
         }
       }
       if (t.defaultVerification && t.defaultVerification.branches.length > 0) {

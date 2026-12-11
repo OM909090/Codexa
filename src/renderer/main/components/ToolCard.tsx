@@ -173,7 +173,7 @@ export const ToolCard = memo(function ToolCard({
               e.stopPropagation()
               if (!reverted) void handleRevertSingleFile(e)
             }}
-            title={reverted ? 'Reverted' : `Restore ${basename(filePath!)} to previous state`}
+            title={reverted ? 'Reverted' : `Restore ${basename(filePath ?? '')} to previous state`}
           >
             {reverting ? <Loader2 size={10} className="cdx-spin" /> : <Undo2 size={10} />}
             <span>{reverting ? 'Reverting…' : reverted ? 'Reverted' : 'Revert file'}</span>
@@ -189,7 +189,7 @@ export const ToolCard = memo(function ToolCard({
                 // opens that file's change.
                 const d = safeDiffs.find((x) => x.path === p)
                 return (
-                  <li key={i} className="cdx-row__file">
+                  <li key={`${p}-${i}`} className="cdx-row__file">
                     <FileCode2 size={11} className="cdx-row__file-ic" />
                     <span className="cdx-row__file-name">{basename(p)}</span>
                     {dirOf(p) && <span className="cdx-row__file-dir">{dirOf(p)}</span>}
@@ -219,7 +219,7 @@ export const ToolCard = memo(function ToolCard({
             <div className="cdx-row__images">
               {item.images.map((src, i) => (
                 <img
-                  key={i}
+                  key={`${src.slice(0, 48)}-${i}`}
                   src={src}
                   alt={`Tool output ${i + 1}`}
                   title="Click to view"

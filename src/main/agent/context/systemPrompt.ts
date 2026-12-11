@@ -1248,7 +1248,7 @@ PLANNING: for multi-step tasks call \`write_todos\` first and keep the full list
 
   const stable =
     baseSys +
-    (input.codeMode && workspace === 'code' ? `\n\n${CODE_MODE_LINE}` : '') +
+    (input.codeMode && (workspace === 'code' || workspace === 'assistant') ? `\n\n${CODE_MODE_LINE}` : '') +
     craftNote +
     deviceGuidance +
     cwdNote +
@@ -1259,7 +1259,12 @@ PLANNING: for multi-step tasks call \`write_todos\` first and keep the full list
     networkNote +
     scheduleNote +
     issueNote +
-    compactPointer
+    compactPointer +
+    // Code Mode's MCP tool index is deterministic and sorted per connected server set.
+    // Keeping it inside the cached `stable` prefix (still security-fenced via frameUntrusted)
+    // lets Anthropic/OpenAI/Gemini serve it from the prompt cache at ~90% discount instead
+    // of billing it as uncached volatile input on every single ReAct step.
+    (input.mcpIndexBlock ? `\n\n${frameUntrusted('mcp-tool-index', input.mcpIndexBlock)}` : '')
 
   // ── VOLATILE suffix — recomputed per turn (kept out of the cached prefix) ──
   // WhatsApp has NEITHER a browser NOR desktop control (excluded from
@@ -1343,7 +1348,6 @@ PLANNING: for multi-step tasks call \`write_todos\` first and keep the full list
   if (input.workspaceTreeBlock) volatileParts.push(frameUntrusted('workspace-tree', input.workspaceTreeBlock, cwd))
   if (memoryBookBlock) volatileParts.push(frameUntrusted('memory-book-index', memoryBookBlock))
   if (skillBlock) volatileParts.push(frameUntrusted('skill-metadata', skillBlock))
-  if (input.mcpIndexBlock) volatileParts.push(frameUntrusted('mcp-tool-index', input.mcpIndexBlock))
   if (knowledgeBlock) volatileParts.push(frameUntrusted('knowledge', knowledgeBlock))
   if (profileBlock) volatileParts.push(frameUntrusted('identity-profile', profileBlock))
   if (experienceBlock) volatileParts.push(frameUntrusted('memory-digest', experienceBlock))

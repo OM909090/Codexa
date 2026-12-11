@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DirListing, FileNode } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
+import { confirmDialog } from '../lib/confirmDialog'
+import { safeGetJson, safeSetJson } from '../lib/safeStorage'
 import { swallow, runQuiet } from '@shared/swallow'
 import { pushToast } from '../components/Toast'
 import {
@@ -219,17 +221,9 @@ export function useExplorer(
         setDirs({ [listing.path]: listing })
         setRootError(listing.error ?? null)
         // Restore the folders that were open the last time this project was.
-        try {
-          const raw = localStorage.getItem(`${EXPANDED_KEY}:${listing.path}`)
-          if (raw) {
-            const paths = JSON.parse(raw) as unknown
-            if (Array.isArray(paths)) {
-              setExpanded(new Set(paths.filter((p): p is string => typeof p === 'string')))
-            }
-          }
-        } catch (err) {
-          // A corrupt/legacy value must never break the explorer.
-          swallow(err, 'ui.explorer_expanded_restore_failed', { root: listing.path }, 'warn')
+        const paths = safeGetJson<unknown>(`${EXPANDED_KEY}:${listing.path}`, null)
+        if (Array.isArray(paths)) {
+          setExpanded(new Set(paths.filter((p): p is string => typeof p === 'string')))
         }
       })
       .catch((err) => {
@@ -249,12 +243,7 @@ export function useExplorer(
   useEffect(() => {
     if (!rootKey) return
     const paths = [...expanded].slice(0, MAX_REMEMBERED_PATHS)
-    try {
-      localStorage.setItem(`${EXPANDED_KEY}:${rootKey}`, JSON.stringify(paths))
-    } catch (err) {
-      // Storage full or unavailable — expansion still works for this session.
-      swallow(err, 'ui.explorer_expanded_save_failed', { root: rootKey }, 'warn')
-    }
+    safeSetJson(`${EXPANDED_KEY}:${rootKey}`, paths)
     onExpandedChange?.(paths)
   }, [expanded, rootKey, onExpandedChange])
 
@@ -650,7 +639,11 @@ export function useExplorer(
           ? `"${nodes[0]?.name}"`
           : `${nodes.length} items`
       const extra = nodes.some((n) => n.type === 'dir') ? ' and everything in them' : ''
-      if (!window.confirm(`Delete ${label}${extra}? This cannot be undone.`)) return
+      const confirmed = await confirmDialog(`Delete ${label}${extra}? This cannot be undone.`, {
+        title: 'Delete files?',
+        confirmLabel: 'Delete'
+      })
+      if (!confirmed) return
       const parents = new Set(nodes.map((n) => dirOf(n.path)))
       let done = 0
       for (const node of nodes) {

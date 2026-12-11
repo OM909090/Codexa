@@ -128,7 +128,7 @@ describe('transcribeCloud — end-to-end cloud HTTP response handling', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({ transcription: 'cloud transcribed message' }), { status: 200 })
     )
-    const res = await transcribeCloud(WAV, { endpoint: 'http://cloud-gpu.local', token: 'test-tok' })
+    const res = await transcribeCloud(WAV, { endpoint: 'https://cloud-gpu.local', token: 'test-tok' })
     expect(res).toBe('cloud transcribed message')
     fetchSpy.mockRestore()
   })
@@ -137,7 +137,7 @@ describe('transcribeCloud — end-to-end cloud HTTP response handling', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({ text: '' }), { status: 200 })
     )
-    const res = await transcribeCloud(WAV, { endpoint: 'http://cloud-gpu.local', token: 'test-tok' })
+    const res = await transcribeCloud(WAV, { endpoint: 'https://cloud-gpu.local', token: 'test-tok' })
     expect(res).toBe('')
     fetchSpy.mockRestore()
   })
@@ -146,7 +146,7 @@ describe('transcribeCloud — end-to-end cloud HTTP response handling', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response('raw transcription text', { status: 200 })
     )
-    const res = await transcribeCloud(WAV, { endpoint: 'http://cloud-gpu.local', token: 'test-tok' })
+    const res = await transcribeCloud(WAV, { endpoint: 'https://cloud-gpu.local', token: 'test-tok' })
     expect(res).toBe('raw transcription text')
     fetchSpy.mockRestore()
   })
@@ -155,14 +155,14 @@ describe('transcribeCloud — end-to-end cloud HTTP response handling', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response('Internal server error', { status: 500 })
     )
-    const res = await transcribeCloud(WAV, { endpoint: 'http://cloud-gpu.local', token: 'test-tok' })
+    const res = await transcribeCloud(WAV, { endpoint: 'https://cloud-gpu.local', token: 'test-tok' })
     expect(res).toBeNull()
     fetchSpy.mockRestore()
   })
 
   it('returns null on network failure', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('Connection refused'))
-    const res = await transcribeCloud(WAV, { endpoint: 'http://cloud-gpu.local', token: 'test-tok' })
+    const res = await transcribeCloud(WAV, { endpoint: 'https://cloud-gpu.local', token: 'test-tok' })
     expect(res).toBeNull()
     fetchSpy.mockRestore()
   })

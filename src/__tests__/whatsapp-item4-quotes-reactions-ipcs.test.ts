@@ -661,7 +661,8 @@ describe('persistence (v43) — migration + wiring source guards', () => {
   })
 
   it('local store: v43 adds quoted columns + whatsapp_reactions', () => {
-    expect(db).toContain('SCHEMA_VERSION = 43')
+    const version = Number(/const SCHEMA_VERSION = (\d+)/.exec(db)?.[1])
+    expect(version).toBeGreaterThanOrEqual(43)
     expect(db).toContain('quoted_id TEXT')
     expect(db).toContain('whatsapp_reactions')
     expect(db).toContain('idx_wa_reactions_chat')

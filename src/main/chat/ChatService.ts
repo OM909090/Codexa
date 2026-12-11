@@ -75,10 +75,27 @@ export class ChatService implements IChatService {
    * supersedes the earlier one as intended.
    */
   private readonly startQueue = new Map<string, Promise<void>>()
-  /** taskId → where its terminal events go (for the cancel watchdog). */
-  private readonly taskMeta = new Map<string, { workspace: WorkspaceId; stamp: { sessionId?: string } }>()
-  /** Tasks whose terminal `done` has already been emitted. */
-  private readonly doneEmitted = new Set<string>()
+  /**
+   * Unified per-task lifecycle state machine (`running` → `cancelling` →
+   * `done_emitted` → `settled`) keyed by `taskId`. Replaces separate
+   * `taskMeta` / `doneEmitted` structures so EventBus `done`, `.catch()`,
+   * synchronous throws, and the cancel watchdog can never drift or emit
+   * duplicate/missing terminal `done` events.
+   */
+  private readonly taskStates = new Map<
+    string,
+    {
+      phase: 'running' | 'cancelling' | 'done_emitted' | 'settled'
+      workspace: WorkspaceId
+      stamp: { sessionId?: string }
+      updatedAt: number
+    }
+  >()
+  private readonly watchdogTimers = new Map<string, NodeJS.Timeout>()
+  private readonly busUnsubscribers: Array<() => void> = []
+  private static readonly DONE_EMITTED_MAX = 500
+  private static readonly TASK_STATE_MAX = ChatService.DONE_EMITTED_MAX
+  private static readonly TASK_STATE_TTL_MS = 10 * 60_000
   /**
    * Multi-session workspaces whose open session was just deleted. Their next
    * prompt starts a FRESH session. The fallback to the most recent session is
@@ -235,34 +252,93 @@ export class ChatService implements IChatService {
     log.debug('chat service ready')
     // When a session is restored, adopt it as the active session for its
     // workspace and reseed short-term memory from its transcript.
-    this.bus.on('session:history', (sessionId, messages) => {
-      this.adoptRestored(sessionId, messages)
-    })
-    // When a NEW session is created (e.g. the user clicks "New Task"), adopt it
-    // as the active session for its workspace and clear that workspace's live
-    // memory — otherwise the next message would keep appending to the PREVIOUS
-    // conversation (memory + transcript bleed) and the per-session usage meter
-    // would read 0 forever while tokens accrued to the old session.
-    this.bus.on('session:created', (sessionId) => {
-      this.onSessionCreated(sessionId)
-    })
-    // When a session is deleted, forget any conversation→session mapping that
-    // pointed at it. The deleted session's DB row (and its cascade-deleted
-    // conversation binding) is gone, so a stale cache entry here would make the
-    // next turn for that conversation bind to a missing session row and throw
-    // `FOREIGN KEY constraint failed`. Dropping the entry lets the next turn
-    // resolve/create a fresh session cleanly (the intended post-delete state).
-    this.bus.on('session:deleted', (sessionId) => {
-      this.onSessionDeleted(sessionId)
-    })
-    // Note which of OUR tasks already delivered their terminal `done`, so the
-    // cancel watchdog and the throw path never emit a second one.
-    this.bus.on('agent:event', (ev) => {
-      const e = ev as { type?: unknown; taskId?: unknown }
-      if (e.type === 'done' && typeof e.taskId === 'string' && this.taskMeta.has(e.taskId)) {
-        this.doneEmitted.add(e.taskId)
+    this.busUnsubscribers.push(
+      this.bus.on('session:history', (sessionId, messages) => {
+        this.adoptRestored(sessionId, messages)
+      }),
+      // When a NEW session is created (e.g. the user clicks "New Task"), adopt it
+      // as the active session for its workspace and clear that workspace's live
+      // memory — otherwise the next message would keep appending to the PREVIOUS
+      // conversation (memory + transcript bleed) and the per-session usage meter
+      // would read 0 forever while tokens accrued to the old session.
+      this.bus.on('session:created', (sessionId) => {
+        this.onSessionCreated(sessionId)
+      }),
+      // When a session is deleted, forget any conversation→session mapping that
+      // pointed at it. The deleted session's DB row (and its cascade-deleted
+      // conversation binding) is gone, so a stale cache entry here would make the
+      // next turn for that conversation bind to a missing session row and throw
+      // `FOREIGN KEY constraint failed`. Dropping the entry lets the next turn
+      // resolve/create a fresh session cleanly (the intended post-delete state).
+      this.bus.on('session:deleted', (sessionId) => {
+        this.onSessionDeleted(sessionId)
+      }),
+      // Track terminal `done` delivery in the per-task state machine so neither
+      // the cancel watchdog nor the error/throw path ever emits a duplicate.
+      this.bus.on('agent:event', (ev) => {
+        const e = ev as { type?: unknown; taskId?: unknown }
+        if (e.type === 'done' && typeof e.taskId === 'string') {
+          this.markTaskDone(e.taskId)
+        }
+      })
+    )
+  }
+
+  private pruneTaskStates(now: number): void {
+    for (const [id, st] of this.taskStates) {
+      if (st.phase === 'settled' && now - st.updatedAt > ChatService.TASK_STATE_TTL_MS) {
+        this.taskStates.delete(id)
       }
+    }
+    while (this.taskStates.size >= ChatService.TASK_STATE_MAX) {
+      let evicted = false
+      for (const [id, st] of this.taskStates) {
+        if (st.phase === 'settled' || st.phase === 'done_emitted') {
+          this.taskStates.delete(id)
+          evicted = true
+          break
+        }
+      }
+      if (!evicted) break
+    }
+  }
+
+  private markTaskDone(taskId: string): void {
+    const st = this.taskStates.get(taskId)
+    if (!st) return
+    st.phase = 'done_emitted'
+    st.updatedAt = Date.now()
+  }
+
+  /** Atomically transition `taskId` to `done_emitted` and emit `done` at most once. */
+  private emitTerminalDoneOnce(taskId: string, reason: 'cancelled' | 'error'): boolean {
+    const st = this.taskStates.get(taskId)
+    if (!st || st.phase === 'done_emitted' || st.phase === 'settled') return false
+    st.phase = 'done_emitted'
+    st.updatedAt = Date.now()
+    this.bus.emit('agent:event', {
+      type: 'done',
+      taskId,
+      workspace: st.workspace,
+      reason,
+      ...st.stamp
     })
+    return true
+  }
+
+  /** Unsubscribe EventBus listeners and release watchdog timers/state. */
+  dispose(): void {
+    for (const unsub of this.busUnsubscribers) {
+      try {
+        unsub()
+      } catch (err) {
+        log.debug('ChatService.dispose unsub failed', errMsg(err))
+      }
+    }
+    this.busUnsubscribers.length = 0
+    for (const timer of this.watchdogTimers.values()) clearTimeout(timer)
+    this.watchdogTimers.clear()
+    this.taskStates.clear()
   }
 
   /**
@@ -502,7 +578,9 @@ export class ChatService implements IChatService {
     // can never disagree about which session a task belongs to.
     const eventSessionId = sessionIdForScopeKey(key)
     const stamp = eventSessionId ? { sessionId: eventSessionId } : {}
-    this.taskMeta.set(taskId, { workspace, stamp })
+    const now = Date.now()
+    this.pruneTaskStates(now)
+    this.taskStates.set(taskId, { phase: 'running', workspace, stamp, updatedAt: now })
     // Surface the opening user message (exact text + any uploaded images) to the
     // timeline as a REAL message before the run emits `started`, so the prompt and
     // its images render together instead of the image being lost / the prompt
@@ -541,63 +619,63 @@ export class ChatService implements IChatService {
     // (rather than inside a tool) so every tool, subagent and shell command in the
     // turn agrees; the switch then applies from the next turn onward.
     const pinnedRoot = this.getProjectRoot?.()
-    const settled = withCorrelation({ taskId, workspace, ...(pinnedRoot ? { projectRoot: pinnedRoot } : {}) }, () =>
-      this.orchestrator.run({
-        taskId,
-        workspace,
-        prompt: content,
-        // Clean text for titles/goals — the model still gets the full prompt
-        // (with style/relay steering), but titles, episode goals and triviality
-        // checks use the raw user text so internal blocks never leak into the UI.
-        ...(displayBody.trim() ? { displayPrompt: displayBody } : {}),
-        signal: controller.signal,
-        memoryKey: key,
-        sessionId,
-        voice: opts?.voice ?? false,
-        island: opts?.island ?? false,
-        ephemeralPrompt: hidden,
-        // The live voice session's MAIN assistant: the orchestrator composes its
-        // character + capability-true prompt + TASKS block and its tool policy.
-        ...(opts?.live === 'main' ? { live: { role: 'main' as const } } : {}),
-        // True once another prompt has CLAIMED this conversation (or it was
-        // reset). The orchestrator uses it to suppress its closing tool-seal
-        // turn, which would otherwise be appended AFTER the superseding user
-        // message. Read from an explicit set, NOT inferred from the absence of an
-        // `activeTaskByKey` entry — `cancel()` clears that map, so the inferred
-        // form reported a plain user Stop as "superseded" and skipped the seal
-        // that keeps the model from repeating a side effect it already performed.
-        isSuperseded: () => this.superseded.has(taskId),
-        ...(opts?.ownerRelay ? { ownerRelay: true } : {}),
-        ...(workspace === 'code' && opts?.mode === 'collaborative' ? { mode: 'collaborative' as const } : {})
-      })
-    )
+    let runPromise: Promise<void>
+    try {
+      runPromise = Promise.resolve(
+        withCorrelation({ taskId, workspace, ...(pinnedRoot ? { projectRoot: pinnedRoot } : {}) }, () =>
+          this.orchestrator.run({
+            taskId,
+            workspace,
+            prompt: content,
+            // Clean text for titles/goals — the model still gets the full prompt
+            // (with style/relay steering), but titles, episode goals and triviality
+            // checks use the raw user text so internal blocks never leak into the UI.
+            ...(displayBody.trim() ? { displayPrompt: displayBody } : {}),
+            signal: controller.signal,
+            memoryKey: key,
+            sessionId,
+            voice: opts?.voice ?? false,
+            island: opts?.island ?? false,
+            ephemeralPrompt: hidden,
+            // The live voice session's MAIN assistant: the orchestrator composes its
+            // character + capability-true prompt + TASKS block and its tool policy.
+            ...(opts?.live === 'main' ? { live: { role: 'main' as const } } : {}),
+            // True once another prompt has CLAIMED this conversation (or it was
+            // reset). The orchestrator uses it to suppress its closing tool-seal
+            // turn, which would otherwise be appended AFTER the superseding user
+            // message. Read from an explicit set, NOT inferred from the absence of an
+            // `activeTaskByKey` entry — `cancel()` clears that map, so the inferred
+            // form reported a plain user Stop as "superseded" and skipped the seal
+            // that keeps the model from repeating a side effect it already performed.
+            isSuperseded: () => this.superseded.has(taskId),
+            ...(opts?.ownerRelay ? { ownerRelay: true } : {}),
+            ...(workspace === 'code' && opts?.mode === 'collaborative' ? { mode: 'collaborative' as const } : {})
+          })
+        )
+      )
+    } catch (syncErr) {
+      runPromise = Promise.reject(syncErr)
+    }
+    const settled = runPromise
       .catch((err: unknown) => {
         log.error('orchestrator run failed', taskId, err)
-        // A terminal `done` is emitted on EVERY path. The abort branch used to
-        // suppress both events, on the assumption that a cancelled run had already
-        // emitted its own `done` — but that only holds when `run()` RESOLVES. If it
-        // THROWS while the signal is aborted (context assembly failing before the
-        // loop is entered, for instance) it never reached `finish()`, so nothing
-        // terminal was ever emitted and the task sat in the UI as "running"
-        // forever, with no way to clear it. The reason distinguishes the two cases
-        // so a user cancel is not reported as a crash.
         if (!controller.signal.aborted) {
           this.bus.emit('agent:event', { type: 'error', taskId, workspace, message: errMsg(err), ...stamp })
         }
-        // Unless the cancel watchdog already ended it for the UI.
-        if (!this.doneEmitted.has(taskId)) {
-          this.bus.emit('agent:event', {
-            type: 'done',
-            taskId,
-            workspace,
-            reason: controller.signal.aborted ? 'cancelled' : 'error',
-            ...stamp
-          })
-        }
+        this.emitTerminalDoneOnce(taskId, controller.signal.aborted ? 'cancelled' : 'error')
       })
       .finally(() => {
-        this.taskMeta.delete(taskId)
-        this.doneEmitted.delete(taskId)
+        const watchdog = this.watchdogTimers.get(taskId)
+        if (watchdog) {
+          clearTimeout(watchdog)
+          this.watchdogTimers.delete(taskId)
+        }
+        const st = this.taskStates.get(taskId)
+        if (st) {
+          st.phase = 'settled'
+          st.updatedAt = Date.now()
+        }
+        this.taskStates.delete(taskId)
         this.tasks.delete(taskId)
         this.workspaceTasks.get(workspace)?.delete(taskId)
         if (this.activeTaskByKey.get(key) === taskId) this.activeTaskByKey.delete(key)
@@ -648,6 +726,11 @@ export class ChatService implements IChatService {
   cancel(taskId: string): void {
     const controller = this.tasks.get(taskId)
     if (!controller) return
+    const st = this.taskStates.get(taskId)
+    if (st && st.phase === 'running') {
+      st.phase = 'cancelling'
+      st.updatedAt = Date.now()
+    }
     controller.abort()
     this.tasks.delete(taskId)
     for (const set of this.workspaceTasks.values()) set.delete(taskId)
@@ -678,15 +761,18 @@ export class ChatService implements IChatService {
    * really settles.
    */
   private armCancelWatchdog(taskId: string): void {
+    const prev = this.watchdogTimers.get(taskId)
+    if (prev) clearTimeout(prev)
     const timer = setTimeout(() => {
-      const meta = this.taskMeta.get(taskId)
-      if (!meta || this.doneEmitted.has(taskId) || !this.settling.has(taskId)) return
+      this.watchdogTimers.delete(taskId)
+      const st = this.taskStates.get(taskId)
+      if (!st || st.phase !== 'cancelling' || !this.settling.has(taskId)) return
       log.warn('cancelled task did not finish unwinding; ending it for the UI', taskId)
-      this.doneEmitted.add(taskId)
-      this.bus.emit('agent:event', { type: 'done', taskId, workspace: meta.workspace, reason: 'cancelled', ...meta.stamp })
+      this.emitTerminalDoneOnce(taskId, 'cancelled')
     }, CANCEL_WATCHDOG_MS)
     // Never keep the process alive just to deliver this.
     if (typeof timer === 'object' && typeof timer.unref === 'function') timer.unref()
+    this.watchdogTimers.set(taskId, timer)
   }
 
   /**
@@ -714,10 +800,10 @@ export class ChatService implements IChatService {
     const result: Array<{ workspace: WorkspaceId; sessionId: string; key: string; taskId: string }> = []
     for (const [key, taskId] of this.activeTaskByKey) {
       if (!this.isTaskActive(taskId)) continue
-      const meta = this.taskMeta.get(taskId)
-      const rawWs = meta?.workspace ?? (key.split('#')[0] as WorkspaceId)
+      const st = this.taskStates.get(taskId)
+      const rawWs = st?.workspace ?? (key.split('#')[0] as WorkspaceId)
       const sessionId =
-        meta?.stamp?.sessionId ??
+        st?.stamp?.sessionId ??
         this.sessionByKey.get(key) ??
         this.session.activeFor?.(rawWs) ??
         this.session.latestForWorkspace(rawWs)
@@ -1227,18 +1313,8 @@ export class ChatService implements IChatService {
       this.memory.clear(key)
       cleared.push(key)
     }
-    // Drop the cached key→session bindings for everything just cleared.
-    //
-    // This is called from `onBeforeSwitch` to RECLAIM the window of a workspace
-    // being switched away from — it is not a "forget this conversation" command.
-    // But `start()` only rehydrates the window inside `adoptConversation`, which
-    // it reaches only when `sessionByKey` has no entry for the key. Leaving the
-    // binding in place meant the next turn took the cached-session branch with an
-    // EMPTY window: switching away and back amnesiaed the conversation while its
-    // transcript sat on disk. Forgetting the cache makes the next `start()` fall
-    // through to the durable `sessionForConversation` binding, which re-adopts the
-    // SAME session and replays its messages — so the window is reclaimed now and
-    // rebuilt on demand, which is what the caller actually wanted.
+    // Invariant: evict cached key→session bindings alongside reclaimed memory
+    // windows so the next turn re-adopts the durable session and rebuilds its window on demand.
     for (const key of cleared) this.sessionByKey.delete(key)
   }
 
@@ -1279,17 +1355,9 @@ export class ChatService implements IChatService {
   }
 
   /**
-   * Rebuild a scope's live window from its session transcript, honouring the
-   * compaction WATERMARK.
-   *
-   * THE BUG THIS FIXES: every re-adoption (restart, workspace switch, restore,
-   * `clearSessionMemory`) cleared the window and replayed the ENTIRE transcript.
-   * The digest already summarized everything a compaction had folded, so the model
-   * then carried the summary AND every folded row again — measured on a real
-   * session: the context fell 217k → 26k at a compaction, and the next message
-   * after a restart re-sent the full 1,280-row transcript (~216k), compacting
-   * again one turn later. Now only the rows AFTER the watermark are replayed; the
-   * digest covers the rest, exactly as it did before the restart.
+   * Rebuild a scope's live window from its session transcript while honouring
+   * the compaction watermark so rows already folded into the durable digest
+   * are not replayed on restart or workspace switch.
    */
   private rehydrateWindow(key: string, sessionId: string, messages: SessionMessage[], honourWatermark = true): void {
     const mark = honourWatermark ? this.memory.watermark?.(key) : undefined

@@ -26,7 +26,9 @@ import {
   detectModelKind,
   parsePricing,
   readContextLength,
+  readMaxOutputTokens,
   detectContextWindowByName,
+  detectMaxOutputTokensByName,
   detectProviderFamily,
   familyContextFloor,
   type ProviderFamily
@@ -144,7 +146,7 @@ export function isLocalModelServer(family: ProviderFamily, modelId?: string): bo
  * i.e. a self-hosted inference server whose context window we cannot infer from
  * a vendor family.
  */
-function isLocalBaseURL(baseURL: string): boolean {
+export function isLocalBaseURL(baseURL: string): boolean {
   let host: string
   try {
     host = new URL(baseURL).hostname.toLowerCase()
@@ -269,6 +271,30 @@ function resolveEfforts(
   return effortsFor(reasoning.value)
 }
 
+/** Max single-response output tokens: provider metadata → curated → name heuristic → safe window-scaled default. */
+export function resolveMaxOutputTokens(
+  m: OpenAIModel,
+  type: ProviderType = 'nvidia',
+  contextWindow?: number
+): Capability<number> {
+  const reported = readMaxOutputTokens(m)
+  if (reported !== undefined) {
+    return { value: reported, source: 'provider' }
+  }
+  const curated = curatedCapabilities(m.id, type).maxOutputTokens
+  if (curated !== undefined) {
+    return { value: curated, source: 'registry' }
+  }
+  const inferred = detectMaxOutputTokensByName(haystack(m))
+  if (inferred !== undefined) {
+    return { value: inferred, source: 'heuristic' }
+  }
+  const fallback = contextWindow
+    ? Math.max(4_096, Math.min(32_768, Math.floor(contextWindow / 4)))
+    : 16_384
+  return { value: fallback, source: 'default' }
+}
+
 /** Assemble a full {@link ModelProfile} from a raw provider `/models` record. */
 export function buildProfile(
   m: OpenAIModel & { display_name?: string },
@@ -276,6 +302,7 @@ export function buildProfile(
   baseURL?: string
 ): ModelProfile {
   const contextWindow = resolveContextWindow(m, type, baseURL)
+  const maxOutputTokens = resolveMaxOutputTokens(m, type, contextWindow.value)
   const vision = resolveVision(m, type)
   const reasoning = resolveReasoning(m, type)
   const audio = resolveModality(m, 'audio', type)
@@ -287,6 +314,7 @@ export function buildProfile(
     description: m.description,
     kind: detectModelKind(m),
     contextWindow,
+    maxOutputTokens,
     vision,
     reasoning,
     ...(audio ? { audio } : {}),

@@ -16,6 +16,8 @@ import { python, voiceEnv } from './pythonRuntime'
  * every worker's `no-speakable` guard and would warm nothing.
  */
 const WARMUP_TEXT = 'Ready.'
+/** Consecutive malformed stdout lines before treating the worker stream as desynced. */
+export const MAX_MALFORMED_STDOUT_LINES = 5
 
 /**
  * Base class for TTS plugins backed by a PERSISTENT Python worker.
@@ -70,6 +72,7 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
   private readonly pending = new Map<string, { resolve: (p: string | null) => void; timer: NodeJS.Timeout }>()
   private stdoutBuf = ''
   private stderrTail = ''
+  private malformedLines = 0
   private unavailable = false
   private dir: string | null = null
   private idleTimer: NodeJS.Timeout | null = null
@@ -229,13 +232,13 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
     if (proc) {
       try {
         proc.stdin.write(JSON.stringify({ cmd: 'quit' }) + '\n')
-      } catch {
-        /* ignore */
+      } catch (err) {
+        swallow(err, 'voice.tts_worker_quit_write_failed', { engine: this.id })
       }
       try {
         proc.kill()
-      } catch {
-        /* ignore */
+      } catch (err) {
+        swallow(err, 'voice.tts_worker_kill_failed', { engine: this.id })
       }
     }
     this.proc = null
@@ -273,6 +276,7 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
       // then waited out the full ready timeout and reported voice as unavailable,
       // for 60–90 seconds, because of a few stale bytes.
       this.stdoutBuf = ''
+      this.malformedLines = 0
       const proc = spawn(py, ['-u', scriptPath], { env: { ...voiceEnv(), ...this.envExtra() } })
       this.proc = proc
       return await this.awaitReady(proc)
@@ -347,8 +351,8 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
         this.log.warn('worker ready timed out; killing worker')
         try {
           proc.kill('SIGKILL')
-        } catch {
-          /* ignore */
+        } catch (err) {
+          swallow(err, 'voice.tts_worker_ready_timeout_kill_failed', { engine: this.id })
         }
         // A ready-TIMEOUT isn't proof the engine is unusable (a slow first-run
         // model download can exceed it) — don't latch `unavailable`; allow a
@@ -359,13 +363,31 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
     })
   }
 
-  private onLine(line: string, ready: (ok: boolean) => void): void {
+  protected onLine(line: string, ready: (ok: boolean) => void): void {
     let msg: { ready?: boolean; id?: string; ok?: boolean; out?: string; error?: string }
     try {
-      msg = JSON.parse(line)
-    } catch {
+      const parsed: unknown = JSON.parse(line)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('non-object JSON payload')
+      }
+      msg = parsed as typeof msg
+    } catch (err) {
+      this.malformedLines += 1
+      this.log.warn(
+        `${this.id} malformed stdout line (${this.malformedLines}/${MAX_MALFORMED_STDOUT_LINES}): ${line.slice(0, 120)}`
+      )
+      swallow(err, 'voice.tts_worker_stdout_malformed', {
+        engine: this.id,
+        count: this.malformedLines
+      })
+      if (this.malformedLines >= MAX_MALFORMED_STDOUT_LINES) {
+        this.log.warn(`${this.id} stdout stream desynced after ${this.malformedLines} malformed lines — failing fast`)
+        ready(false)
+        this.kill()
+      }
       return
     }
+    this.malformedLines = 0
     if (msg.ready) {
       this.log.info(`${this.id} worker ready`)
       try {
@@ -408,15 +430,22 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
     // prepended to the next worker's first output. Cleared on spawn as well —
     // both ends, because a kill without a respawn should not leave state either.
     this.stdoutBuf = ''
+    this.malformedLines = 0
     this.rejectAll()
     if (proc) {
       // Detach listeners BEFORE killing so the old worker's async exit/error
       // can't fire against the replacement worker.
-      try { proc.stdout?.removeAllListeners(); proc.stderr?.removeAllListeners(); proc.removeAllListeners() } catch { /* ignore */ }
+      try {
+        proc.stdout?.removeAllListeners()
+        proc.stderr?.removeAllListeners()
+        proc.removeAllListeners()
+      } catch (err) {
+        swallow(err, 'voice.tts_worker_listener_cleanup_failed', { engine: this.id })
+      }
       try {
         proc.kill('SIGKILL')
-      } catch {
-        /* ignore */
+      } catch (err) {
+        swallow(err, 'voice.tts_worker_force_kill_failed', { engine: this.id })
       }
     }
   }

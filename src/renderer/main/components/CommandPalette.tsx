@@ -134,10 +134,10 @@ export function CommandPalette({ open, onClose, commands, onFreeText }: CommandP
       const last = focusables[focusables.length - 1]
       if (!first || !last) return
       const activeEl = document.activeElement as HTMLElement | null
-      if (e.shiftKey && activeEl === first) {
+      if (e.shiftKey && (!activeEl || !root.contains(activeEl) || activeEl === first)) {
         e.preventDefault()
         last.focus()
-      } else if (!e.shiftKey && activeEl === last) {
+      } else if (!e.shiftKey && (!activeEl || !root.contains(activeEl) || activeEl === last)) {
         e.preventDefault()
         first.focus()
       }

@@ -297,10 +297,10 @@ export class AgentCommService implements IAgentCommService {
     // delivered to (WhatsApp JID or Telegram chat id), then when that recipient
     // REPLIES, report their reply back to the originating workspace agent (the
     // owner's async round-trip). Symmetric across WhatsApp + Telegram.
-    this.bus.on('whatsapp:relay-sent', (p) => this.onRelaySent('whatsapp', p as { taskId: string; jid: string }))
-    this.bus.on('telegram:relay-sent', (p) => this.onRelaySent('telegram', p as { taskId: string; jid: string }))
-    this.bus.on('whatsapp:message', (m) => this.onWhatsAppMessage(m as WhatsAppMessage))
-    this.bus.on('telegram:inbound', (p) => this.onTelegramInbound(p as { chatId: string; text: string }))
+    this.bus.on('whatsapp:relay-sent', (p) => this.onRelaySent('whatsapp', p))
+    this.bus.on('telegram:relay-sent', (p) => this.onRelaySent('telegram', p))
+    this.bus.on('whatsapp:message', (m) => this.onWhatsAppMessage(m))
+    this.bus.on('telegram:inbound', (p) => this.onTelegramInbound(p))
   }
 
   recent(limit = 100): AgentCommRecord[] {
@@ -482,23 +482,14 @@ export class AgentCommService implements IAgentCommService {
           continue
         }
         // 3. Contact name as a whole word/phrase in the intent.
-        if (lname && lname.length >= 2) {
-          const esc = lname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-          try {
-            if (new RegExp(`\\b${esc}\\b`).test(text)) {
-              hits.push({ jid: nj, name: name.trim() || nj })
-              if (hits.length > MAX_HUB_CANDIDATES) return null
-            }
-          } catch {
-            if (text.includes(lname)) {
-              hits.push({ jid: nj, name: name.trim() || nj })
-              if (hits.length > MAX_HUB_CANDIDATES) return null
-            }
-          }
+        if (lname && lname.length >= 2 && matchesContactName(text, lname)) {
+          hits.push({ jid: nj, name: name.trim() || nj })
+          if (hits.length > MAX_HUB_CANDIDATES) return null
         }
       }
-      return hits.length === 1 ? hits[0]! : null
-    } catch {
+      return hits.length === 1 ? (hits[0] ?? null) : null
+    } catch (err) {
+      swallow('agent-comm', 'resolveHubRecipient', err)
       return null
     }
   }
@@ -906,8 +897,7 @@ export class AgentCommService implements IAgentCommService {
         }
       }
 
-      const unsub = this.bus.on('agent:event', (raw) => {
-        const ev = raw as AgentEvent
+      const unsub = this.bus.on('agent:event', (ev) => {
         if (!('taskId' in ev)) return
         if (taskId === null) {
           // Still creating the task: keep the events so none are lost, bounded so
@@ -1283,3 +1273,22 @@ function defaultProvenance(from: WorkspaceId, to: WorkspaceId): string {
   }
   return `This request is from your OWNER, relayed by the ${from} agent.`
 }
+
+/**
+ * Whole-token contact/agent name matcher using Unicode-aware lookaround
+ * boundaries instead of ASCII `\b` so names with hyphens, dots, `@`, or
+ * non-ASCII scripts (e.g. `@code-reviewer`, `dr.smith`, `अमित`) match reliably.
+ */
+export function matchesContactName(text: string, name: string): boolean {
+  const lowerText = text.toLowerCase()
+  const lowerName = name.trim().toLowerCase()
+  if (lowerName.length < 2) return false
+  const esc = lowerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  try {
+    return new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_-])${esc}(?![\\p{L}\\p{M}\\p{N}_-])`, 'u').test(lowerText)
+  } catch (err) {
+    swallow('agent-comm', 'matchesContactName:regex', err, { name: lowerName })
+    return lowerText.includes(lowerName)
+  }
+}
+

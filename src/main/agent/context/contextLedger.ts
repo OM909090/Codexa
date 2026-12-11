@@ -48,7 +48,7 @@ export const CALIBRATION_MAX = 2.5
 const CALIBRATION_ALPHA = 0.3
 /** Requests smaller than this (local estimate) say little about the tokenizer
  *  ratio — fixed per-message framing dominates — so they are not used. */
-const MIN_SAMPLE_TOKENS = 2_000
+const MIN_SAMPLE_TOKENS = 500
 
 /** What one provider call tells the ledger. */
 export interface CalibrationSample {

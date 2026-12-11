@@ -34,10 +34,58 @@ export interface WakeWordHandlers {
   onUtterance: (wavPath: string) => void
 }
 
+/** Prefix marking structured JSON event lines emitted by the wake-word worker. */
+export const WAKE_EVENT_SENTINEL = '@@WA_EVT@@'
+
+export interface WakeWordEvent {
+  event: string
+  wav?: string
+  score?: number
+}
+
+/**
+ * Parse one stdout line from the wake-word Python worker.
+ *
+ * Accepts sentinel-prefixed frames (`@@WA_EVT@@{...}`) and falls back to bare
+ * JSON objects for backwards compatibility, while logging and rejecting noisy
+ * non-JSON library stdout or malformed frames.
+ */
+export function parseWakeWordLine(line: string): WakeWordEvent | null {
+  const trimmed = line.trim()
+  if (!trimmed) return null
+  const hasSentinel = trimmed.startsWith(WAKE_EVENT_SENTINEL)
+  const payload = hasSentinel ? trimmed.slice(WAKE_EVENT_SENTINEL.length).trim() : trimmed
+  if (!payload.startsWith('{')) {
+    log.debug('wake worker non-event stdout noise ignored:', trimmed.slice(0, 120))
+    return null
+  }
+  try {
+    const parsed: unknown = JSON.parse(payload)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      log.warn('wake worker emitted non-object JSON frame:', trimmed.slice(0, 120))
+      return null
+    }
+    const rec = parsed as Record<string, unknown>
+    if (typeof rec.event !== 'string' || !rec.event) {
+      log.warn('wake worker frame missing string event field:', trimmed.slice(0, 120))
+      return null
+    }
+    const out: WakeWordEvent = { event: rec.event }
+    if (typeof rec.wav === 'string') out.wav = rec.wav
+    if (typeof rec.score === 'number' && Number.isFinite(rec.score)) out.score = rec.score
+    return out
+  } catch (err) {
+    log.warn(
+      `wake worker malformed ${hasSentinel ? 'sentinel ' : ''}JSON line (${(err as Error).message}): ${trimmed.slice(0, 120)}`
+    )
+    return null
+  }
+}
+
 const WORKER_SCRIPT = String.raw`
 import sys, os, json, time, tempfile, uuid, queue, threading
 def emit(o):
-    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+    sys.stdout.write("@@WA_EVT@@" + json.dumps(o) + "\n"); sys.stdout.flush()
 def err(msg):
     sys.stderr.write(str(msg) + "\n"); sys.stderr.flush()
 
@@ -276,14 +324,14 @@ export class WakeWordEngine {
     const proc = this.proc
     this.proc = null
     if (proc && proc.exitCode === null && proc.signalCode === null) {
-      try { proc.kill('SIGTERM') } catch { /* ignore */ }
+      try { proc.kill('SIGTERM') } catch (err) { swallow(err, 'voice.wakeword_sigterm_failed') }
       // Escalate if it's still alive shortly after (bounded so a wedged
       // PortAudio close can't keep the mic held).
       const pid = proc.pid
       const timer = setTimeout(() => {
         try {
           if (pid && proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')
-        } catch { /* already gone */ }
+        } catch (err) { swallow(err, 'voice.wakeword_sigkill_failed') }
       }, 1_500)
       // This timer is a safety net, not awaited work — don't keep the process
       // alive for it at shutdown.
@@ -375,12 +423,8 @@ export class WakeWordEngine {
   }
 
   private onLine(line: string): void {
-    let msg: { event?: string; wav?: string; score?: number }
-    try {
-      msg = JSON.parse(line)
-    } catch {
-      return
-    }
+    const msg = parseWakeWordLine(line)
+    if (!msg) return
     switch (msg.event) {
       case 'ready':
         log.info('wake word listening ("Hey Jarvis", offline)')
@@ -444,8 +488,8 @@ export class WakeWordEngine {
         await probe(cmd)
         this.cachedPython = cmd
         return cmd
-      } catch {
-        /* next */
+      } catch (err) {
+        swallow(err, 'voice.wakeword_python_probe_failed', { cmd })
       }
     }
     this.cachedPython = null

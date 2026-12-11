@@ -4,16 +4,13 @@ import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../lib/api'
 import { errorText } from '../lib/format'
 import { pushToast } from '../components/Toast'
+import { safeGetItem, safeSetItem } from '../lib/safeStorage'
 
 const lsKey = (ws: WorkspaceId): string => `cdx.fullAccess.${ws}`
 
 /** Persist the choice; a storage failure is logged, never thrown. */
 function persist(workspace: WorkspaceId, full: boolean): void {
-  try {
-    localStorage.setItem(lsKey(workspace), full ? '1' : '0')
-  } catch (err) {
-    swallow(err, 'ui.full_access_persist_failed', { op: 'write' }, 'warn')
-  }
+  safeSetItem(lsKey(workspace), full ? '1' : '0')
 }
 
 /**
@@ -36,15 +33,7 @@ export function useFullAccess(workspace?: WorkspaceId): { full: boolean; toggle:
 
   useEffect(() => {
     if (!workspace) return
-    let saved = false
-    // This is a SECURITY toggle. A storage failure silently reverts it to
-    // "ask" (or fails to persist an enable), so the user's explicit choice
-    // disappears with no signal at all.
-    try {
-      saved = localStorage.getItem(lsKey(workspace)) === '1'
-    } catch (err) {
-      swallow(err, 'ui.full_access_persist_failed', { op: 'read' }, 'warn')
-    }
+    const saved = safeGetItem(lsKey(workspace)) === '1'
     setFull(saved)
     // Re-assert to the backend on mount — its map is runtime-only, so this is
     // what re-applies the persisted choice after an app restart.

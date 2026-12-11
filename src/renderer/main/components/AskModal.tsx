@@ -3,6 +3,10 @@ import type { AskAnswer, AskQuestion, AskRequest } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
 import { Modal } from './Modal'
 import { Button } from './Button'
+import { pushToast } from './Toast'
+import { errorText } from '../lib/format'
+
+const MAX_DONE_IDS = 200
 
 /**
  * The `ask_questions` form. Listens for `ask:request` from the agent, shows a
@@ -40,9 +44,20 @@ const optionRow: CSSProperties = { display: 'flex', alignItems: 'flex-start', ga
 export function AskModal() {
   const [queue, setQueue] = useState<AskRequest[]>([])
   const [draft, setDraft] = useState<Draft>({})
-  // Ids already answered/dismissed, so a late `ask:resolved` (or a double click)
-  // can't submit twice.
+  const [submitting, setSubmitting] = useState(false)
+  // Ids already answered/dismissed, bounded FIFO so a long session cannot leak
+  // memory while preventing late `ask:resolved` or double clicks from re-submitting.
   const done = useRef<Set<string>>(new Set())
+  const markDone = useCallback((id: string) => {
+    const set = done.current
+    if (set.has(id)) return
+    set.add(id)
+    while (set.size > MAX_DONE_IDS) {
+      const oldest = set.values().next().value
+      if (oldest === undefined) break
+      set.delete(oldest)
+    }
+  }, [])
   const current = queue[0] ?? null
 
   useEffect(() => {
@@ -56,23 +71,39 @@ export function AskModal() {
     if (!hasBridge) return
     // Backend auto-resolved (timeout / cancelled) — drop the form; do NOT submit.
     return codexa.onAskResolved((id) => {
-      done.current.add(id)
+      markDone(id)
       setQueue((prev) => prev.filter((r) => r.id !== id))
     })
-  }, [])
+  }, [markDone])
 
   // Seed the draft with the recommended defaults whenever the visible request changes.
   useEffect(() => {
     if (current) setDraft(recommendedDraft(current))
-  }, [current?.id])
+  }, [current])
 
-  const finish = useCallback((req: AskRequest, answers: AskAnswer[] | null) => {
-    if (!done.current.has(req.id)) {
-      done.current.add(req.id)
-      if (answers && hasBridge) void codexa.respondAsk(req.id, answers)
-    }
-    setQueue((prev) => prev.filter((r) => r.id !== req.id))
-  }, [])
+  const finish = useCallback(
+    async (req: AskRequest, answers: AskAnswer[] | null) => {
+      if (done.current.has(req.id)) {
+        setQueue((prev) => prev.filter((r) => r.id !== req.id))
+        return
+      }
+      markDone(req.id)
+      if (answers && hasBridge) {
+        setSubmitting(true)
+        try {
+          await codexa.respondAsk(req.id, answers)
+        } catch (err) {
+          done.current.delete(req.id)
+          pushToast(`Failed to submit answers: ${errorText(err, 'IPC error')}`, 'error')
+          return
+        } finally {
+          setSubmitting(false)
+        }
+      }
+      setQueue((prev) => prev.filter((r) => r.id !== req.id))
+    },
+    [markDone]
+  )
 
   if (!current) return null
   const req = current
@@ -90,11 +121,17 @@ export function AskModal() {
     setDraft((prev) => ({ ...prev, [q.id]: { ...(prev[q.id] ?? { values: [] }), values: prev[q.id]?.values ?? [], text } }))
   }
 
-  const submit = (): void => finish(req, toAnswers(req, draft))
-  const useRecommended = (): void => finish(req, toAnswers(req, recommendedDraft(req)))
+  const submit = (): void => {
+    void finish(req, toAnswers(req, draft))
+  }
+  const useRecommended = (): void => {
+    void finish(req, toAnswers(req, recommendedDraft(req)))
+  }
   // Defer: close without answering. finish(req, null) marks the request done
   // locally and drops it from the queue, but sends nothing to the backend.
-  const defer = (): void => finish(req, null)
+  const defer = (): void => {
+    void finish(req, null)
+  }
 
   return (
     <Modal
@@ -105,9 +142,11 @@ export function AskModal() {
       description="Pick your answers, or use the recommended defaults."
       footer={
         <>
-          <Button variant="ghost" size="sm" onClick={defer}>Answer later</Button>
-          <Button variant="ghost" size="sm" onClick={useRecommended}>Use recommended</Button>
-          <Button variant="solid" size="sm" onClick={submit}>Submit</Button>
+          <Button variant="ghost" size="sm" onClick={defer} disabled={submitting}>Answer later</Button>
+          <Button variant="ghost" size="sm" onClick={useRecommended} disabled={submitting}>Use recommended</Button>
+          <Button variant="solid" size="sm" onClick={submit} disabled={submitting}>
+            {submitting ? 'Submitting…' : 'Submit'}
+          </Button>
         </>
       }
     >

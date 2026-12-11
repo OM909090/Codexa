@@ -184,11 +184,12 @@ export class MemoryBookService implements IMemoryBookService {
     // Resolve a slug collision by suffixing, so two similarly-titled books stay
     // distinct instead of silently merging.
     let n = 2
-    while (this.repo.getBookBySlug(scope, slug) && this.repo.getBookBySlug(scope, slug)!.title !== clean) {
+    let existing = this.repo.getBookBySlug(scope, slug)
+    while (existing && existing.title !== clean) {
       slug = `${slugify(clean)}-${n++}`
+      existing = this.repo.getBookBySlug(scope, slug)
     }
     const now = Date.now()
-    const existing = this.repo.getBookBySlug(scope, slug)
     this.repo.upsertBook({
       id: existing?.id ?? `bk_${scope}_${slug}`,
       scope,
@@ -199,7 +200,7 @@ export class MemoryBookService implements IMemoryBookService {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now
     })
-    const book = this.repo.getBookBySlug(scope, slug)!
+    const book = requireEntity(this.repo.getBookBySlug(scope, slug), `book ${scope}/${slug}`)
     // Every library write is audited. There is no longer a "mechanical" writer
     // to exempt: the only writers are the agent (through the memory tools) and
     // the one-off legacy import, and both should leave a trace.
@@ -235,7 +236,7 @@ export class MemoryBookService implements IMemoryBookService {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now
     })
-    const chapter = this.repo.getChapterBySlug(bookId, slug)!
+    const chapter = requireEntity(this.repo.getChapterBySlug(bookId, slug), `chapter ${bookId}/${slug}`)
     this.repo.touchBook(bookId, now)
     const book = this.repo.getBook(chapter.bookId)
     this.repo.recordRevision({
@@ -290,7 +291,7 @@ export class MemoryBookService implements IMemoryBookService {
       createdAt: now
     })
     this.cache.delete(input.scope)
-    return this.repo.getEntry(id)!
+    return requireEntity(this.repo.getEntry(id), `entry ${id}`)
   }
 
   /**
@@ -363,7 +364,7 @@ export class MemoryBookService implements IMemoryBookService {
     // Re-read rather than returning the pre-update snapshot: the caller gets the
     // entry AS IT NOW STANDS (retired, pointing at its replacement), which is what
     // "supersede" means to anyone inspecting the result.
-    return { old: this.repo.getEntry(old.id)!, next }
+    return { old: requireEntity(this.repo.getEntry(old.id), `entry ${old.id}`), next }
   }
 
   findBook(scope: string, nameOrSlug: string): BookSummary | undefined {
@@ -517,7 +518,10 @@ export class MemoryBookService implements IMemoryBookService {
       createdAt: now
     })
     this.cache.delete(input.scope)
-    return { branch: this.repo.getBranch(id)!, entry: this.repo.getEntry(entry.id)! }
+    return {
+      branch: requireEntity(this.repo.getBranch(id), `branch ${id}`),
+      entry: requireEntity(this.repo.getEntry(entry.id), `entry ${entry.id}`)
+    }
   }
 
   /** Branches still awaiting a decision, with their competing evidence. */
@@ -607,7 +611,10 @@ export class MemoryBookService implements IMemoryBookService {
       createdAt: now
     })
     this.cache.delete(scope)
-    return { branch: this.repo.getBranch(branchId)!, canonical: this.repo.getEntry(branch.baseEntryId)! }
+    return {
+      branch: requireEntity(this.repo.getBranch(branchId), `branch ${branchId}`),
+      canonical: requireEntity(this.repo.getEntry(branch.baseEntryId), `entry ${branch.baseEntryId}`)
+    }
   }
 
   // ── chapter maintenance ────────────────────────────────────────────────────
@@ -636,7 +643,7 @@ export class MemoryBookService implements IMemoryBookService {
       createdAt: now
     })
     if (book) this.cache.delete(book.scope)
-    return this.repo.getChapter(chapterId)!
+    return requireEntity(this.repo.getChapter(chapterId), `chapter ${chapterId}`)
   }
 
   /**
@@ -698,17 +705,31 @@ export class MemoryBookService implements IMemoryBookService {
   }
 
   getLibrary(scope: string): MemoryLibrary {
+    const now = Date.now()
     const cached = this.cache.get(scope)
-    if (cached && Date.now() - cached.loadedAt < this.CACHE_TTL_MS) return cached
+    if (cached) {
+      if (now - cached.loadedAt < this.CACHE_TTL_MS) {
+        // Refresh LRU recency so hot scopes stay resident.
+        this.cache.delete(scope)
+        this.cache.set(scope, cached)
+        return cached
+      }
+      this.cache.delete(scope)
+    }
 
     const books: LibraryBook[] = this.repo.listBookSummaries(scope).map((b) => ({
       ...b,
       chapters: this.repo.listChapters(b.id).map((c) => ({ ...c, entries: this.repo.listEntries(c.id) }))
     }))
-    const lib: MemoryLibrary = { scope, books, loadedAt: Date.now() }
-    if (this.cache.size >= this.CACHE_MAX) {
+    const lib: MemoryLibrary = { scope, books, loadedAt: now }
+    // Evict expired entries first, then enforce LRU capacity cap.
+    for (const [k, v] of this.cache) {
+      if (now - v.loadedAt >= this.CACHE_TTL_MS) this.cache.delete(k)
+    }
+    while (this.cache.size >= this.CACHE_MAX) {
       const oldest = this.cache.keys().next().value
-      if (oldest) this.cache.delete(oldest)
+      if (oldest === undefined) break
+      this.cache.delete(oldest)
     }
     this.cache.set(scope, lib)
     return lib
@@ -787,7 +808,9 @@ export class MemoryBookService implements IMemoryBookService {
         log.warn('bootstrap: no permitted scopes resolved', opts)
         return null
       }
-      return this.getLibrary(scopes[0]!)
+      const primaryScope = scopes[0]
+      if (!primaryScope) return null
+      return this.getLibrary(primaryScope)
     } catch (err) {
       report({
         code: 'memory_book.bootstrap_failed',
@@ -848,6 +871,11 @@ export class MemoryBookService implements IMemoryBookService {
     return this.repo.listRevisions(scope, limit)
   }
 
+}
+
+function requireEntity<T>(value: T | undefined, label: string): T {
+  if (value === undefined) throw new Error(`MemoryBookService: expected ${label} to exist after write`)
+  return value
 }
 
 /** `people_and_relationships` → `People and relationships`. */

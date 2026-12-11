@@ -33,7 +33,9 @@ import {
   AlertTriangle,
   ArrowLeft
 } from 'lucide-react'
-import type { RevertResult, SessionEntry } from '@shared/ipc'
+import type { ChatAttachment, RevertResult, SessionEntry } from '@shared/ipc'
+import type { GitAheadBehind, GitBranches, GitWorktreeInfo } from '@shared/gitTypes'
+import type { CodeExecMode } from '@shared/team'
 import { parseSessionWorkspace } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { errorText } from '../lib/format'
@@ -70,6 +72,8 @@ import {
 import { GlobalSearchPanel } from './code/GlobalSearchPanel'
 import { BottomWorkbenchDock, type BottomDockTab, type DiagnosticProblem } from './code/BottomWorkbenchDock'
 import { hasPersistedWorkspaceLayout, readWorkspaceState, writeWorkspaceState } from '../lib/workspacePersistence'
+import { confirmDialog } from '../lib/confirmDialog'
+import { safeSetJson } from '../lib/safeStorage'
 import { layoutForPreset, type SidebarView, type WorkspaceLayoutPreset, type WorkspaceStateV1 } from '@shared/workspaceState'
 import {
   clampW,
@@ -105,9 +109,9 @@ export function CodeWorkspace() {
   // Git target state for the composer picker — branches and registered
   // worktrees of the open repo, plus ahead/behind for the badge. Refreshed
   // whenever the root changes or a git action completes.
-  const [gitBranches, setGitBranches] = useState<import('@shared/gitTypes').GitBranches | null>(null)
-  const [gitWorktrees, setGitWorktrees] = useState<import('@shared/gitTypes').GitWorktreeInfo[] | null>(null)
-  const [gitAheadBehind, setGitAheadBehind] = useState<import('@shared/gitTypes').GitAheadBehind>({ branch: '', upstream: '', ahead: 0, behind: 0, isRepo: false })
+  const [gitBranches, setGitBranches] = useState<GitBranches | null>(null)
+  const [gitWorktrees, setGitWorktrees] = useState<GitWorktreeInfo[] | null>(null)
+  const [gitAheadBehind, setGitAheadBehind] = useState<GitAheadBehind>({ branch: '', upstream: '', ahead: 0, behind: 0, isRepo: false })
   const [gitLoading, setGitLoading] = useState(false)
   const [gitBusy, setGitBusy] = useState(false)
   const gitLoadSeqRef = useRef(0)
@@ -449,7 +453,7 @@ export function CodeWorkspace() {
         reconcileTimerRef.current = null
         const batch = [...reconcileQueueRef.current]
         reconcileQueueRef.current.clear()
-        void reconcileWithDisk(batch)
+        void reconcileWithDisk(batch).catch((err) => swallow(err, 'ui.reconcile_disk_failed', {}, 'warn'))
       }, RECONCILE_DEBOUNCE_MS)
     },
     [reconcileWithDisk]
@@ -513,7 +517,7 @@ export function CodeWorkspace() {
   const refreshTree = useCallback(() => {
     if (!hasBridge || !rootRef.current) return
     setTreeToken((v) => v + 1)
-    void loadGitStatus()
+    loadGitStatus()
   }, [loadGitStatus])
 
 
@@ -590,13 +594,16 @@ export function CodeWorkspace() {
   // A project switch throws away every open buffer, so ask first when any of
   // them hold unsaved edits. Asked BEFORE the backend switch: once the agent's
   // tools point at the new folder, "cancel" could no longer mean "stay here".
-  const confirmDiscardEdits = useCallback((): boolean => {
+  const confirmDiscardEdits = useCallback(async (): Promise<boolean> => {
     let n = 0
     for (const b of buffersRef.current.values()) if (isDirty(b)) n++
     if (n === 0) return true
-    return window.confirm(
-      `You have unsaved changes in ${n} file${n === 1 ? '' : 's'}. Opening another project discards them. Continue?`
-    )
+    return confirmDialog({
+      title: 'Discard unsaved changes?',
+      message: `You have unsaved changes in ${n} file${n === 1 ? '' : 's'}. Opening another project discards them. Continue?`,
+      confirmLabel: 'Discard & continue',
+      danger: true
+    })
   }, [])
 
   // Document awaiting tab restoration after a project switch — opened by the
@@ -654,9 +661,9 @@ export function CodeWorkspace() {
     setGitLoading(true)
     try {
       const [br, wt, ab] = await Promise.all([
-        codexa.gitRepoBranches(target).catch(() => ({ local: [], remote: [] }) as import('@shared/gitTypes').GitBranches),
-        codexa.gitRepoWorktrees(target).catch(() => [] as import('@shared/gitTypes').GitWorktreeInfo[]),
-        codexa.gitRepoAheadBehind(target).catch(() => ({ branch: '', upstream: '', ahead: 0, behind: 0, isRepo: false }) as import('@shared/gitTypes').GitAheadBehind)
+        codexa.gitRepoBranches(target).catch((): GitBranches => ({ local: [], remote: [] })),
+        codexa.gitRepoWorktrees(target).catch((): GitWorktreeInfo[] => []),
+        codexa.gitRepoAheadBehind(target).catch((): GitAheadBehind => ({ branch: '', upstream: '', ahead: 0, behind: 0, isRepo: false }))
       ])
       if (seq !== gitLoadSeqRef.current) return // a newer refresh superseded this one
       setGitBranches(br)
@@ -671,7 +678,7 @@ export function CodeWorkspace() {
   const switchToPath = useCallback(
     async (path: string) => {
       if (!hasBridge) return
-      if (!confirmDiscardEdits()) return
+      if (!(await confirmDiscardEdits())) return
       try {
         const r = await codexa.openProjectPath(path)
         if (!r) {
@@ -754,12 +761,12 @@ export function CodeWorkspace() {
 
   // Load git state whenever the open root changes (and on mount once known).
   useEffect(() => {
-    void refreshGitState(root)
+    void refreshGitState(root).catch((err) => swallow(err, 'ui.git_refresh_failed', {}, 'warn'))
   }, [root, refreshGitState])
 
   const openProject = useCallback(async () => {
     if (!hasBridge) return
-    if (!confirmDiscardEdits()) return
+    if (!(await confirmDiscardEdits())) return
     try {
       const r = await codexa.openProject()
       if (!r) return
@@ -783,7 +790,7 @@ export function CodeWorkspace() {
         refreshTree()
         return
       }
-      if (!confirmDiscardEdits()) return
+      if (!(await confirmDiscardEdits())) return
       try {
         const r = await codexa.openProjectPath(dir)
         if (!r) {
@@ -830,7 +837,9 @@ export function CodeWorkspace() {
         autoOpenedRef.current = true
         // The user already opened a folder while this was loading — never
         // replace it with last session's project.
-        if (last && !rootRef.current) void reopenProject(last)
+        if (last && !rootRef.current) {
+          void reopenProject(last).catch((err) => swallow(err, 'ui.reopen_last_failed', {}, 'warn'))
+        }
       })
       .catch((err) => swallow(err, 'ui.recents_restore_failed', {}, 'warn'))
     return () => {
@@ -937,13 +946,11 @@ export function CodeWorkspace() {
     // collapsed comes back expanded exactly as before. One-way handoff: after
     // mount the explorer owns the key and the doc mirrors it.
     if (doc.expandedFolders.length > 0) {
-      try {
-        localStorage.setItem(`cdx.explorer.expanded:${root}`, JSON.stringify(doc.expandedFolders))
-      } catch (err) {
-        swallow(err, 'ui.workspace_expanded_seed_failed', {}, 'warn')
-      }
+      safeSetJson(`cdx.explorer.expanded:${root}`, doc.expandedFolders)
     }
-    for (const p of persisted) void openFile(p)
+    for (const p of persisted) {
+      void openFile(p).catch((err) => swallow(err, 'ui.restore_file_failed', { path: p }, 'warn'))
+    }
     // Restore where the editor was for the FIRST file, once its model exists.
     const firstPath = doc.editor.activePath
     if (firstPath) {
@@ -954,7 +961,7 @@ export function CodeWorkspace() {
       }
     }
     if (doc.editor.activeTab && doc.editor.activeTab !== 'file') {
-      setActiveTab(doc.editor.activeTab as typeof activeTab)
+      setActiveTab(doc.editor.activeTab)
     }
   }, [restoredDoc, openFile])
 
@@ -1000,10 +1007,15 @@ export function CodeWorkspace() {
   )
 
   const closeFile = useCallback(
-    (path: string) => {
+    async (path: string) => {
       // Guard against silent data loss: confirm before discarding unsaved edits.
       if (isDirty(buffersRef.current.get(path))) {
-        const ok = window.confirm(`Discard unsaved changes to ${basename(path)}?`)
+        const ok = await confirmDialog({
+          title: `Discard changes to ${basename(path)}?`,
+          message: `You have unsaved changes in ${basename(path)}. Closing this tab will discard them.`,
+          confirmLabel: 'Discard',
+          danger: true
+        })
         if (!ok) return
       }
       buffersRef.current.delete(path)
@@ -1015,12 +1027,14 @@ export function CodeWorkspace() {
       if (activePathRef.current === path) {
         const fallback = remaining[remaining.length - 1] ?? null
         if (fallback && buffersRef.current.has(fallback)) {
-          void openFile(fallback) // buffered ⇒ swaps in synchronously
+          void openFile(fallback).catch((err) => swallow(err, 'ui.open_fallback_failed', { path: fallback }, 'warn'))
         } else {
           // Nothing buffered to show right away. Empty the editor first so the
           // closed file's text cannot be typed into (or saved) under a new name.
           clearDoc()
-          if (fallback) void openFile(fallback)
+          if (fallback) {
+            void openFile(fallback).catch((err) => swallow(err, 'ui.open_fallback_failed', { path: fallback }, 'warn'))
+          }
         }
       }
       // The model (text + undo history) is not needed any more; Monaco detaches
@@ -1105,7 +1119,7 @@ export function CodeWorkspace() {
         clearDoc()
         disposeEditorModel(active)
       } else if (active && affected.includes(active)) {
-        void openFile(active) // buffer dropped above ⇒ re-reads the restored content
+        void openFile(active).catch((err) => swallow(err, 'ui.reopen_reverted_failed', { path: active }, 'warn'))
       }
       refreshTree()
     },
@@ -1279,7 +1293,7 @@ export function CodeWorkspace() {
         const ed = editorRef.current
         if (ed && activePathRef.current === abs) applyPendingReveal(ed)
       }
-      void openFile(abs)
+      void openFile(abs).catch((err) => swallow(err, 'ui.reveal_file_failed', { path: abs }, 'warn'))
     },
     [openFile, resolveAbsFor, applyPendingReveal]
   )
@@ -1293,7 +1307,7 @@ export function CodeWorkspace() {
       if (ed && activePathRef.current === absPath && activeTab === 'file') {
         applyPendingReveal(ed)
       }
-      void openFile(absPath)
+      void openFile(absPath).catch((err) => swallow(err, 'ui.open_location_failed', { path: absPath }, 'warn'))
     },
     [openFile, applyPendingReveal, activeTab]
   )
@@ -1305,7 +1319,7 @@ export function CodeWorkspace() {
       // without replacing the Explorer/Search sidebar.
       if (id === 'git') {
         setActiveTab((cur) => (cur === 'git' ? 'file' : 'git'))
-        void loadGitStatus()
+        loadGitStatus()
         return
       }
       if (id === 'territory') {
@@ -1334,17 +1348,19 @@ export function CodeWorkspace() {
   }, [])
 
   useEffect(() => {
-    void loadCodeSessions()
+    void loadCodeSessions().catch((err) => swallow(err, 'ui.code_sessions_failed', {}, 'warn'))
   }, [loadCodeSessions, shownSessionId])
 
   useEffect(() => {
     if (!sessionsOpen) return
-    void loadCodeSessions()
+    void loadCodeSessions().catch((err) => swallow(err, 'ui.code_sessions_failed', {}, 'warn'))
   }, [sessionsOpen, loadCodeSessions])
 
   useEffect(() => {
     if (!hasBridge) return
-    const unsubDeleted = codexa.onSessionDeleted(() => void loadCodeSessions())
+    const unsubDeleted = codexa.onSessionDeleted(() => {
+      void loadCodeSessions().catch((err) => swallow(err, 'ui.code_sessions_failed', {}, 'warn'))
+    })
     return () => unsubDeleted()
   }, [loadCodeSessions])
 
@@ -1461,7 +1477,7 @@ export function CodeWorkspace() {
         // tool that reports no change). Open the file rather than dead-ending
         // on a toast — the owner asked to see the file.
         pushToast('No recorded change for that file — opening it', 'info')
-        void openFile(abs)
+        void openFile(abs).catch((err) => swallow(err, 'ui.diff_open_fallback_failed', { path: abs }, 'warn'))
         return
       }
       const before = record.before
@@ -1475,7 +1491,7 @@ export function CodeWorkspace() {
             `+${record.added}/-${record.removed} lines. Opening it.`,
           'info'
         )
-        void openFile(abs)
+        void openFile(abs).catch((err) => swallow(err, 'ui.diff_open_large_failed', { path: abs }, 'warn'))
         return
       }
       const show = (afterText: string): void => {
@@ -1493,7 +1509,7 @@ export function CodeWorkspace() {
         .then(show)
         .catch((err) => pushToast(`Couldn't read ${basename(abs)}: ${errorText(err, 'failed')}`, 'error'))
     },
-    [codeTasks, resolveAbsFor]
+    [codeTasks, resolveAbsFor, openFile]
   )
 
   // Write ONE open file to disk (conflict-checked). Shared by Save and Save All,
@@ -1527,10 +1543,14 @@ export function CodeWorkspace() {
       }
       if (
         action === 'confirm' &&
-        !window.confirm(
-          `${basename(path)} changed on disk after you started editing it (the agent or another program wrote to it). ` +
-            'Overwrite that version with yours?'
-        )
+        !(await confirmDialog({
+          title: `Overwrite ${basename(path)}?`,
+          message:
+            `${basename(path)} changed on disk after you started editing it (the agent or another program wrote to it). ` +
+            'Overwrite that version with yours?',
+          confirmLabel: 'Overwrite',
+          danger: true
+        }))
       ) {
         pushToast(`Not saved — ${basename(path)} keeps the version on disk, and your edits stay open here`, 'info')
         outcome = 'kept'
@@ -1588,33 +1608,47 @@ export function CodeWorkspace() {
 
   // Close every tab except the one on screen (dirty tabs still confirm first).
   // A long agent run can open dozens of tabs; this is the one-click way back.
-  const closeOtherFiles = useCallback(() => {
+  const closeOtherFiles = useCallback(async () => {
     const active = activePathRef.current
+    const closed = new Set<string>()
     for (const p of [...openFilesRef.current]) {
       if (p === active) continue
       if (isDirty(buffersRef.current.get(p))) {
-        const ok = window.confirm(`Discard unsaved changes to ${basename(p)}?`)
+        const ok = await confirmDialog({
+          title: `Discard changes to ${basename(p)}?`,
+          message: `You have unsaved changes in ${basename(p)}. Closing this tab will discard them.`,
+          confirmLabel: 'Discard',
+          danger: true
+        })
         if (!ok) continue
       }
+      closed.add(p)
       buffersRef.current.delete(p)
       bumpEpoch(baseEpochRef.current, p)
       conflictNotedRef.current.delete(p)
       disposeEditorModel(p)
     }
+    if (closed.size === 0) return
     setDirtyPaths((prev) => {
       const next = new Set<string>()
-      if (active && prev.has(active)) next.add(active)
+      for (const p of prev) if (!closed.has(p)) next.add(p)
       return next
     })
-    updateOpenFiles((prev) => prev.filter((p) => p === active))
+    updateOpenFiles((prev) => prev.filter((p) => !closed.has(p)))
   }, [updateOpenFiles])
 
   // Close every open tab (dirty tabs still confirm first). The editor shows the
   // empty state afterwards — never a closed file's text under no tab.
-  const closeAllFiles = useCallback(() => {
-    for (const p of [...openFilesRef.current]) {
+  const closeAllFiles = useCallback(async () => {
+    const snapshot = [...openFilesRef.current]
+    for (const p of snapshot) {
       if (isDirty(buffersRef.current.get(p))) {
-        const ok = window.confirm(`Discard unsaved changes to ${basename(p)}?`)
+        const ok = await confirmDialog({
+          title: `Discard changes to ${basename(p)}?`,
+          message: `You have unsaved changes in ${basename(p)}. Closing all tabs will discard them.`,
+          confirmLabel: 'Discard',
+          danger: true
+        })
         if (!ok) return
       }
     }
@@ -1637,8 +1671,11 @@ export function CodeWorkspace() {
       if (!viewRef.current || viewRef.current.getClientRects().length === 0) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
-        if (e.shiftKey) void saveAllFiles()
-        else void saveFile()
+        if (e.shiftKey) {
+          void saveAllFiles().catch((err) => pushToast(`Save all failed: ${errorText(err, 'write failed')}`, 'error'))
+        } else {
+          void saveFile().catch((err) => pushToast(`Save failed: ${errorText(err, 'write failed')}`, 'error'))
+        }
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault()
         setSidebarView('search')
@@ -1651,8 +1688,8 @@ export function CodeWorkspace() {
 
   const sendToCode = (
     text: string,
-    ctx?: { webSearch?: boolean; mode?: import('@shared/team').CodeExecMode },
-    attachments?: import('@shared/ipc').ChatAttachment[]
+    ctx?: { webSearch?: boolean; mode?: CodeExecMode },
+    attachments?: ChatAttachment[]
   ) => {
     if (!hasBridge) return
     const finalText = ctx?.webSearch ? `Use web search to answer this: ${text}` : text
@@ -1678,7 +1715,7 @@ export function CodeWorkspace() {
     return codexa.onSessionCreated((id) => {
       if (parseSessionWorkspace(id) === 'code') {
         clear()
-        void loadCodeSessions()
+        void loadCodeSessions().catch((err) => swallow(err, 'ui.code_sessions_failed', {}, 'warn'))
       }
     })
   }, [clear, loadCodeSessions])
@@ -1691,14 +1728,17 @@ export function CodeWorkspace() {
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
-    void codexa.listSessionState().then((s) => {
-      if (!alive) return
-      const code = s.find((e) => e.workspace === 'code')
-      if (code)
-        void codexa
-          .restoreSession(code.sessionId)
-          .catch((err) => swallow(err, 'ui.restore_session_failed', { workspace: 'code' }, 'warn'))
-    })
+    void codexa
+      .listSessionState()
+      .then((s) => {
+        if (!alive) return
+        const code = s.find((e) => e.workspace === 'code')
+        if (code)
+          void codexa
+            .restoreSession(code.sessionId)
+            .catch((err) => swallow(err, 'ui.restore_session_failed', { workspace: 'code' }, 'warn'))
+      })
+      .catch((err) => swallow(err, 'ui.list_session_state_failed', { workspace: 'code' }, 'warn'))
     return () => { alive = false }
   }, [])
 
@@ -1820,7 +1860,7 @@ export function CodeWorkspace() {
   // editor (tree and status bar) and the composer picker's branch and worktree lists.
   const handleGitTreeChanged = useCallback(() => {
     refreshTree()
-    void refreshGitState()
+    void refreshGitState().catch((err) => swallow(err, 'ui.git_refresh_failed', {}, 'warn'))
   }, [refreshTree, refreshGitState])
 
   const breadcrumbs = useMemo(() => {
@@ -1979,7 +2019,12 @@ export function CodeWorkspace() {
               </>
             )}
             {sidebarView === 'explorer' && (
-              <Button size="xs" variant="outline" onClick={() => void openProject()} title="Open another folder">
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => void openProject().catch((err) => swallow(err, 'ui.open_project_failed', {}, 'warn'))}
+                title="Open another folder"
+              >
                 Open
               </Button>
             )}
@@ -2003,12 +2048,18 @@ export function CodeWorkspace() {
           activePath={activePath}
           gitStatusMap={gitStatusMap}
           hideHeader
-          onOpenFile={(p) => void openFile(p)}
-          onOpenInViewer={(p) => { if (hasBridge) void codexa.openWorkspaceFile('code', p) }}
+          onOpenFile={(p) => void openFile(p).catch((err) => swallow(err, 'ui.open_file_failed', { path: p }, 'warn'))}
+          onOpenInViewer={(p) => {
+            if (hasBridge) {
+              void codexa
+                .openWorkspaceFile('code', p)
+                .catch((err) => pushToast(`Couldn't preview ${basename(p)}: ${errorText(err, 'failed')}`, 'error'))
+            }
+          }}
           onRenamed={handleRenamed}
           recents={recents}
-          onOpenRecent={(dir) => void reopenProject(dir)}
-          onOpenProject={() => void openProject()}
+          onOpenRecent={(dir) => void reopenProject(dir).catch((err) => swallow(err, 'ui.reopen_project_failed', {}, 'warn'))}
+          onOpenProject={() => void openProject().catch((err) => swallow(err, 'ui.open_project_failed', {}, 'warn'))}
           refreshToken={treeToken}
           onExpandedChange={(paths) => persistWorkspaceState((doc) => { doc.expandedFolders = paths })}
           emptyExtra={
@@ -2021,7 +2072,7 @@ export function CodeWorkspace() {
                       <button
                         type="button"
                         className="cdx-code__recent"
-                        onClick={() => void reopenProject(dir)}
+                        onClick={() => void reopenProject(dir).catch((err) => swallow(err, 'ui.reopen_project_failed', {}, 'warn'))}
                         title={dir}
                       >
                         <FolderOpen size={13} className="cdx-code__recent-ic" />
@@ -2058,11 +2109,11 @@ export function CodeWorkspace() {
           activePath={activePath}
           gitStatusMap={gitStatusMap}
           hideHeader
-          onOpenFile={(p) => void openFile(p)}
+          onOpenFile={(p) => void openFile(p).catch((err) => swallow(err, 'ui.open_file_failed', { path: p }, 'warn'))}
           onRenamed={handleRenamed}
           recents={recents}
-          onOpenRecent={(dir) => void reopenProject(dir)}
-          onOpenProject={() => void openProject()}
+          onOpenRecent={(dir) => void reopenProject(dir).catch((err) => swallow(err, 'ui.reopen_project_failed', {}, 'warn'))}
+          onOpenProject={() => void openProject().catch((err) => swallow(err, 'ui.open_project_failed', {}, 'warn'))}
           refreshToken={treeToken}
           onExpandedChange={(paths) => persistWorkspaceState((doc) => { doc.expandedFolders = paths })}
         />
@@ -2080,7 +2131,7 @@ export function CodeWorkspace() {
           <ChangeReview
             onChange={() => {
               refreshTree()
-              void loadGitStatus()
+              loadGitStatus()
             }}
           />
         )}
@@ -2092,15 +2143,23 @@ export function CodeWorkspace() {
               tabIndex={0}
               aria-selected={activeTab === 'file' && activePath === p}
               className={`cdx-code__tab ${activeTab === 'file' && activePath === p ? 'active' : ''}`}
-              onClick={() => void openFile(p)}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void openFile(p) } }}
+              onClick={() => void openFile(p).catch((err) => swallow(err, 'ui.open_file_failed', { path: p }, 'warn'))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  void openFile(p).catch((err) => swallow(err, 'ui.open_file_failed', { path: p }, 'warn'))
+                }
+              }}
             >
               <FileTypeIcon name={basename(p)} size={13} />
               <span className="cdx-code__tab-name">{basename(p)}</span>
               {dirtyPaths.has(p) && <span className="cdx-code__tab-dirty" aria-label="Unsaved changes" />}
               <button
                 className="cdx-code__tab-close"
-                onClick={(e) => { e.stopPropagation(); closeFile(p) }}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  void closeFile(p).catch((err) => swallow(err, 'ui.close_file_failed', { path: p }, 'warn'))
+                }}
                 aria-label={`Close ${basename(p)}`}
               >
                 <X size={11} />
@@ -2194,8 +2253,8 @@ export function CodeWorkspace() {
               tabIndex={0}
               aria-selected={activeTab === 'git'}
               className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'git' ? 'active' : ''}`}
-              onClick={() => { setActiveTab('git'); void loadGitStatus() }}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('git'); void loadGitStatus() } }}
+              onClick={() => { setActiveTab('git'); loadGitStatus() }}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('git'); loadGitStatus() } }}
               title={`Source Control: ${gitStatus.branch} (${gitStatus.files.length} changed file${gitStatus.files.length === 1 ? '' : 's'})`}
             >
               <GitBranch size={12} />
@@ -2225,7 +2284,7 @@ export function CodeWorkspace() {
               <button
                 type="button"
                 className="cdx-code__tabs-action"
-                onClick={closeOtherFiles}
+                onClick={() => void closeOtherFiles().catch((err) => swallow(err, 'ui.close_other_files_failed', {}, 'warn'))}
                 title="Close every tab except the one on screen"
                 aria-label="Close other tabs"
               >
@@ -2234,7 +2293,7 @@ export function CodeWorkspace() {
               <button
                 type="button"
                 className="cdx-code__tabs-action"
-                onClick={closeAllFiles}
+                onClick={() => void closeAllFiles().catch((err) => swallow(err, 'ui.close_all_files_failed', {}, 'warn'))}
                 title="Close every open tab"
                 aria-label="Close all tabs"
               >
@@ -2302,7 +2361,11 @@ export function CodeWorkspace() {
                 variant={activeTab === 'files' ? 'solid' : 'ghost'}
                 leading={<Eye size={13} />}
                 onClick={() => {
-                  if (hasBridge) void codexa.openWorkspaceFile('code', activePath)
+                  if (hasBridge) {
+                    void codexa
+                      .openWorkspaceFile('code', activePath)
+                      .catch((err) => pushToast(`Couldn't preview ${basename(activePath)}: ${errorText(err, 'failed')}`, 'error'))
+                  }
                 }}
                 title="Open active file in rich viewer"
               >
@@ -2335,10 +2398,23 @@ export function CodeWorkspace() {
             >
               Terminal
             </Button>
-            <Button size="xs" variant="ghost" leading={<Save size={13} />} disabled={activeTab === 'browser' || !activePath || !dirty} onClick={saveFile}>
+            <Button
+              size="xs"
+              variant="ghost"
+              leading={<Save size={13} />}
+              disabled={activeTab === 'browser' || !activePath || !dirty}
+              onClick={() => void saveFile().catch((err) => pushToast(`Save failed: ${errorText(err, 'write failed')}`, 'error'))}
+            >
               Save
             </Button>
-            <Button size="xs" variant="ghost" disabled={dirtyCount === 0} onClick={() => void saveAllFiles()} aria-label={`Save all files (${dirtyCount} unsaved)`} title={dirtyCount > 0 ? `Save all (${dirtyCount} unsaved)` : 'Save all (nothing unsaved)'}>
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={dirtyCount === 0}
+              onClick={() => void saveAllFiles().catch((err) => pushToast(`Save all failed: ${errorText(err, 'write failed')}`, 'error'))}
+              aria-label={`Save all files (${dirtyCount} unsaved)`}
+              title={dirtyCount > 0 ? `Save all (${dirtyCount} unsaved)` : 'Save all (nothing unsaved)'}
+            >
               Save all
             </Button>
           </div>
@@ -2351,8 +2427,8 @@ export function CodeWorkspace() {
             <GitWorkspace
               root={root}
               onRepoChanged={handleGitTreeChanged}
-              onOpenProject={(p) => void switchToPath(p)}
-              onOpenFile={(p) => void openFile(p)}
+              onOpenProject={(p) => void switchToPath(p).catch((err) => swallow(err, 'ui.switch_path_failed', {}, 'warn'))}
+              onOpenFile={(p) => void openFile(p).catch((err) => swallow(err, 'ui.open_file_failed', { path: p }, 'warn'))}
             />
           ) : activeTab === 'territory' ? (
             <AgentTerritory key={territoryTeamId ?? 'auto'} workspace="code" initialTeamId={territoryTeamId} />
@@ -2499,7 +2575,7 @@ export function CodeWorkspace() {
               className="cdx-code__status-btn"
               onClick={() => {
                 setActiveTab('git')
-                void loadGitStatus()
+                loadGitStatus()
               }}
               title={`Git branch: ${gitStatus.branch}${gitChangedCount > 0 ? ` (${gitChangedCount} changed)` : ''}`}
             >
@@ -2586,7 +2662,7 @@ export function CodeWorkspace() {
                     disabled={restoringSession === s.id}
                     className={`cdx-code__session-tab ${isActive ? 'active' : ''}`}
                     onClick={() => {
-                      if (!isActive) void openSession(s)
+                      if (!isActive) void openSession(s).catch((err) => swallow(err, 'ui.open_session_failed', {}, 'warn'))
                     }}
                     title={s.title || 'Untitled session'}
                   >
@@ -2646,7 +2722,7 @@ export function CodeWorkspace() {
                       type="button"
                       className="cdx-code__sessions-title cdx-code__sessions-open"
                       disabled={restoringSession === s.id}
-                      onClick={() => void openSession(s)}
+                      onClick={() => void openSession(s).catch((err) => swallow(err, 'ui.open_session_failed', {}, 'warn'))}
                       title="Open this session — restore its conversation and continue it"
                     >
                       {restoringSession === s.id ? 'Opening…' : s.title || 'Untitled session'}
@@ -2655,7 +2731,7 @@ export function CodeWorkspace() {
                       type="button"
                       className="cdx-code__sessions-migrate"
                       disabled={migrating === s.id}
-                      onClick={() => void migrateSession(s)}
+                      onClick={() => void migrateSession(s).catch((err) => swallow(err, 'ui.migrate_session_failed', {}, 'warn'))}
                       title="Summarise this session and feed it into the working session's context"
                     >
                       {migrating === s.id ? 'Migrating…' : 'Migrate'}
@@ -2712,11 +2788,15 @@ export function CodeWorkspace() {
                   ahead: gitAheadBehind.ahead,
                   behind: gitAheadBehind.behind,
                   upstream: gitAheadBehind.upstream || undefined,
-                  onCheckoutBranch: (name) => void gitCheckoutBranch(name),
-                  onSwitchWorktree: (path) => void switchToPath(path),
-                  onCreateBranch: (name) => void gitCreateBranch(name),
-                  onCreateWorktree: (name, base) => void gitCreateWorktree(name, base),
-                  onRefresh: () => refreshGitState(),
+                  onCheckoutBranch: (name) =>
+                    void gitCheckoutBranch(name).catch((err) => pushToast(`Checkout failed: ${errorText(err, 'failed')}`, 'error')),
+                  onSwitchWorktree: (path) =>
+                    void switchToPath(path).catch((err) => pushToast(`Switch worktree failed: ${errorText(err, 'failed')}`, 'error')),
+                  onCreateBranch: (name) =>
+                    void gitCreateBranch(name).catch((err) => pushToast(`Create branch failed: ${errorText(err, 'failed')}`, 'error')),
+                  onCreateWorktree: (name, base) =>
+                    void gitCreateWorktree(name, base).catch((err) => pushToast(`Create worktree failed: ${errorText(err, 'failed')}`, 'error')),
+                  onRefresh: () => void refreshGitState().catch((err) => swallow(err, 'ui.git_refresh_failed', {}, 'warn')),
                   busy: gitBusy
                 }}
               />

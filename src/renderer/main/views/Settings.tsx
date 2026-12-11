@@ -25,10 +25,19 @@ import {
   Code2,
   Keyboard
 } from 'lucide-react'
-import type { ModelInfo, DeepPartial } from '@shared/ipc'
+import type {
+  CallDeviceEntry,
+  CallListEntry,
+  CallStateChange,
+  ModelInfo,
+  DeepPartial,
+  EmbeddingsTestResult,
+  EmbeddingsStats
+} from '@shared/ipc'
 import type { VoiceOption, VoiceEngineInfo, CloudTtsProbe } from '@shared/types'
 import { VoiceBenchmarkPanel } from './VoiceBenchmarkPanel'
 import { isSecretSet, type Settings as SettingsType } from '@shared/settings'
+import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../lib/api'
 import { errorText } from '../lib/format'
 import { useSettings } from '../hooks/useSettings'
@@ -138,8 +147,8 @@ export function Settings() {
   const modelListId = useId()
   const [modelDraft, setModelDraft] = useState('')
   const [embedTesting, setEmbedTesting] = useState(false)
-  const [embedTestResult, setEmbedTestResult] = useState<{ reachable: boolean; latencyMs?: number; model?: string; dim?: number; error?: string } | null>(null)
-  const [embedStats, setEmbedStats] = useState<Record<string, unknown> | null>(null)
+  const [embedTestResult, setEmbedTestResult] = useState<EmbeddingsTestResult | null>(null)
+  const [embedStats, setEmbedStats] = useState<EmbeddingsStats | null>(null)
   const [reindexing, setReindexing] = useState(false)
   const [reindexResult, setReindexResult] = useState<string | null>(null)
   const providerModel = settings?.provider.model
@@ -175,7 +184,8 @@ export function Settings() {
         setModels(list)
         if (list.length === 0) setModelsError('No models returned — check the Base URL and API key.')
         else ok = true
-      } catch {
+      } catch (err) {
+        swallow(err, 'ui.settings_list_models_failed')
         setModelsError('Could not reach the provider — check the Base URL and API key.')
       } finally {
         setModelsLoading(false)
@@ -190,14 +200,16 @@ export function Settings() {
       if (i < MODEL_RETRY_MS.length) {
         modelRetry.current.attempts = i + 1
         clearModelRetry()
-        modelRetry.current.timer = window.setTimeout(() => void loadModels(true), MODEL_RETRY_MS[i] ?? 8000)
+        modelRetry.current.timer = window.setTimeout(() => {
+          void loadModels(true).catch((err) => swallow(err, 'ui.settings_list_models_retry_failed'))
+        }, MODEL_RETRY_MS[i] ?? 8000)
       }
     },
     [clearModelRetry]
   )
 
   useEffect(() => {
-    void loadModels()
+    void loadModels().catch((err) => swallow(err, 'ui.settings_list_models_mount_failed'))
     return () => clearModelRetry()
   }, [loadModels, clearModelRetry])
 
@@ -217,7 +229,7 @@ export function Settings() {
     } finally {
       setEmbedTesting(false)
     }
-  }, [hasBridge])
+  }, [])
 
   const handleReindex = useCallback(async () => {
     if (!hasBridge || typeof codexa.reindexKnowledge !== 'function') return
@@ -231,7 +243,7 @@ export function Settings() {
     } finally {
       setReindexing(false)
     }
-  }, [hasBridge])
+  }, [])
 
   // Re-fetch the model list when the provider CONNECTION changes (type, base URL,
   // or whether a key is set) — not on every settings change.
@@ -257,7 +269,7 @@ export function Settings() {
       const sig = `${s.provider.type}\u0000${s.provider.baseURL}\u0000${isSecretSet(s.provider.apiKey)}`
       if (connSig.current === sig) return
       connSig.current = sig
-      void loadModels()
+      void loadModels().catch((err) => swallow(err, 'ui.settings_list_models_change_failed'))
     })
     return () => unsub()
   }, [loadModels])
@@ -266,7 +278,9 @@ export function Settings() {
   // starts or fixes the provider server in a terminal and returns to Codexa.
   useEffect(() => {
     if (!hasBridge) return
-    const onFocus = (): void => void loadModels()
+    const onFocus = (): void => {
+      void loadModels().catch((err) => swallow(err, 'ui.settings_list_models_focus_failed'))
+    }
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
   }, [loadModels])
@@ -533,9 +547,14 @@ export function Settings() {
                   // A new endpoint has its own models — reset the stored model +
                   // subagent model to auto so a stale id isn't sent to it.
                   if (v !== saved) {
-                    void commit({ provider: { baseURL: v, model: '', subAgentModel: '' } }).then((ok) => {
-                      if (!ok) setBaseUrlDraft(saved)
-                    })
+                    void commit({ provider: { baseURL: v, model: '', subAgentModel: '' } })
+                      .then((ok) => {
+                        if (!ok) setBaseUrlDraft(saved)
+                      })
+                      .catch((err) => {
+                        swallow(err, 'ui.settings_commit_base_url_failed')
+                        setBaseUrlDraft(saved)
+                      })
                   }
                 }}
               />
@@ -577,13 +596,19 @@ export function Settings() {
                   onBlur={() => {
                     const saved = settings.provider.model
                     const v = modelDraft.trim()
-                    if (v !== saved)
-                      void commit({ provider: { model: v } }).then((ok) => {
-                        if (!ok) setModelDraft(saved)
-                      })
+                    if (v !== saved) {
+                      void commit({ provider: { model: v } })
+                        .then((ok) => {
+                          if (!ok) setModelDraft(saved)
+                        })
+                        .catch((err) => {
+                          swallow(err, 'ui.settings_commit_model_failed')
+                          setModelDraft(saved)
+                        })
+                    }
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur()
+                    if (e.key === 'Enter') e.currentTarget.blur()
                   }}
                 />
                 <datalist id={modelListId}>
@@ -596,7 +621,7 @@ export function Settings() {
                 </datalist>
                 <button
                   className="cdx-model-refresh"
-                  onClick={() => void loadModels()}
+                  onClick={() => { void loadModels().catch((err) => swallow(err, 'ui.settings_list_models_manual_failed')) }}
                   disabled={modelsLoading}
                   aria-label="Refresh model list"
                   title="Fetch models from the provider"
@@ -1637,9 +1662,14 @@ function NumberField({
     if (next === value) return
     const saved = onCommit(next)
     if (saved instanceof Promise) {
-      void saved.then((ok) => {
-        if (!ok) setDraft(String(value))
-      })
+      void saved
+        .then((ok) => {
+          if (!ok) setDraft(String(value))
+        })
+        .catch((err) => {
+          swallow(err, 'ui.settings_number_field_commit_failed', { label })
+          setDraft(String(value))
+        })
     }
   }
   return (
@@ -1842,9 +1872,14 @@ function TextField({
           const saved = onCommit(draft)
           // A rejected save left the box showing text that was never stored.
           if (saved instanceof Promise) {
-            void saved.then((ok) => {
-              if (!ok) setDraft(value)
-            })
+            void saved
+              .then((ok) => {
+                if (!ok) setDraft(value)
+              })
+              .catch((err) => {
+                swallow(err, 'ui.settings_text_field_commit_failed', { label })
+                setDraft(value)
+              })
           }
         }}
       />
@@ -1884,10 +1919,14 @@ function SecretField({
   const flush = (): void => {
     const v = draft.trim()
     if (!v) return
-    void onCommit(v).then((ok) => {
-      // Only clear if nothing new was typed while the save was in flight.
-      if (ok) setDraft((d) => (d.trim() === v ? '' : d))
-    })
+    void onCommit(v)
+      .then((ok) => {
+        // Only clear if nothing new was typed while the save was in flight.
+        if (ok) setDraft((d) => (d.trim() === v ? '' : d))
+      })
+      .catch((err) => {
+        swallow(err, 'ui.settings_secret_field_commit_failed', { label })
+      })
   }
   const input = (
     <input
@@ -1900,7 +1939,7 @@ function SecretField({
       onChange={(e) => setDraft(e.target.value)}
       onBlur={flush}
       onKeyDown={(e) => {
-        if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur()
+        if (e.key === 'Enter') e.currentTarget.blur()
       }}
     />
   )
@@ -1958,7 +1997,9 @@ function AccentField({ value, onCommit }: { value: string; onCommit: (v: string)
     if (!HEX_COLOR_RE.test(v) || v.toLowerCase() === value.toLowerCase()) return
     timer.current = window.setTimeout(() => {
       timer.current = null
-      void onCommit(v)
+      void Promise.resolve(onCommit(v)).catch((err) => {
+        swallow(err, 'ui.settings_accent_commit_failed')
+      })
     }, 350)
   }
   return (
@@ -2141,8 +2182,8 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
   useEffect(() => {
     loadCatalog()
     return () => {
-      try { audioRef.current?.pause() } catch { /* ignore */ }
-      try { window.speechSynthesis?.cancel() } catch { /* ignore */ }
+      try { audioRef.current?.pause() } catch (err) { swallow(err, 'ui.voice_audio_pause_failed') }
+      try { window.speechSynthesis?.cancel() } catch (err) { swallow(err, 'ui.voice_synth_cancel_failed') }
     }
   }, [loadCatalog])
 
@@ -2194,7 +2235,8 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
       setPlaying(id)
       window.speechSynthesis.speak(utter)
       return true
-    } catch {
+    } catch (err) {
+      swallow(err, 'ui.voice_demo_fallback_failed', { id })
       return false
     }
   }
@@ -2210,14 +2252,18 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
         audio.src = url
         audio.onended = () => setPlaying(null)
         audio.onerror = () => { if (!speakDemoFallback(id)) setPlaying(null) }
-        await audio.play().catch(() => { if (!speakDemoFallback(id)) setPlaying(null) })
+        await audio.play().catch((err) => {
+          swallow(err, 'ui.voice_preview_play_failed', { id })
+          if (!speakDemoFallback(id)) setPlaying(null)
+        })
         return
       }
       if (!speakDemoFallback(id)) {
         pushToast('This engine is unavailable — run: npm run setup:voice', 'info')
         setPlaying(null)
       }
-    } catch {
+    } catch (err) {
+      swallow(err, 'ui.voice_preview_failed', { id })
       if (!speakDemoFallback(id)) setPlaying(null)
     }
   }
@@ -2227,9 +2273,12 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
       pushToast(`${v.label} (${v.lang ?? 'this language'}) needs a language pack — ${v.install ?? 'run npm run setup:voice'}`, 'info')
       return
     }
-    if (isCloud) commit({ voice: { cloud: { voice: v.id } } })
-    else commit({ voice: { voices: { ...voice.voices, [voice.engine]: v.id } } })
-    void preview(v.id)
+    if (isCloud) void commit({ voice: { cloud: { voice: v.id } } })
+    else void commit({ voice: { voices: { ...voice.voices, [voice.engine]: v.id } } })
+    void preview(v.id).catch((err) => {
+      swallow(err, 'ui.voice_preview_unhandled', { id: v.id })
+      setPlaying(null)
+    })
   }
 
   return (
@@ -2473,8 +2522,9 @@ function CloudServerPanel({
       } else {
         pushToast(res.error || 'Could not connect to the cloud server.', 'error')
       }
-    } catch {
-      pushToast('Could not reach the cloud server.', 'error')
+    } catch (err) {
+      swallow(err, 'ui.cloud_voice_probe_failed')
+      pushToast(`Could not reach the cloud server: ${errorText(err, 'connection failed')}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -2483,13 +2533,15 @@ function CloudServerPanel({
   // Auto-connect when the panel opens with an endpoint already saved, so the
   // model list and voice profiles are fetched and shown without a manual click.
   useEffect(() => {
-    if (hasBridge && cloud.endpoint.trim()) void connect()
+    if (hasBridge && cloud.endpoint.trim()) {
+      void connect().catch((err) => swallow(err, 'ui.cloud_voice_autoconnect_failed'))
+    }
     // once on open — connect() reads the latest config each time it runs
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const switchModel = async (model: string): Promise<void> => {
-    commit({ voice: { cloud: { model } } })
+    void commit({ voice: { cloud: { model } } })
     if (!hasBridge) return
     setBusy(true)
     try {
@@ -2497,8 +2549,9 @@ function CloudServerPanel({
       setProbe(res)
       if (res.ok) onConnected() // refresh the voice grid for the newly loaded model
       else pushToast(res.error || 'Could not switch the server model.', 'error')
-    } catch {
-      pushToast('Could not switch the server model.', 'error')
+    } catch (err) {
+      swallow(err, 'ui.cloud_voice_switch_model_failed', { model })
+      pushToast(`Could not switch the server model: ${errorText(err, 'request failed')}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -2620,9 +2673,9 @@ function CallsPanel() {
   const [gateway, setGateway] = useState<{ running: boolean; urls?: string[]; port?: number } | null>(null)
   const [pairCode, setPairCode] = useState<{ code: string; expiresAt: number } | null>(null)
   const [pairLabel, setPairLabel] = useState('Codexa phone')
-  const [devices, setDevices] = useState<import('@shared/ipc').CallDeviceEntry[]>([])
-  const [calls, setCalls] = useState<import('@shared/ipc').CallListEntry[]>([])
-  const [live, setLive] = useState<import('@shared/ipc').CallStateChange | null>(null)
+  const [devices, setDevices] = useState<CallDeviceEntry[]>([])
+  const [calls, setCalls] = useState<CallListEntry[]>([])
+  const [live, setLive] = useState<CallStateChange | null>(null)
   const [loading, setLoading] = useState(true)
 
   const refresh = useCallback(() => {

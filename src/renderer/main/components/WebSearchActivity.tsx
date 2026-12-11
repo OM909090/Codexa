@@ -308,7 +308,7 @@ function SearchResults({ blocks }: { blocks: WebQueryResult[] }) {
                   <div className="cdx-ws-gallery">
                     {shown.map((h, j) => (
                       <ImageTile
-                        key={j}
+                        key={`${h.url}-${j}`}
                         title={h.title}
                         url={h.url}
                         picture={h.image ?? h.thumbnail}
@@ -321,7 +321,7 @@ function SearchResults({ blocks }: { blocks: WebQueryResult[] }) {
                   <div className="cdx-ws-cards">
                     {shown.map((h, j) => (
                       <VideoCard
-                        key={j}
+                        key={`${h.url}-${j}`}
                         title={h.title}
                         url={h.url}
                         thumbnail={h.thumbnail ?? h.image}
@@ -334,7 +334,7 @@ function SearchResults({ blocks }: { blocks: WebQueryResult[] }) {
                   <div className="cdx-ws-news">
                     {shown.map((h, j) => (
                       <NewsRow
-                        key={j}
+                        key={`${h.url}-${j}`}
                         title={h.title}
                         url={h.url}
                         host={urlHost(h.url)}
@@ -348,7 +348,7 @@ function SearchResults({ blocks }: { blocks: WebQueryResult[] }) {
                   <div className="cdx-ws-cards">
                     {shown.map((h, j) => (
                       <ResultCard
-                        key={j}
+                        key={`${h.url}-${j}`}
                         title={h.title}
                         url={h.url}
                         {...(h.thumbnail ?? h.image ? { thumbnail: h.thumbnail ?? h.image } : {})}
@@ -371,29 +371,32 @@ function SearchResults({ blocks }: { blocks: WebQueryResult[] }) {
 function ExtractResults({ pages }: { pages: WebExtractPage[] }) {
   return (
     <ul className="cdx-websearch__pages">
-      {pages.map((p, i) => (
-        <li key={`${p.url}-${i}`} className={`cdx-websearch__page ${p.error ? 'cdx-websearch__page--err' : ''}`}>
-          <FileText size={11} className="cdx-websearch__page-icon" />
-          {safeHitHref(p.url) ? (
-            <a
-              href={safeHitHref(p.url) as string}
-              rel="noreferrer noopener"
-              target="_blank"
-              title={p.url}
-              className="cdx-websearch__page-host"
-            >
-              {urlHost(p.url)}
-            </a>
-          ) : (
-            <span className="cdx-websearch__page-host">{urlHost(p.url)}</span>
-          )}
-          {p.error ? (
-            <span className="cdx-websearch__page-status cdx-websearch__page-status--err">error</span>
-          ) : (
-            <span className="cdx-websearch__page-status">HTTP {p.status ?? '—'}</span>
-          )}
-        </li>
-      ))}
+      {pages.map((p, i) => {
+        const href = safeHitHref(p.url)
+        return (
+          <li key={`${p.url}-${i}`} className={`cdx-websearch__page ${p.error ? 'cdx-websearch__page--err' : ''}`}>
+            <FileText size={11} className="cdx-websearch__page-icon" />
+            {href ? (
+              <a
+                href={href}
+                rel="noreferrer noopener"
+                target="_blank"
+                title={p.url}
+                className="cdx-websearch__page-host"
+              >
+                {urlHost(p.url)}
+              </a>
+            ) : (
+              <span className="cdx-websearch__page-host">{urlHost(p.url)}</span>
+            )}
+            {p.error ? (
+              <span className="cdx-websearch__page-status cdx-websearch__page-status--err">error</span>
+            ) : (
+              <span className="cdx-websearch__page-status">HTTP {p.status ?? '—'}</span>
+            )}
+          </li>
+        )
+      })}
     </ul>
   )
 }
@@ -493,7 +496,7 @@ export const WebSearchActivity = memo(function WebSearchActivity({ item }: { ite
           {targets.length > 0 && (pending || parsedEmpty) && (
             <ul className="cdx-websearch__targets">
               {targets.map((t, i) => (
-                <li key={i} className="cdx-websearch__target">
+                <li key={`${t}-${i}`} className="cdx-websearch__target">
                   {isExtract ? <FileText size={11} /> : <Search size={11} />}
                   <span className="cdx-websearch__target-text">{isExtract ? urlHost(t) : t}</span>
                 </li>

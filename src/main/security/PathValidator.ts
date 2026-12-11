@@ -149,6 +149,12 @@ const SENSITIVE_DIR_SEGMENTS: ReadonlySet<string> = new Set([
 /** Windows 8.3 short-name segment pattern (e.g. `PROGRA~1`, `SECRE~1.ENV`). */
 const WINDOWS_SHORT_NAME_RE = /^[A-Z0-9_!#$%&'()\-@^`{} ]{1,6}~\d{1,4}(?:\.[A-Z0-9]{1,3})?$/i
 
+/** macOS resource-fork / extended-attribute virtual directory segment. */
+const MACOS_NAMED_FORK_RE = /(?:^|[/\\])\.\.namedfork(?:[/\\]|$)/i
+
+/** Explicit NTFS Alternate Data Stream suffixes (`::$DATA`, `:Zone.Identifier`, etc.). */
+const EXPLICIT_ADS_SUFFIX_RE = /(?:::\$[A-Z_]+|:Zone\.Identifier)(?:$|[/\\])/i
+
 /** On case-insensitive filesystems (macOS default, Windows) root comparisons
  *  fold case. Protected-location and sensitive-filename denylists ALWAYS fold
  *  case on EVERY platform (Linux can mount case-insensitive NTFS/FAT/SMB). */
@@ -271,6 +277,18 @@ export class PathValidator {
     // happen to contain "%2e" aren't false-flagged.
     if (/%00|%2f|%5c|%2e%2e|%2e\.|\.%2e/i.test(p)) {
       this.deny(p, 'percent-encoded path traversal detected')
+    }
+
+    // Reject macOS resource forks / extended attribute virtual paths (`..namedfork/rsrc`)
+    // and Windows Alternate Data Streams (`file.txt:Zone.Identifier`, `file.txt::$DATA`,
+    // or any colon after the drive-letter index 1 on Windows paths).
+    if (MACOS_NAMED_FORK_RE.test(p)) {
+      this.deny(p, 'macOS resource fork (..namedfork) path is not allowed')
+    }
+    const isWindowsStylePath = process.platform === 'win32' || /^[A-Za-z]:[\\/]/.test(p)
+    const colonAfterDrive = isWindowsStylePath ? p.indexOf(':', 2) !== -1 : EXPLICIT_ADS_SUFFIX_RE.test(p)
+    if (colonAfterDrive) {
+      this.deny(p, 'Windows Alternate Data Stream (ADS) path is not allowed')
     }
 
     // Never resolve relative paths implicitly against process.cwd(): require an

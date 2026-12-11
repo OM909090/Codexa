@@ -1597,6 +1597,29 @@ export interface KnowledgeHealth {
   unifiedSource?: UnifiedSourceHealth
 }
 
+/** Result of testing connectivity to the configured cloud embedding provider (§10.1). */
+export interface EmbeddingsTestResult {
+  reachable: boolean
+  latencyMs?: number
+  model?: string
+  dim?: number
+  error?: string
+}
+
+/** Observability statistics for the cloud embedding provider (§10.1). */
+export interface EmbeddingsStats {
+  type: string
+  model: string
+  dim: number
+  calls: number
+  successes: number
+  failures: number
+  lastSuccessAt?: number
+  lastErrorAt?: number
+  lastError?: string
+  avgLatencyMs?: number
+}
+
 export type WindowControl = 'close' | 'minimize' | 'maximize' | 'to-island' | 'restore'
 export type VoiceControl = 'start' | 'stop' | 'bargein'
 
@@ -2209,9 +2232,9 @@ export interface CodexaApi {
   /** Rebuild the graph from existing sessions/messages/contacts/memories. */
   reindexKnowledge(): Promise<KgStats>
   /** Test connection to the primary cloud embedding provider (§10.1). */
-  testEmbeddings(): Promise<{ reachable: boolean; latencyMs?: number; model?: string; dim?: number; error?: string }>
+  testEmbeddings(): Promise<EmbeddingsTestResult>
   /** Observability statistics for cloud embedding provider (§10.1). */
-  getEmbeddingsStats(): Promise<Record<string, unknown> | null>
+  getEmbeddingsStats(): Promise<EmbeddingsStats | null>
   /** Live refresh signal — the graph changed (extraction/reindex ran). */
   onKnowledgeChanged(cb: () => void): Unsub
   /** Health of the semantic-recall / RAG stack (embedder, Qdrant, LightRAG, ingest). */

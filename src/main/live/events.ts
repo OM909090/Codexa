@@ -117,6 +117,31 @@ export type LiveEventBody =
   | { type: 'CANCELLED'; reason?: string }
   | { type: 'INTERRUPTED'; reason: string }
 
+export const LIVE_EVENT_TYPES: ReadonlySet<LiveEventType> = new Set<LiveEventType>([
+  'TASK_CREATED',
+  'PHASE',
+  'ACTIVITY',
+  'PROGRESS',
+  'FINDING',
+  'BLOCKED',
+  'QUESTION',
+  'ANSWERED',
+  'RESOURCE_WAITING',
+  'RESOURCE_ACQUIRED',
+  'STEERED',
+  'RESUMED',
+  'STALLED',
+  'RECOVERED',
+  'COMPLETED',
+  'FAILED',
+  'CANCELLED',
+  'INTERRUPTED'
+])
+
+export function isLiveEventType(v: string): v is LiveEventType {
+  return LIVE_EVENT_TYPES.has(v as LiveEventType)
+}
+
 export type LiveEventType = LiveEventBody['type']
 
 /** A persisted event: the body plus its position in the global log. */
@@ -216,20 +241,70 @@ export function clamp01(v: unknown, fallback: number): number {
   return Math.max(0, Math.min(1, n))
 }
 
+/** Maximum UTF-8 byte size for a persisted `live_task_events.payload` JSON blob. */
+export const MAX_LIVE_EVENT_PAYLOAD_BYTES = 16_384
+
+const TRUNCATION_SUFFIX = '… [truncated]'
+
+/** Truncate string fields in a shallow copy of an event payload object so the
+ *  serialized JSON stays within `maxBytes` UTF-8 bytes without corrupting JSON. */
+function truncatePayloadFields(rest: Record<string, unknown>, maxBytes: number): string {
+  const initial = JSON.stringify(rest)
+  if (Buffer.byteLength(initial, 'utf8') <= maxBytes) return initial
+
+  const copy: Record<string, unknown> = { ...rest }
+  const stringKeys = Object.keys(copy)
+    .filter((k) => typeof copy[k] === 'string')
+    .sort((a, b) => (copy[b] as string).length - (copy[a] as string).length)
+
+  for (const key of stringKeys) {
+    const serialized = JSON.stringify(copy)
+    const overBy = Buffer.byteLength(serialized, 'utf8') - maxBytes
+    if (overBy <= 0) return serialized
+    const val = copy[key] as string
+    const suffixBytes = Buffer.byteLength(TRUNCATION_SUFFIX, 'utf8')
+    // Shrink this field by at least the excess bytes (accounting for JSON escaping overhead)
+    const valBytes = Buffer.byteLength(val, 'utf8')
+    const targetBytes = Math.max(0, valBytes - overBy - suffixBytes - 16)
+    if (targetBytes <= 0) {
+      copy[key] = TRUNCATION_SUFFIX
+    } else {
+      // Trim UTF-8 safely by code units until byte length fits
+      let end = Math.min(val.length, targetBytes)
+      while (end > 0 && Buffer.byteLength(val.slice(0, end), 'utf8') > targetBytes) {
+        end = Math.floor(end * 0.85)
+      }
+      copy[key] = val.slice(0, end) + TRUNCATION_SUFFIX
+    }
+  }
+
+  const afterPass = JSON.stringify(copy)
+  if (Buffer.byteLength(afterPass, 'utf8') <= maxBytes) return afterPass
+  // Last-resort hard cap: keep only a bounded summary marker if non-string fields dominated.
+  return JSON.stringify({ truncated: true, summary: TRUNCATION_SUFFIX })
+}
+
 /** Parse a persisted `(type, payload)` pair back into an event body. Unknown or
  *  corrupt rows return null (the log is tolerant — one bad row never hides the rest). */
 export function parseEventBody(type: string, payload: string): LiveEventBody | null {
+  if (!isLiveEventType(type)) return null
+  if (typeof payload !== 'string' || !payload.trim()) return null
   try {
-    const obj = JSON.parse(payload) as Record<string, unknown>
-    if (!obj || typeof obj !== 'object') return null
-    return { ...obj, type } as LiveEventBody
-  } catch {
+    const parsed: unknown = JSON.parse(payload)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return { ...(parsed as Record<string, unknown>), type } as LiveEventBody
+  } catch (err) {
+    void err
     return null
   }
 }
 
-/** Serialize an event body's payload (everything except `type`). */
-export function serializeEventBody(e: LiveEventBody): { type: LiveEventType; payload: string } {
+/** Serialize an event body's payload (everything except `type`), enforcing a
+ *  consistent UTF-8 byte cap so verbose tool/worker outputs never bloat SQLite rows. */
+export function serializeEventBody(
+  e: LiveEventBody,
+  maxBytes: number = MAX_LIVE_EVENT_PAYLOAD_BYTES
+): { type: LiveEventType; payload: string } {
   const { type, ...rest } = e
-  return { type, payload: JSON.stringify(rest) }
+  return { type, payload: truncatePayloadFields(rest, Math.max(256, maxBytes)) }
 }

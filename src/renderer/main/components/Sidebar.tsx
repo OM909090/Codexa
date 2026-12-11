@@ -155,17 +155,55 @@ export function Sidebar({
     if (!isNarrow) setDrawerOpen(false)
   }, [isNarrow])
 
-  // Escape closes the drawer; opening it moves focus into the sidebar.
+  // Escape closes the drawer; opening it moves focus into the sidebar, traps
+  // Tab inside the drawer, and restores focus to the trigger when closed.
+  const prevDrawerFocusRef = useRef<HTMLElement | null>(null)
   useEffect(() => {
     if (!drawerOpen) return
+    prevDrawerFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const root = navRef.current
+    root?.focus()
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setDrawerOpen(false)
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setDrawerOpen(false)
+        return
+      }
+      if (e.key === 'Tab' && root) {
+        const focusables = Array.from(
+          root.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        )
+        if (focusables.length === 0) {
+          e.preventDefault()
+          root.focus()
+          return
+        }
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        if (!first || !last) return
+        const active = document.activeElement as HTMLElement | null
+        if (e.shiftKey) {
+          if (!active || !root.contains(active) || active === first || active === root) {
+            e.preventDefault()
+            last.focus()
+          }
+        } else if (!active || !root.contains(active) || active === last) {
+          e.preventDefault()
+          first.focus()
+        }
+      }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [drawerOpen])
-  useEffect(() => {
-    if (drawerOpen) navRef.current?.focus()
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('keydown', onKey, true)
+      const prev = prevDrawerFocusRef.current
+      prevDrawerFocusRef.current = null
+      if (prev && prev.isConnected) {
+        try { prev.focus() } catch { /* ignore */ }
+      }
+    }
   }, [drawerOpen])
 
   // Navigating away closes the drawer. (The Code auto-collapse / restore
@@ -240,6 +278,8 @@ export function Sidebar({
     <motion.nav
       ref={navRef}
       tabIndex={drawerOpen ? -1 : undefined}
+      role={drawerOpen ? 'dialog' : undefined}
+      aria-modal={drawerOpen ? true : undefined}
       className={`cdx-sidebar ${effectiveCollapsed ? 'collapsed' : ''}${drawerOpen ? ' cdx-sidebar--drawer' : ''}`}
       aria-label="Primary navigation"
       layout

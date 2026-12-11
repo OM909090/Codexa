@@ -167,7 +167,10 @@ export function dispatchDecision(
     // Fail closed: an MCP read with no chat named would return every chat's data.
     // The builtin group-info tool defaults to the current chat, so it is exempt.
     if (fields.length > 0 && !WORKER_TARGET_DEFAULTS_TO_CHAT.has(name)) {
-      const named = fields.some((f) => typeof input[f] === 'string' && (input[f] as string).trim() !== '')
+      const named = fields.some((f) => {
+        const v = input[f]
+        return typeof v === 'string' && v.trim() !== ''
+      })
       if (!named) return refuse(`name this chat (its own JID) to use ${name}; without a chat it would reach every chat.`)
     }
   }

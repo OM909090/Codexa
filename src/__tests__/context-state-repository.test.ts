@@ -48,7 +48,12 @@ function addColumnIfMissing(db: DatabaseSync, table: string, column: string, def
 
 function open(): { db: DatabaseSync; svc: DatabaseService } {
   const db = new DatabaseSync(':memory:')
-  for (const t of ['messages', 'usage', 'usage_events', 'context_state']) db.exec(ddl(t))
+  for (const t of ['sessions', 'messages', 'usage', 'usage_events', 'context_state']) db.exec(ddl(t))
+  // Seed fixture sessions referenced by the repository tests so the v44
+  // foreign-key constraints on messages/usage/usage_events/context_state hold.
+  for (const id of ['ws:telegram-1', 'ws:assistant-1', 'ws:assistant-2', 's']) {
+    db.prepare(`INSERT INTO sessions (id, title, workspace, created_at) VALUES (?, ?, 'assistant', 1)`).run(id, id)
+  }
   // The v15 + v32 additive columns, exactly as the migration adds them.
   addColumnIfMissing(db, 'usage_events', 'model', 'TEXT')
   addColumnIfMissing(db, 'usage_events', 'cached_tokens', 'INTEGER DEFAULT 0')

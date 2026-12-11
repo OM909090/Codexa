@@ -23,9 +23,13 @@ export function useArtifacts(scope: string): { artifacts: Artifact[]; refresh: (
   // resolves late cannot overwrite the current one (or set state after unmount).
   const epoch = useRef(0)
 
+  const invalidate = useCallback(() => {
+    epoch.current += 1
+  }, [])
+
   const refresh = useCallback(() => {
     if (!hasBridge) return
-    const mine = epoch.current
+    const mine = ++epoch.current
     void codexa
       .listArtifacts(scope)
       .then((rows) => {
@@ -37,10 +41,8 @@ export function useArtifacts(scope: string): { artifacts: Artifact[]; refresh: (
 
   useEffect(() => {
     refresh()
-    return () => {
-      epoch.current++
-    }
-  }, [refresh])
+    return invalidate
+  }, [refresh, invalidate])
 
   useEffect(() => {
     if (!hasBridge) return

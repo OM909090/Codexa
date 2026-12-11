@@ -133,6 +133,46 @@ except Exception as e:
 emit()
 `
 
+/**
+ * Parse and validate the final structured JSON line emitted by the benchmark
+ * subprocess, ignoring any noisy library log lines printed to stdout beforehand.
+ */
+export function parseBenchmarkStdout(stdout: string, stderr = ''): Record<string, unknown> {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]
+    if (!line || !line.startsWith('{')) continue
+    try {
+      const parsed: unknown = JSON.parse(line)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      const rec = parsed as Record<string, unknown>
+      if (typeof rec.ok !== 'boolean') continue
+      if (rec.ok) {
+        const audioSeconds = Number(rec.audioSeconds)
+        const cpuSeconds = Number(rec.cpuSeconds)
+        const wallSeconds = Number(rec.wallSeconds)
+        if (!Number.isFinite(audioSeconds) || !Number.isFinite(cpuSeconds) || !Number.isFinite(wallSeconds)) {
+          log.warn('benchmark child returned invalid numeric schema:', line.slice(0, 200))
+          return { ok: false, error: 'benchmark returned invalid metric schema' }
+        }
+      }
+      return rec
+    } catch (err) {
+      // Keep scanning upward for an earlier valid JSON payload.
+      log.debug('skipping non-JSON benchmark stdout line:', (err as Error).message)
+    }
+  }
+
+  const lastLine = lines[lines.length - 1] ?? ''
+  const tail = (lastLine || stderr).trim().slice(0, 200)
+  log.warn('benchmark child produced no valid JSON payload:', tail || '(empty)')
+  return { ok: false, error: tail || 'no output (exit without result)' }
+}
+
 /** Run one job in a fresh python process and parse its single JSON line. */
 function runJob(
   py: string,
@@ -170,16 +210,7 @@ function runJob(
     })
     child.on('error', (e) => done({ ok: false, error: `spawn failed: ${e.message}` }))
     child.on('close', () => {
-      const line = buf.trim().split('\n').pop() ?? ''
-      try {
-        done(JSON.parse(line))
-      } catch (e) {
-        // No parsable result line: surface the child's own stderr, which is where
-        // a missing module or a bad voice id actually explains itself.
-        const tail = (line || err).trim().slice(0, 200)
-        log.warn('benchmark child produced no JSON:', (e as Error).message)
-        done({ ok: false, error: tail || 'no output (exit without result)' })
-      }
+      done(parseBenchmarkStdout(buf, err))
     })
   })
 }

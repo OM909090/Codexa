@@ -1,6 +1,9 @@
 import { useState, type KeyboardEvent } from 'react'
 import { codexa, hasBridge } from '../../lib/api'
+import { confirmDialog } from '../../lib/confirmDialog'
+import { errorText } from '../../lib/format'
 import { Button } from '../../components/Button'
+import { pushToast } from '../../components/Toast'
 import type { GitRepoView } from '../../hooks/useGitRepo'
 import './git.css'
 
@@ -82,7 +85,11 @@ export function CommitComposer({ view, onCommitted }: CommitComposerProps) {
       const text = message.trim()
       let res = await act({ op: 'commit', message: text, amend })
       if (!res.ok && res.code === 'needs_confirmation') {
-        if (!window.confirm(`${res.message}\n\nAmend anyway?`)) return
+        const confirmed = await confirmDialog(`${res.message}\n\nAmend anyway?`, {
+          title: 'Amend pushed commit?',
+          confirmLabel: 'Amend'
+        })
+        if (!confirmed) return
         res = await act({ op: 'commit', message: text, amend: true, confirmed: true })
       }
       if (res.ok) {
@@ -90,6 +97,8 @@ export function CommitComposer({ view, onCommitted }: CommitComposerProps) {
         setAmend(false)
         onCommitted?.(res.commit ?? '')
       }
+    } catch (err) {
+      pushToast(`Commit failed: ${errorText(err, 'unknown error')}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -98,7 +107,7 @@ export function CommitComposer({ view, onCommitted }: CommitComposerProps) {
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault()
-      void commit()
+      void commit().catch((err) => pushToast(`Commit failed: ${errorText(err, 'unknown error')}`, 'error'))
     }
   }
 
@@ -120,7 +129,7 @@ export function CommitComposer({ view, onCommitted }: CommitComposerProps) {
             type="checkbox"
             checked={amend}
             disabled={!hasHead}
-            onChange={(e) => void toggleAmend(e.target.checked)}
+            onChange={(e) => { void toggleAmend(e.target.checked).catch(() => undefined) }}
           />
           Amend last commit
         </label>
@@ -130,7 +139,7 @@ export function CommitComposer({ view, onCommitted }: CommitComposerProps) {
             variant="solid"
             disabled={busy || reason !== null}
             title={reason ?? (stagesFirst ? 'Stages every change, then commits' : 'Commit the staged changes')}
-            onClick={() => void commit()}
+            onClick={() => { void commit().catch((err) => pushToast(`Commit failed: ${errorText(err, 'unknown error')}`, 'error')) }}
           >
             {busy ? 'Working…' : label}
           </Button>

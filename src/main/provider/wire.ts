@@ -58,6 +58,26 @@ export function isNativeAnthropic(baseURL: string): boolean {
   return baseURL.toLowerCase().includes('anthropic.com')
 }
 
+export function isNativeOpenAI(baseURL: string): boolean {
+  const u = baseURL.toLowerCase()
+  return u.includes('api.openai.com') || u.includes('openai.azure.com')
+}
+
+/** True for OpenAI o-series / GPT-5+ models that expect `max_completion_tokens`
+ *  instead of `max_tokens` on native OpenAI / Azure endpoints. */
+export function isOpenAIReasoningModel(model: string): boolean {
+  const id = model.toLowerCase()
+  const bare = id.includes('/') ? id.slice(id.lastIndexOf('/') + 1) : id
+  return /^(o[134]([.\-]|$)|gpt-?5|gpt-?6)/.test(bare)
+}
+
+/** True for OpenAI o1/o3/o4 models that strictly reject `temperature` on native OpenAI. */
+export function isStrictNoTempOpenAIModel(model: string): boolean {
+  const id = model.toLowerCase()
+  const bare = id.includes('/') ? id.slice(id.lastIndexOf('/') + 1) : id
+  return /^o[134]([.\-]|$)/.test(bare)
+}
+
 /**
  * Choose the wire format: explicit setting, or inferred from the base URL and
  * (for `auto`) the model family.
@@ -145,22 +165,18 @@ export function modelDetailUrlCandidates(base: string, id: string): string[] {
 export function effectiveMaxTokens(
   format: 'anthropic' | 'openai',
   setting: number,
-  contextLength?: number
+  contextLength?: number,
+  maxOutputTokens?: number
 ): number {
   if (setting > 0) return setting
-  if (format === 'openai') return 0 // omit → model decides
-  // A quarter of the window is the generous default output share.
+  if (format === 'openai') return 0 // omit → model decides (unless caller requests explicit maxOutput)
+  // A quarter of the window is the generous default output share, bounded by
+  // the model's known maxOutputTokens (or 32k when unknown) so history keeps
+  // the lion's share of the window during fitting.
   const byContext = contextLength ? Math.floor(contextLength / 4) : 8192
-  const capped = Math.min(byContext, 32_000)
+  const ceiling = maxOutputTokens && maxOutputTokens > 0 ? Math.min(maxOutputTokens, 64_000) : 32_000
+  const capped = Math.min(byContext, ceiling)
   // The 4096 FLOOR must not apply when we know the window is small.
-  //
-  // It used to be unconditional, so an 8,192-token model (llama.cpp/Ollama
-  // territory) reserved 4,096 tokens for output — half its entire window — and
-  // `fitToContext` then computed `8192 - 4096 - systemPrompt - tools - 2000`,
-  // went negative, and fell to its 2,000-token floor. The model was left with
-  // almost no room for history while half the window sat reserved for a reply it
-  // would never produce. Above ~16K the quarter-share already exceeds 4096, so
-  // this only ever changed the range where the floor was actively harmful.
   //
   // 1024 is the replacement floor for a KNOWN window: small enough not to crowd
   // the input, large enough for a real answer, and non-zero (the Anthropic wire

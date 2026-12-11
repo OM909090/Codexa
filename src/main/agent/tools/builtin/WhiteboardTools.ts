@@ -239,7 +239,7 @@ function shapeRecords(data: any): any[] {
   const store = data?.document?.store ?? data?.store
   if (!store || typeof store !== 'object') return []
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return (Object.values(store) as any[]).filter((r) => r && typeof r === 'object' && r.typeName === 'shape')
+  return Object.values<any>(store).filter((r) => r && typeof r === 'object' && r.typeName === 'shape')
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

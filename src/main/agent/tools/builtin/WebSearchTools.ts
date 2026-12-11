@@ -73,21 +73,33 @@ export function mediaUrlsFrom(o: Record<string, unknown>): { thumbnail?: string;
   const image = pickUrl(o.img_src) ?? pickUrl(o.thumbnail_src) ?? pickUrl(o.thumbnail)
   return {
     ...(preview ? { thumbnail: preview } : {}),
-    ...(image && image !== preview ? { image } : image ? { image } : {})
+    ...(image ? { image } : {})
   }
 }
 
-/** Extract the SearXNG endpoint host so SafeFetch permits this one local target. */
-function endpointHost(endpoint: string): string {
+/** Extract the SearXNG/extractor endpoint host so SafeFetch permits this one local target; returns null on invalid URLs (fail closed). */
+export function endpointHost(endpoint: string): string | null {
   try {
-    return new URL(endpoint).hostname.toLowerCase()
-  } catch {
-    return 'localhost'
+    const host = new URL(endpoint).hostname.toLowerCase()
+    return host || null
+  } catch (err) {
+    swallow(err, 'search.invalid_endpoint', { endpoint }, 'warn')
+    return null
   }
 }
 
-/** Strip a coarse readable-text view out of HTML (no DOM dependency). */
-function htmlToText(html: string): string {
+const HTML_ENTITY_MAP: Record<string, string> = {
+  '&nbsp;': ' ',
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+  '&#x27;': "'"
+}
+
+/** Strip a coarse readable-text view out of HTML (no DOM dependency). Single-pass entity decode prevents double-unescaping. */
+export function htmlToText(html: string): string {
   return html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -95,12 +107,7 @@ function htmlToText(html: string): string {
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<\/(p|div|section|article|li|h[1-6]|tr|br)>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/&(?:nbsp|amp|lt|gt|quot|#39|#x27);/gi, (m) => HTML_ENTITY_MAP[m.toLowerCase()] ?? m)
     .replace(/[ \t\f\v]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
@@ -148,22 +155,23 @@ const DEFAULT_UNPINNED_ENGINES = RELIABLE_FALLBACK_ENGINES
  * are the SAME page — collapsing them removes the near-duplicate rows that made
  * results read as padded and unstructured.
  */
-const TRACKING_PARAM = /^(utm_.*|fbclid|gclid|gbraid|wbraid|msclkid|mc_.*|ref|ref_src|ref_url|igshid|yclid|_hsenc|_hsmi|spm|source|scwid|cmpid)$/i
+const TRACKING_PARAM = /^(utm_.*|fbclid|gclid|gbraid|wbraid|msclkid|mc_.*|ref_src|ref_url|igshid|yclid|_hsenc|_hsmi|spm|scwid|cmpid)$/i
 
 /** Canonical form of a URL for de-duplication: lowercase host, no fragment, no
  *  tracking params, no trailing slash. Falls back to the raw string on parse
  *  failure. Only the KEY is normalized — the original URL is what we display. */
-function normalizeUrl(raw: string): string {
+export function normalizeUrl(raw: string): string {
   try {
     const u = new URL(raw)
     u.hash = ''
     u.hostname = u.hostname.toLowerCase()
     const keep = new URLSearchParams()
-    for (const [k, v] of u.searchParams) if (!TRACKING_PARAM.test(k)) keep.append(k, v)
+    for (const [k, v] of u.searchParams) if (!TRACKING_PARAM.test(k.toLowerCase())) keep.append(k, v)
     u.search = keep.toString()
     if (u.pathname.length > 1 && u.pathname.endsWith('/')) u.pathname = u.pathname.slice(0, -1)
     return u.toString()
-  } catch {
+  } catch (err) {
+    swallow(err, 'search.normalize_url_failed', { raw }, 'debug')
     return raw.trim()
   }
 }
@@ -172,6 +180,42 @@ function normalizeUrl(raw: string): string {
  *  scoreless results keep their original (engine-merged) order. */
 function scoreOf(h: SearchHit): number {
   return typeof h.score === 'number' && Number.isFinite(h.score) ? h.score : 0
+}
+
+type TokenMatcher = { token: string; re: RegExp | null }
+
+const MAX_QUERY_MATCHER_CACHE = 64
+const queryMatcherCache = new Map<string, readonly TokenMatcher[]>()
+
+/** Precompile Unicode word-boundary matchers once per query (bounded LRU cache)
+ *  so ranking large search result batches avoids per-hit regex allocation. */
+export function compileQueryMatchers(query: string): readonly TokenMatcher[] {
+  const normalized = (query ?? '').toLowerCase()
+  const cached = queryMatcherCache.get(normalized)
+  if (cached) {
+    // Refresh recency for simple LRU eviction.
+    queryMatcherCache.delete(normalized)
+    queryMatcherCache.set(normalized, cached)
+    return cached
+  }
+  const tokens = normalized
+    .split(/[^\p{L}\p{M}\p{N}]+/u)
+    .filter((t) => t.length >= 2)
+  const matchers: TokenMatcher[] = tokens.map((token) => {
+    try {
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      return { token, re: new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])${escaped}(?![\\p{L}\\p{M}\\p{N}])`, 'u') }
+    } catch (err) {
+      swallow(err, 'search.overlap_regex_failed', { token }, 'debug')
+      return { token, re: null }
+    }
+  })
+  if (queryMatcherCache.size >= MAX_QUERY_MATCHER_CACHE) {
+    const oldest = queryMatcherCache.keys().next().value
+    if (oldest !== undefined) queryMatcherCache.delete(oldest)
+  }
+  queryMatcherCache.set(normalized, matchers)
+  return matchers
 }
 
 /**
@@ -184,33 +228,30 @@ function scoreOf(h: SearchHit): number {
  * exported for tests.
  */
 export function queryOverlap(query: string, hit: SearchHit): number {
-  const tokens = (query ?? '')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/i)
-    .filter((t) => t.length >= 2)
-  if (tokens.length === 0) return 0
+  const matchers = compileQueryMatchers(query)
+  if (matchers.length === 0) return 0
   const hay = `${hit.title ?? ''} ${hit.url ?? ''} ${hit.snippet ?? ''}`.toLowerCase()
   let hits = 0
-  for (const t of tokens) {
-    // Word-boundary match: `go` must not hit `google`, `ai` must not hit `said`.
-    try {
-      const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const left = /^\w/.test(t) ? '\\b' : ''
-      const right = /\w$/.test(t) ? '\\b' : ''
-      if (new RegExp(`${left}${escaped}${right}`).test(hay)) hits++
-    } catch {
-      if (hay.includes(t)) hits++
-    }
+  for (const { token, re } of matchers) {
+    // Unicode word-boundary match: `go` must not hit `google`, `ai` must not hit `said`,
+    // while non-Latin scripts (Devanagari, CJK, Arabic, Cyrillic) match properly.
+    if (re ? re.test(hay) : hay.includes(token)) hits++
   }
-  return hits / tokens.length
+  return hits / matchers.length
 }
 
-function recencyBoost(hit: SearchHit, query: string): number {
+export function recencyBoost(hit: SearchHit, query: string, nowMs = Date.now()): number {
   if (!hit.publishedDate) return 0
   const d = new Date(hit.publishedDate).getTime()
   if (Number.isNaN(d)) return 0
-  const ageDays = (Date.now() - d) / (24 * 3600 * 1000)
-  const wantsFresh = /\b(latest|news|today|recent|current|update|new|202[4-7])\b/i.test(query)
+  const rawAgeDays = (nowMs - d) / (24 * 3600 * 1000)
+  // Penalize clearly future-dated pages (> 1 day ahead, accounting for timezone skew)
+  // so SEO spam with fabricated future timestamps cannot outrank real news.
+  if (rawAgeDays < -1) return -0.25
+  const ageDays = Math.max(0, rawAgeDays)
+  const currentYear = new Date(nowMs).getUTCFullYear()
+  const recentYears = [currentYear - 1, currentYear, currentYear + 1].join('|')
+  const wantsFresh = new RegExp(`\\b(latest|news|today|recent|current|update|new|${recentYears})\\b`, 'i').test(query)
   if (wantsFresh) {
     if (ageDays <= 2) return 0.6
     if (ageDays <= 7) return 0.4
@@ -281,6 +322,11 @@ async function runSearxngPages(
   const order: string[] = []
   let lastErr: unknown = null
 
+  const host = endpointHost(base)
+  if (!host) {
+    return { hits: [], lastErr: new SafeFetchError(`invalid search endpoint URL: ${base}`, 'input') }
+  }
+
   for (let page = 1; page <= maxPages && order.length < opts.limit; page++) {
     if (signal.aborted) break
     const params = new URLSearchParams({ q: query, format: 'json' })
@@ -297,7 +343,7 @@ async function runSearxngPages(
         timeoutMs: SEARCH_TIMEOUT_MS,
         // The self-hosted SearXNG endpoint is intentionally local — allow just
         // this host through the SSRF firewall.
-        allowHosts: [endpointHost(base)],
+        allowHosts: [host],
         headers: { accept: 'application/json' }
       })
     } catch (err) {
@@ -312,7 +358,8 @@ async function runSearxngPages(
     let parsed: unknown
     try {
       parsed = JSON.parse(res.body)
-    } catch {
+    } catch (err) {
+      swallow(err, 'search.searxng_invalid_json', { base, page }, 'warn')
       lastErr = new Error('search endpoint did not return JSON (is SearXNG configured with the JSON format?)')
       break
     }
@@ -349,7 +396,7 @@ async function runSearxngPages(
       const key = normalizeUrl(url)
       const score = typeof o.score === 'number' ? o.score : undefined
       const publishedDate = typeof o.publishedDate === 'string' ? o.publishedDate : undefined
-      const engineList = Array.isArray(o.engines) ? (o.engines.filter((e) => typeof e === 'string') as string[]) : []
+      const engineList = Array.isArray(o.engines) ? o.engines.filter((e): e is string => typeof e === 'string') : []
       const snippet = typeof o.content === 'string' ? o.content : ''
       // The media URLs, with an EMPTY value treated as ABSENT (see
       // {@link mediaUrlsFrom} — the image engines send `"thumbnail": ""` next
@@ -728,13 +775,20 @@ async function tryCrawl4ai(
   let parsedUrl: URL
   try {
     parsedUrl = new URL(url)
-  } catch {
+  } catch (err) {
+    swallow(err, 'search.invalid_extract_url', { url }, 'warn')
     throw new SafeFetchError(`invalid URL: ${url}`, 'input')
   }
   if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
     throw new SafeFetchError(`unsupported protocol "${parsedUrl.protocol}" for ${url} — only http: and https: are allowed`, 'protocol')
   }
   await assertPublicHost(parsedUrl.hostname)
+
+  const extractHost = endpointHost(base)
+  if (!extractHost) {
+    log.warn(`crawl4ai endpoint URL is invalid (${base}) — falling back to direct fetch`)
+    return null
+  }
 
   try {
     if (signal.aborted) return null
@@ -753,7 +807,7 @@ async function tryCrawl4ai(
       maxBytes: CRAWL_MAX_BYTES,
       // The self-hosted Crawl4AI endpoint is intentionally local — allow just
       // this host through the SSRF firewall (same posture as SearXNG).
-      allowHosts: [endpointHost(base)]
+      allowHosts: [extractHost]
     })
     if (res.status !== 200) {
       log.debug(`crawl4ai returned HTTP ${res.status} for ${url} — falling back to direct fetch`)
@@ -762,7 +816,8 @@ async function tryCrawl4ai(
     let parsed: unknown
     try {
       parsed = JSON.parse(res.body)
-    } catch {
+    } catch (err) {
+      swallow(err, 'search.crawl4ai_invalid_json', { url }, 'warn')
       return null
     }
     const asRecord = (v: unknown): Record<string, unknown> | null =>
@@ -915,8 +970,8 @@ export function createWebSearchTools(
             content: `Web Search Queries: ${queries.join(', ')}\n\n${sections.join('\n\n')}`,
             timestamp: Date.now()
           })
-        } catch {
-          // best-effort
+        } catch (err) {
+          swallow(err, 'search.ingest_results_failed', { count: queries.length }, 'warn')
         }
       }
 
@@ -1040,8 +1095,8 @@ export function createWebSearchTools(
                   contentFormat: 'text/markdown',
                   timestamp: Date.now()
                 })
-              } catch {
-                // best-effort
+              } catch (err) {
+                swallow(err, 'search.ingest_extract_failed', { url: r.value.url }, 'warn')
               }
             }
           })

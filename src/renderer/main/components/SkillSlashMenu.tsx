@@ -71,6 +71,7 @@ export function SkillSlashMenu({
       className="cdx-slash-menu"
       style={style}
       role="dialog"
+      aria-modal="false"
       aria-label="Skill and category deck suggestions"
       onMouseDown={(e) => {
         // Prevent clicks inside the menu chrome/scrollbar from blurring the textarea.

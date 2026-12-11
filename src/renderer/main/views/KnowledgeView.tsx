@@ -53,19 +53,21 @@ function detectCommunities(nodes: KgNode[], edges: KgEdge[]): Map<string, number
   for (let iter = 0; iter < 10; iter++) {
     let changed = false
     for (const id of ids) {
-      const nbrs = adj.get(id)!
-      if (nbrs.length === 0) continue
+      const nbrs = adj.get(id)
+      if (!nbrs || nbrs.length === 0) continue
       const counts = new Map<string, number>()
       for (const nb of nbrs) {
-        const l = label.get(nb)!
+        const l = label.get(nb)
+        if (l === undefined) continue
         counts.set(l, (counts.get(l) ?? 0) + 1)
       }
-      let best = label.get(id)!
+      const curLabel = label.get(id) ?? id
+      let best = curLabel
       let bestCount = -1
       for (const [l, c] of counts) {
         if (c > bestCount || (c === bestCount && l < best)) { best = l; bestCount = c }
       }
-      if (best !== label.get(id)) { label.set(id, best); changed = true }
+      if (best !== curLabel) { label.set(id, best); changed = true }
     }
     if (!changed) break
   }
@@ -73,9 +75,13 @@ function detectCommunities(nodes: KgNode[], edges: KgEdge[]): Map<string, number
   const labelToIdx = new Map<string, number>()
   let next = 0
   for (const id of ids) {
-    const l = label.get(id)!
-    if (!labelToIdx.has(l)) labelToIdx.set(l, next++)
-    community.set(id, labelToIdx.get(l)!)
+    const l = label.get(id) ?? id
+    let idx = labelToIdx.get(l)
+    if (idx === undefined) {
+      idx = next++
+      labelToIdx.set(l, idx)
+    }
+    community.set(id, idx)
   }
   return community
 }
@@ -217,9 +223,11 @@ export function KnowledgeView({ onRestoreSession }: KnowledgeViewProps = {}) {
     // `reindex()` resolves a BOOLEAN and never rejects. The previous
     // `.then(success).catch(failure)` form could only ever take the success
     // branch, so a failed reindex still showed the green toast.
-    void reindex().then((ok) =>
-      ok ? pushToast('Knowledge graph reindexed', 'success') : pushToast('Reindex failed — see the log for details', 'error')
-    )
+    void reindex()
+      .then((ok) =>
+        ok ? pushToast('Knowledge graph reindexed', 'success') : pushToast('Reindex failed — see the log for details', 'error')
+      )
+      .catch(() => pushToast('Reindex failed — see the log for details', 'error'))
   }, [reindex])
 
   const isEmpty = !loading && graph.nodes.length === 0
@@ -529,10 +537,18 @@ function GraphCanvas({ nodes, edges, selectedId, onSelect, totalNodes, colorOf, 
   const adjacency = useMemo(() => {
     const map = new Map<string, Set<string>>()
     for (const e of edges) {
-      if (!map.has(e.sourceId)) map.set(e.sourceId, new Set())
-      if (!map.has(e.targetId)) map.set(e.targetId, new Set())
-      map.get(e.sourceId)!.add(e.targetId)
-      map.get(e.targetId)!.add(e.sourceId)
+      let srcSet = map.get(e.sourceId)
+      if (!srcSet) {
+        srcSet = new Set()
+        map.set(e.sourceId, srcSet)
+      }
+      let tgtSet = map.get(e.targetId)
+      if (!tgtSet) {
+        tgtSet = new Set()
+        map.set(e.targetId, tgtSet)
+      }
+      srcSet.add(e.targetId)
+      tgtSet.add(e.sourceId)
     }
     return map
   }, [edges])
@@ -707,10 +723,14 @@ function simTick(pos: Map<string, Vec>, nodes: KgNode[], edges: KgEdge[], w: num
 
   // Repulsion (O(n^2) — fine for the capped node count).
   for (let i = 0; i < nodes.length; i++) {
-    const a = pos.get(nodes[i]!.id)
+    const nodeA = nodes[i]
+    if (!nodeA) continue
+    const a = pos.get(nodeA.id)
     if (!a) continue
     for (let j = i + 1; j < nodes.length; j++) {
-      const b = pos.get(nodes[j]!.id)
+      const nodeB = nodes[j]
+      if (!nodeB) continue
+      const b = pos.get(nodeB.id)
       if (!b) continue
       let dx = a.x - b.x
       let dy = a.y - b.y
@@ -938,18 +958,22 @@ function NodeInspector({ nodeId, onSelect, onClose, communities, onRestoreSessio
                 <dt>Degree</dt>
                 <dd>{detail?.edges.length ?? 0}</dd>
               </div>
-              {communities.get(node.id) !== undefined && (
-                <div>
-                  <dt>Community</dt>
-                  <dd className="cdx-kg__insp-community">
-                    <span
-                      className="cdx-kg__insp-commdot"
-                      style={{ background: communityColor(communities.get(node.id)!) }}
-                    />
-                    {communities.get(node.id)! + 1}
-                  </dd>
-                </div>
-              )}
+              {(() => {
+                const comm = communities.get(node.id)
+                if (comm === undefined) return null
+                return (
+                  <div>
+                    <dt>Community</dt>
+                    <dd className="cdx-kg__insp-community">
+                      <span
+                        className="cdx-kg__insp-commdot"
+                        style={{ background: communityColor(comm) }}
+                      />
+                      {comm + 1}
+                    </dd>
+                  </div>
+                )
+              })()}
               <div>
                 <dt>Mentions</dt>
                 <dd>{node.mentionCount}</dd>
@@ -988,24 +1012,27 @@ function NodeInspector({ nodeId, onSelect, onClose, communities, onRestoreSessio
               <div className="cdx-kg__insp-section">
                 <h4 className="cdx-kg__insp-h4">Sources ({detail.sources.length})</h4>
                 <ul className="cdx-kg__insp-sources">
-                  {detail.sources.slice(0, 12).map((s, i) => (
-                    <li key={i} className="cdx-kg__insp-source">
-                      <div className="cdx-kg__insp-source-top">
-                        <span className="cdx-kg__insp-kind">{s.sourceKind}</span>
-                        {s.workspace && <span className="cdx-kg__insp-ws">{s.workspace}</span>}
-                        {s.sessionId && (
-                          <button
-                            className="cdx-kg__insp-restore"
-                            onClick={() => restore(s.sessionId!)}
-                            title="Open the session this came from"
-                          >
-                            <ExternalLink size={11} /> Restore
-                          </button>
-                        )}
-                      </div>
-                      {s.quote && <p className="cdx-kg__insp-quote">“{s.quote}”</p>}
-                    </li>
-                  ))}
+                  {detail.sources.slice(0, 12).map((s, i) => {
+                    const sid = s.sessionId
+                    return (
+                      <li key={`${s.sourceKind}-${sid ?? 'none'}-${i}`} className="cdx-kg__insp-source">
+                        <div className="cdx-kg__insp-source-top">
+                          <span className="cdx-kg__insp-kind">{s.sourceKind}</span>
+                          {s.workspace && <span className="cdx-kg__insp-ws">{s.workspace}</span>}
+                          {sid && (
+                            <button
+                              className="cdx-kg__insp-restore"
+                              onClick={() => restore(sid)}
+                              title="Open the session this came from"
+                            >
+                              <ExternalLink size={11} /> Restore
+                            </button>
+                          )}
+                        </div>
+                        {s.quote && <p className="cdx-kg__insp-quote">“{s.quote}”</p>}
+                      </li>
+                    )
+                  })}
                 </ul>
               </div>
             )}

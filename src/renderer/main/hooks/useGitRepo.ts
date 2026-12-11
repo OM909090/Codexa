@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { GitAttribution, GitOpResult, GitOperation, GitRepoState, GitWorkingTree } from '@shared/gitTypes'
 import { codexa, hasBridge } from '../lib/api'
 import { pushToast } from '../components/Toast'
+import { swallow } from '@shared/swallow'
 
 export interface GitRepoView {
   state: GitRepoState | null
@@ -53,7 +54,8 @@ export function useGitRepo(root: string | null, opts: { onChanged?: () => void }
       setState(st)
       setTree(wt)
       setAttribution(attr)
-    } catch {
+    } catch (err) {
+      swallow(err, 'ui.git_repo_refresh_failed', { root }, 'warn')
       if (id === seq.current) setState(null)
     } finally {
       if (id === seq.current) setLoading(false)
@@ -61,8 +63,8 @@ export function useGitRepo(root: string | null, opts: { onChanged?: () => void }
   }, [root])
 
   useEffect(() => {
-    void refresh()
-  }, [refresh])
+    void refresh().catch((err) => swallow(err, 'ui.git_repo_refresh_failed', { root }, 'warn'))
+  }, [refresh, root])
 
   // Live: the watcher names the repository that moved; a burst becomes one refresh.
   useEffect(() => {
@@ -75,17 +77,20 @@ export function useGitRepo(root: string | null, opts: { onChanged?: () => void }
       if (timer) clearTimeout(timer)
       timer = setTimeout(() => {
         timer = null
-        void refresh()
+        void refresh().catch((err) => swallow(err, 'ui.git_repo_watch_refresh_failed', { root }, 'warn'))
       }, 120)
     })
-    void codexa.gitWatch(root).then((t) => {
-      if (alive) top = t
-    })
+    void codexa
+      .gitWatch(root)
+      .then((t) => {
+        if (alive) top = t
+      })
+      .catch((err) => swallow(err, 'ui.git_watch_failed', { root }, 'warn'))
     return () => {
       alive = false
       if (timer) clearTimeout(timer)
       off()
-      void codexa.gitUnwatch(root)
+      void codexa.gitUnwatch(root).catch((err) => swallow(err, 'ui.git_unwatch_failed', { root }, 'warn'))
     }
   }, [root, refresh])
 

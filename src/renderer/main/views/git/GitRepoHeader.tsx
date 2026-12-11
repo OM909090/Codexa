@@ -1,7 +1,11 @@
 import { useState } from 'react'
 import { AlertTriangle, Cloud, Download, GitBranch, GitCompareArrows, RefreshCw, Upload } from 'lucide-react'
 import type { GitInProgressOperation, GitOperation } from '@shared/gitTypes'
+import { swallow } from '@shared/swallow'
+import { confirmDialog } from '../../lib/confirmDialog'
+import { errorText } from '../../lib/format'
 import { Button } from '../../components/Button'
+import { pushToast } from '../../components/Toast'
 import type { GitRepoView } from '../../hooks/useGitRepo'
 import { basename } from '../code/helpers'
 import { ago } from './gitFormat'
@@ -36,9 +40,19 @@ export function GitRepoHeader({ view }: GitRepoHeaderProps) {
     setBusy(name)
     try {
       await act(op)
+    } catch (err) {
+      swallow(err, 'ui.git_header_op_failed', { name, op: op.op })
+      pushToast(`Git ${name} failed: ${errorText(err, 'unknown error')}`, 'error')
     } finally {
       setBusy(null)
     }
+  }
+
+  const fire = (p: Promise<unknown>, label: string): void => {
+    void p.catch((err) => {
+      swallow(err, 'ui.git_header_action_failed', { label })
+      pushToast(`${label} failed: ${errorText(err, 'unknown error')}`, 'error')
+    })
   }
 
   const stopped: StoppedOp | null =
@@ -48,8 +62,9 @@ export function GitRepoHeader({ view }: GitRepoHeaderProps) {
     if (!stopped) return
     const noun = OP_NOUN[stopped]
     if (kind === 'abort') {
-      const ok = window.confirm(
-        `Abort the ${noun}?\n\nConflict fixes made so far are discarded, and the branch returns to where it was before the ${noun} began.`
+      const ok = await confirmDialog(
+        `Abort the ${noun}?\n\nConflict fixes made so far are discarded, and the branch returns to where it was before the ${noun} began.`,
+        { title: `Abort ${noun}?`, confirmLabel: `Abort ${noun}` }
       )
       if (!ok) return
     }
@@ -104,10 +119,10 @@ export function GitRepoHeader({ view }: GitRepoHeaderProps) {
             A {OP_NOUN[stopped]} is stopped. Resolve any conflicts, stage the files, then continue. Abort returns the
             branch to where it was before the {OP_NOUN[stopped]}.
           </span>
-          <Button size="xs" variant="solid" disabled={busy !== null} onClick={() => void continueOrAbort('continue')}>
+          <Button size="xs" variant="solid" disabled={busy !== null} onClick={() => fire(continueOrAbort('continue'), 'Continue')}>
             Continue {OP_NOUN[stopped]}
           </Button>
-          <Button size="xs" variant="outline" disabled={busy !== null} onClick={() => void continueOrAbort('abort')}>
+          <Button size="xs" variant="outline" disabled={busy !== null} onClick={() => fire(continueOrAbort('abort'), 'Abort')}>
             Abort
           </Button>
         </div>
@@ -125,7 +140,7 @@ export function GitRepoHeader({ view }: GitRepoHeaderProps) {
           disabled={!hasRemote || busy !== null}
           title={hasRemote ? 'Fetch every remote and prune deleted branches' : 'No remote is configured yet'}
           leading={<RefreshCw size={12} aria-hidden />}
-          onClick={() => void run('fetch', { op: 'fetch', prune: true })}
+          onClick={() => fire(run('fetch', { op: 'fetch', prune: true }), 'Fetch')}
         >
           Fetch
         </Button>
@@ -136,7 +151,7 @@ export function GitRepoHeader({ view }: GitRepoHeaderProps) {
             disabled={busy !== null}
             title="Fast-forward the branch from its upstream (never creates a merge)"
             leading={<Download size={12} aria-hidden />}
-            onClick={() => void run('pull', { op: 'pull' })}
+            onClick={() => fire(run('pull', { op: 'pull' }), 'Pull')}
           >
             Pull
           </Button>
@@ -148,7 +163,7 @@ export function GitRepoHeader({ view }: GitRepoHeaderProps) {
             disabled={busy !== null}
             title={`${state.ahead} local and ${state.behind} remote commits: replay your commits on top of the upstream`}
             leading={<Download size={12} aria-hidden />}
-            onClick={() => void run('pull', { op: 'pull', rebase: true })}
+            onClick={() => fire(run('pull', { op: 'pull', rebase: true }), 'Rebase')}
           >
             Rebase onto upstream
           </Button>
@@ -160,7 +175,7 @@ export function GitRepoHeader({ view }: GitRepoHeaderProps) {
             disabled={busy !== null}
             title="Push local commits to the upstream branch"
             leading={<Upload size={12} aria-hidden />}
-            onClick={() => void run('push', { op: 'push' })}
+            onClick={() => fire(run('push', { op: 'push' }), 'Push')}
           >
             {state.ahead > 0 ? `Push ${state.ahead}` : 'Push'}
           </Button>
@@ -172,7 +187,7 @@ export function GitRepoHeader({ view }: GitRepoHeaderProps) {
             disabled={busy !== null}
             title="Fetch, fast-forward from the upstream, then push"
             leading={<GitCompareArrows size={12} aria-hidden />}
-            onClick={() => void run('sync', { op: 'sync' })}
+            onClick={() => fire(run('sync', { op: 'sync' }), 'Sync')}
           >
             Sync
           </Button>
@@ -184,7 +199,7 @@ export function GitRepoHeader({ view }: GitRepoHeaderProps) {
             disabled={busy !== null}
             title={`Push ${state.branch} to ${state.defaultRemote} and track it`}
             leading={<Cloud size={12} aria-hidden />}
-            onClick={() => void run('publish', { op: 'publish' })}
+            onClick={() => fire(run('publish', { op: 'publish' }), 'Publish')}
           >
             Publish branch
           </Button>

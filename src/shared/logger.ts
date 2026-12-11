@@ -60,6 +60,7 @@ type ConsoleMethod = 'log' | 'warn' | 'error' | 'debug'
 function toConsole(method: ConsoleMethod, tag: string, args: unknown[]): void {
   if (!consoleOn) return
   try {
+    // eslint-disable-next-line no-console -- core logger transport; intentionally dispatches to console
     console[method](tag, ...args)
   } catch (err) {
     // SILENT-OK: a synchronous write failure must never reach the code that was
@@ -140,7 +141,9 @@ function renderField(key: string, value: unknown): string | null {
   else {
     try {
       out = JSON.stringify(value) ?? String(value)
-    } catch {
+    } catch (err) {
+      // SILENT-OK: circular/unserializable field falls back to String(value) inside the logger itself.
+      void err
       out = String(value)
     }
   }
@@ -172,7 +175,9 @@ function ambient(): Record<string, string> | undefined {
   if (!correlation) return undefined
   try {
     return correlation() ?? undefined
-  } catch {
+  } catch (err) {
+    // SILENT-OK: broken ambient correlation provider must never abort the log line it annotates.
+    void err
     return undefined
   }
 }

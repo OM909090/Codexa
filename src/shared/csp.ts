@@ -27,7 +27,8 @@ export const RENDERER_CSP_DIRECTIVES: readonly string[] = [
   "frame-src 'self' data: blob:",
   "object-src 'none'",
   "base-uri 'self'",
-  "form-action 'self'"
+  "form-action 'self'",
+  'upgrade-insecure-requests'
 ]
 
 export const RENDERER_CSP_POLICY: string = RENDERER_CSP_DIRECTIVES.join('; ')

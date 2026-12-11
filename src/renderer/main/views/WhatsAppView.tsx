@@ -56,6 +56,8 @@ import { pushToast } from '../components/Toast'
 import { fadeUp } from '../lib/motion'
 import { errorText } from '../lib/format'
 import { splitTextWithFileLinks } from '../lib/fileLinkParser'
+import { confirmDialog } from '../lib/confirmDialog'
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap'
 import './WhatsAppView.css'
 
 /** Render WhatsApp message text with clickable file-name links that open in Codexa's viewer. */
@@ -164,6 +166,10 @@ export function WhatsAppView() {
   // effect below, which runs when either panel is open.
   const [memoryOpen, setMemoryOpen] = useState(false)
   const memoryBtnRef = useRef<HTMLButtonElement | null>(null)
+  const learningDrawerRef = useRef<HTMLDivElement | null>(null)
+  const memoryDrawerRef = useRef<HTMLDivElement | null>(null)
+  useDialogFocusTrap(learningOpen, learningDrawerRef, () => setLearningOpen(false))
+  useDialogFocusTrap(memoryOpen, memoryDrawerRef, () => setMemoryOpen(false))
   // Chats (per-contact conversations) or Master (the control surface over every worker).
   const [mode, setMode] = useState<'chats' | 'master'>('chats')
   const masterTasks = useMemo(
@@ -407,9 +413,12 @@ export function WhatsAppView() {
     if (unlinking) return
     // Unlinking signs this computer out of WhatsApp and deletes the stored
     // session — getting it back means scanning a new QR on the phone.
-    const ok = window.confirm(
-      'Unlink WhatsApp? This signs Codexa out and deletes the saved session — you will need to scan a new QR code to link again.'
-    )
+    const ok = await confirmDialog({
+      title: 'Unlink WhatsApp?',
+      message: 'This signs Codexa out and deletes the saved session — you will need to scan a new QR code to link again.',
+      confirmLabel: 'Unlink',
+      danger: true
+    })
     if (!ok) return
     setUnlinking(true)
     try {
@@ -662,7 +671,13 @@ export function WhatsAppView() {
                   </Button>
                 </div>
                 {learningOpen && selectedContact && (
-                  <div className="cdx-wa__learning-drawer" role="dialog" aria-label="What Codexa has learned about this contact">
+                  <div
+                    ref={learningDrawerRef}
+                    className="cdx-wa__learning-drawer"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="What Codexa has learned about this contact"
+                  >
                     <div className="cdx-wa__learning-head">
                       <span className="cdx-wa__learning-title">What Codexa knows about {selectedContact.name}</span>
                       <button type="button" className="cdx-wa__learning-close" aria-label="Close" onClick={() => setLearningOpen(false)}>
@@ -780,18 +795,25 @@ export function WhatsAppView() {
                         className="cdx-wa__learning-forget"
                         disabled={forgetting}
                         onClick={() => {
-                          const answer = window.confirm(
-                            `Forget everything Codexa has learned about ${selectedContact.name}?\n\nClears this chat's scoped notes and the saved profile for this person. This is irreversible.`
-                          )
-                          if (!answer) return
-                          setForgetting(true)
-                          forgetContact(selectedContact.jid)
-                            .then(() => {
+                          void (async () => {
+                            const answer = await confirmDialog({
+                              title: `Forget ${selectedContact.name}?`,
+                              message: `Forget everything Codexa has learned about ${selectedContact.name}?\n\nClears this chat's scoped notes and the saved profile for this person. This is irreversible.`,
+                              confirmLabel: 'Forget everything',
+                              danger: true
+                            })
+                            if (!answer) return
+                            setForgetting(true)
+                            try {
+                              await forgetContact(selectedContact.jid)
                               setLearning(null)
                               pushToast(`Forgot everything about ${selectedContact.name}.`, 'success')
-                            })
-                            .catch((err) => pushToast(`Couldn't forget this contact: ${errorText(err, 'failed')}`, 'error'))
-                            .finally(() => setForgetting(false))
+                            } catch (err) {
+                              pushToast(`Couldn't forget this contact: ${errorText(err, 'failed')}`, 'error')
+                            } finally {
+                              setForgetting(false)
+                            }
+                          })()
                         }}
                       >
                         {forgetting ? 'Forgetting…' : 'Forget everything about this person'}
@@ -800,7 +822,13 @@ export function WhatsAppView() {
                   </div>
                 )}
                 {memoryOpen && selectedContact && (
-                  <div className="cdx-wa__memory-drawer" role="dialog" aria-label={`Memory for ${selectedContact.name}`}>
+                  <div
+                    ref={memoryDrawerRef}
+                    className="cdx-wa__memory-drawer"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={`Memory for ${selectedContact.name}`}
+                  >
                     <div className="cdx-wa__memory-head">
                       <span className="cdx-wa__memory-title">Memory · {selectedContact.name}</span>
                       <button

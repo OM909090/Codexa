@@ -141,31 +141,74 @@ function FileBody({
  */
 function PdfFrame({ file }: { file: OpenFile }) {
   const [url, setUrl] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
   useEffect(() => {
     const du = file.dataUrl
     if (!du) {
       setUrl(null)
+      setError(null)
       return
     }
-    const m = /^data:([^;,]+);base64,(.*)$/s.exec(du)
-    if (!m) {
-      setUrl(du) // already a blob:/http: URL — use as-is
-      return
-    }
+    let cancelled = false
     let obj: string | null = null
-    try {
-      const bytes = Uint8Array.from(atob(m[2] ?? ''), (c) => c.charCodeAt(0))
-      obj = URL.createObjectURL(new Blob([bytes], { type: m[1] || 'application/pdf' }))
-      setUrl(obj)
-    } catch {
-      setUrl(du)
+    setError(null)
+
+    const load = async (): Promise<void> => {
+      const m = /^data:([^;,]+);base64,(.*)$/s.exec(du)
+      if (m) {
+        const declaredMime = (m[1] ?? '').trim().toLowerCase()
+        if (declaredMime !== 'application/pdf') {
+          if (!cancelled) {
+            setUrl(null)
+            setError(`Blocked PDF preview with unexpected MIME type: ${declaredMime || 'unknown'}`)
+          }
+          return
+        }
+        // Decode asynchronously via fetch() on the data URL so multi-MB PDFs
+        // don't block the UI thread with synchronous atob/Uint8Array loops.
+        const resp = await fetch(du)
+        const buf = await resp.arrayBuffer()
+        if (cancelled) return
+        obj = URL.createObjectURL(new Blob([buf], { type: 'application/pdf' }))
+        setUrl(obj)
+        return
+      }
+      if (/^blob:/i.test(du)) {
+        const resp = await fetch(du)
+        const rawBlob = await resp.blob()
+        if (cancelled) return
+        if (rawBlob.type && rawBlob.type.toLowerCase() !== 'application/pdf') {
+          setUrl(null)
+          setError(`Blocked PDF preview with unexpected MIME type: ${rawBlob.type}`)
+          return
+        }
+        obj = URL.createObjectURL(new Blob([rawBlob], { type: 'application/pdf' }))
+        setUrl(obj)
+        return
+      }
+      if (!cancelled) {
+        setUrl(null)
+        setError('Unsupported PDF URL scheme.')
+      }
     }
+
+    void load().catch(() => {
+      if (!cancelled) {
+        setUrl(null)
+        setError(`Failed to decode PDF preview for ${file.name}.`)
+      }
+    })
+
     return () => {
+      cancelled = true
       if (obj) URL.revokeObjectURL(obj)
     }
-  }, [file.dataUrl])
+  }, [file.dataUrl, file.name])
+
+  if (error) return <pre className="cdx-fileview__text">{error}</pre>
   if (!url) return <pre className="cdx-fileview__text">Loading PDF…</pre>
-  return <iframe className="cdx-fileview__frame" src={url} title={file.name} />
+  return <iframe className="cdx-fileview__frame" src={url} sandbox="" title={file.name} />
 }
 
 /** Shown when a payload couldn't be inlined (e.g. too large) — text or a note. */
@@ -183,16 +226,27 @@ function wrapDocHtml(body: string): string {
 
 /** Rich code viewer for source files with line numbers and copy affordance. */
 function CodeBody({ file }: { file: OpenFile }) {
-  const [copied, setCopied] = useState(false)
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
   const code = file.text ?? ''
   const lines = useMemo(() => code.split('\n'), [code])
   const ext = file.name.includes('.') ? file.name.split('.').pop()?.toUpperCase() : 'CODE'
 
   const copyCode = () => {
-    void navigator.clipboard.writeText(code).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1800)
-    })
+    if (!navigator.clipboard?.writeText) {
+      setCopyState('failed')
+      setTimeout(() => setCopyState('idle'), 1800)
+      return
+    }
+    void navigator.clipboard
+      .writeText(code)
+      .then(() => {
+        setCopyState('copied')
+        setTimeout(() => setCopyState('idle'), 1800)
+      })
+      .catch(() => {
+        setCopyState('failed')
+        setTimeout(() => setCopyState('idle'), 1800)
+      })
   }
 
   return (
@@ -209,8 +263,8 @@ function CodeBody({ file }: { file: OpenFile }) {
           onClick={copyCode}
           title="Copy full code"
         >
-          {copied ? <Check size={12} /> : <Copy size={12} />}
-          <span>{copied ? 'Copied' : 'Copy'}</span>
+          {copyState === 'copied' ? <Check size={12} /> : <Copy size={12} />}
+          <span>{copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy'}</span>
         </button>
       </div>
       <div className="cdx-fileview__code-scroll">

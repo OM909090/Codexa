@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Check, X, FileText, AlertTriangle, ChevronDown, ChevronRight, RefreshCw, ListChecks } from 'lucide-react'
 import { codexa, hasBridge } from '../../lib/api'
+import { confirmDialog } from '../../lib/confirmDialog'
+import { errorText } from '../../lib/format'
 import { computeHunks } from '@shared/reviewHunks'
+import { swallow } from '@shared/swallow'
 import { pushToast } from '../../components/Toast'
 import './ChangeReview.css'
 export interface ReviewSummary {
@@ -42,10 +45,31 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
         ...prev,
         [absPath]: { before: res.before ?? '', after: res.after ?? '', rel: res.rel, rejected: new Set(res.review?.hunks?.filter((h) => h.status === 'rejected').map((h) => h.index) ?? []) }
       }))
-    } catch {
+    } catch (err) {
+      swallow(err, 'ui.review_file_load_failed', { generationId, absPath })
+      pushToast(`Could not load diff hunks: ${errorText(err, 'load failed')}`, 'error')
       setFileHunks((prev) => ({ ...prev, [absPath]: null }))
     }
   }, [])
+  const [gens, setGens] = useState<ReviewSummary[]>([])
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [busy, setBusy] = useState<Set<string>>(new Set())
+  const [loading, setLoading] = useState(false)
+
+  const refresh = useCallback(async () => {
+    if (!hasBridge) return
+    setLoading(true)
+    try {
+      const list = await codexa.listReviewGenerations('code')
+      setGens(list ?? [])
+    } catch (err) {
+      swallow(err, 'ui.review_list_failed')
+      setGens([])
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
   const rejectHunk = useCallback(async (generationId: string, absPath: string, hunkIndex: number) => {
     if (!hasBridge) return
     setBusy((prev) => new Set(prev).add(`${generationId}:${absPath}`))
@@ -63,6 +87,10 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
       })
       pushToast('Hunk reverted', 'info', 1500)
       onChange?.()
+    } catch (err) {
+      swallow(err, 'ui.review_hunk_reject_failed', { generationId, absPath, hunkIndex })
+      pushToast(`Failed to revert hunk: ${errorText(err, 'unknown error')}`, 'error')
+      await refresh()
     } finally {
       setBusy((prev) => {
         const next = new Set(prev)
@@ -70,28 +98,10 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
         return next
       })
     }
-  }, [onChange])
-  const [gens, setGens] = useState<ReviewSummary[]>([])
-  const [expanded, setExpanded] = useState<Set<string>>(new Set())
-  const [busy, setBusy] = useState<Set<string>>(new Set())
-  const [loading, setLoading] = useState(false)
-
-  const refresh = useCallback(async () => {
-    if (!hasBridge) return
-    setLoading(true)
-    try {
-      const list = await codexa.listReviewGenerations('code')
-      setGens(list ?? [])
-    } catch {
-      // Review is optional — a missing snapshot service must not break the UI.
-      setGens([])
-    } finally {
-      setLoading(false)
-    }
-  }, [])
+  }, [onChange, refresh])
 
   useEffect(() => {
-    void refresh()
+    void refresh().catch((err) => swallow(err, 'ui.review_refresh_failed'))
   }, [refresh])
 
   const pendingGens = useMemo(() => gens.filter((g) => g.status !== 'approved'), [gens])
@@ -131,6 +141,10 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
         pushToast(status === 'approved' ? 'Approved' : 'Rejected — restored to pre-change state', status === 'approved' ? 'success' : 'info', 2000)
         await refresh()
         onChange?.()
+      } catch (err) {
+        swallow(err, 'ui.review_decision_failed', { genId, absPath, status })
+        pushToast(`Review action failed: ${errorText(err, 'unknown error')}`, 'error')
+        await refresh()
       } finally {
         setBusy((prev) => {
           const next = new Set(prev)
@@ -144,24 +158,40 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
 
   const approveAll = useCallback(
     async (gen: ReviewSummary) => {
-      for (const f of gen.files) {
-        if (f.status === 'pending') await codexa.setReviewFile(gen.generationId, f.absPath, { status: 'approved' })
+      try {
+        for (const f of gen.files) {
+          if (f.status === 'pending') await codexa.setReviewFile(gen.generationId, f.absPath, { status: 'approved' })
+        }
+        pushToast('All changes approved', 'success', 2000)
+        await refresh()
+        onChange?.()
+      } catch (err) {
+        swallow(err, 'ui.review_approve_all_failed', { generationId: gen.generationId })
+        pushToast(`Failed to approve all changes: ${errorText(err, 'unknown error')}`, 'error')
+        await refresh()
       }
-      pushToast('All changes approved', 'success', 2000)
-      await refresh()
-      onChange?.()
     },
     [refresh, onChange]
   )
 
   const rejectAll = useCallback(
     async (gen: ReviewSummary) => {
-      if (!window.confirm(`Reject all ${gen.files.length} changed file${gen.files.length === 1 ? '' : 's'} in this generation? Each file is restored to its pre-change state; conflicts abort individually.`)) return
-      for (const f of gen.files) {
-        if (f.status !== 'rejected') await setDecision(gen.generationId, f.absPath, 'rejected')
+      const confirmed = await confirmDialog(
+        `Reject all ${gen.files.length} changed file${gen.files.length === 1 ? '' : 's'} in this generation? Each file is restored to its pre-change state; conflicts abort individually.`,
+        { title: 'Reject all changes?', confirmLabel: 'Reject all' }
+      )
+      if (!confirmed) return
+      try {
+        for (const f of gen.files) {
+          if (f.status !== 'rejected') await setDecision(gen.generationId, f.absPath, 'rejected')
+        }
+        await refresh()
+        onChange?.()
+      } catch (err) {
+        swallow(err, 'ui.review_reject_all_failed', { generationId: gen.generationId })
+        pushToast(`Failed to reject all changes: ${errorText(err, 'unknown error')}`, 'error')
+        await refresh()
       }
-      await refresh()
-      onChange?.()
     },
     [setDecision, refresh, onChange]
   )
@@ -175,7 +205,7 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
         <span className="cdx-review__summary">
           {pendingGens.length} generation{pendingGens.length === 1 ? '' : 's'} awaiting review · {approvedCount} approved
         </span>
-        <button type="button" className="cdx-review__refresh" onClick={() => void refresh()} aria-label="Refresh" title="Refresh">
+        <button type="button" className="cdx-review__refresh" onClick={() => { void refresh().catch((err) => swallow(err, 'ui.review_refresh_failed')) }} aria-label="Refresh" title="Refresh">
           <RefreshCw size={12} className={loading ? 'cdx-spin' : ''} />
         </button>
       </div>
@@ -200,8 +230,8 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
               </button>
               <div className="cdx-review__gen-actions">
                 {gen.incomplete && <span className="cdx-review__incomplete"><AlertTriangle size={11} /> Partial snapshot</span>}
-                <button type="button" className="cdx-review__btn" onClick={() => void approveAll(gen)}>Approve all</button>
-                <button type="button" className="cdx-review__btn cdx-review__btn--danger" onClick={() => void rejectAll(gen)}>Reject all</button>
+                <button type="button" className="cdx-review__btn" onClick={() => { void approveAll(gen).catch((err) => swallow(err, 'ui.review_approve_all_failed')) }}>Approve all</button>
+                <button type="button" className="cdx-review__btn cdx-review__btn--danger" onClick={() => { void rejectAll(gen).catch((err) => swallow(err, 'ui.review_reject_all_failed')) }}>Reject all</button>
               </div>
             </div>
             {open && (
@@ -217,7 +247,7 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
                       <button
                         type="button"
                         className="cdx-review__hunktoggle"
-                        onClick={() => void toggleFileHunks(gen.generationId, f.absPath)}
+                        onClick={() => { void toggleFileHunks(gen.generationId, f.absPath).catch((err) => swallow(err, 'ui.review_hunks_toggle_failed')) }}
                         aria-expanded={hunkOpen}
                         aria-label={`Toggle hunks for ${f.rel}`}
                         title="Show per-hunk approve/reject"
@@ -231,7 +261,7 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
                         type="button"
                         className="cdx-review__file-btn"
                         disabled={busy.has(key)}
-                        onClick={() => void setDecision(gen.generationId, f.absPath, 'approved')}
+                        onClick={() => { void setDecision(gen.generationId, f.absPath, 'approved').catch((err) => swallow(err, 'ui.review_approve_failed')) }}
                         aria-label={`Approve ${f.rel}`}
                         title="Keep this change"
                       >
@@ -241,7 +271,7 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
                         type="button"
                         className="cdx-review__file-btn cdx-review__file-btn--danger"
                         disabled={busy.has(key)}
-                        onClick={() => void setDecision(gen.generationId, f.absPath, 'rejected')}
+                        onClick={() => { void setDecision(gen.generationId, f.absPath, 'rejected').catch((err) => swallow(err, 'ui.review_reject_failed')) }}
                         aria-label={`Reject ${f.rel}`}
                         title="Restore to pre-change state"
                       >
@@ -263,7 +293,7 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
                                       type="button"
                                       className="cdx-review__file-btn cdx-review__file-btn--danger"
                                       disabled={rejected || busy.has(`${gen.generationId}:${f.absPath}`)}
-                                      onClick={() => void rejectHunk(gen.generationId, f.absPath, h.index)}
+                                      onClick={() => { void rejectHunk(gen.generationId, f.absPath, h.index).catch((err) => swallow(err, 'ui.review_hunk_reject_failed')) }}
                                       aria-label={`Revert hunk ${h.index + 1}`}
                                       title={rejected ? 'Already reverted' : 'Revert this hunk (restore pre-change lines)'}
                                     >
@@ -271,8 +301,8 @@ export function ChangeReview({ onChange }: { onChange?: () => void }) {
                                     </button>
                                   </div>
                                   <pre className="cdx-review__hunk-body">
-                                    {h.lines.map((l, i) => (
-                                      <span key={i} className={`cdx-review__hunk-line cdx-review__hunk-line--${l.marker === '+' ? 'add' : l.marker === '-' ? 'del' : 'ctx'}`}>
+                                    {h.lines.map((l, lineIdx) => (
+                                      <span key={`${h.index}:${l.marker}:${lineIdx}:${l.text.slice(0, 20)}`} className={`cdx-review__hunk-line cdx-review__hunk-line--${l.marker === '+' ? 'add' : l.marker === '-' ? 'del' : 'ctx'}`}>
                                         <span className="cdx-review__hunk-marker">{l.marker}</span>{l.text}
                                       </span>
                                     ))}

@@ -1,8 +1,12 @@
 import { useEffect, useState } from 'react'
 import { GitFork } from 'lucide-react'
 import type { GitChangedFile, GitComparison, GitDiffSides, GitGraphCommit, GitOpResult, GitOperation, GitStashDetails } from '@shared/gitTypes'
+import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../../lib/api'
+import { confirmDialog } from '../../lib/confirmDialog'
+import { errorText } from '../../lib/format'
 import { Button } from '../../components/Button'
+import { pushToast } from '../../components/Toast'
 import { DiffPane } from '../code/DiffPane'
 import { nextDiffId } from '../code/helpers'
 import type { GitRepoView } from '../../hooks/useGitRepo'
@@ -58,11 +62,23 @@ function useOps(view: GitRepoView, reload: () => void): { busy: boolean; run: (o
       const res = await view.act(op)
       reload()
       return res
+    } catch (err) {
+      swallow(err, 'ui.git_side_op_failed', { op: op.op })
+      const msg = errorText(err, 'Git operation failed')
+      pushToast(`Git operation failed: ${msg}`, 'error')
+      return { ok: false, message: msg }
     } finally {
       setBusy(false)
     }
   }
   return { busy, run }
+}
+
+function fireGit(p: Promise<unknown>, label: string): void {
+  void p.catch((err) => {
+    swallow(err, 'ui.git_side_action_failed', { label })
+    pushToast(`${label} failed: ${errorText(err, 'unknown error')}`, 'error')
+  })
 }
 
 function samePath(a: string, b: string): boolean {
@@ -89,7 +105,8 @@ function StashFiles({ root, index }: { root: string; index: number }) {
       .then((d) => {
         if (alive) setSt({ index, data: d })
       })
-      .catch(() => {
+      .catch((err) => {
+        swallow(err, 'ui.git_stash_details_failed', { root, index })
         if (alive) setSt({ index, data: null })
       })
     return () => {
@@ -146,7 +163,11 @@ export function StashesPanel({ view }: GitPanelProps) {
   const drop = async (index: number): Promise<void> => {
     let res = await run({ op: 'stash-drop', index })
     if (!res.ok && res.code === 'needs_confirmation') {
-      if (!window.confirm(`${res.message}\n\nDrop stash@{${index}}?`)) return
+      const confirmed = await confirmDialog(`${res.message}\n\nDrop stash@{${index}}?`, {
+        title: 'Drop stash?',
+        confirmLabel: 'Drop stash'
+      })
+      if (!confirmed) return
       res = await run({ op: 'stash-drop', index, confirmed: true })
     }
     if (res.ok) setOpen(null)
@@ -183,7 +204,7 @@ export function StashesPanel({ view }: GitPanelProps) {
           variant="solid"
           disabled={busy || !dirty}
           title={dirty ? 'Set the changes aside and leave a clean tree' : 'There are no changes to stash'}
-          onClick={() => void stash()}
+          onClick={() => fireGit(stash(), 'Stash changes')}
         >
           Stash changes
         </Button>
@@ -217,7 +238,7 @@ export function StashesPanel({ view }: GitPanelProps) {
                   <>
                     <StashFiles root={root} index={s.index} />
                     <div className="cdx-git__row-actions cdx-git__row-actions--open">
-                      <Button size="xs" variant="outline" disabled={busy} onClick={() => void run({ op: 'stash-apply', index: s.index })}>
+                      <Button size="xs" variant="outline" disabled={busy} onClick={() => fireGit(run({ op: 'stash-apply', index: s.index }), 'Apply stash')}>
                         Apply
                       </Button>
                       <Button
@@ -225,14 +246,14 @@ export function StashesPanel({ view }: GitPanelProps) {
                         variant="outline"
                         disabled={busy}
                         title="Apply and remove the stash"
-                        onClick={() => void run({ op: 'stash-apply', index: s.index, pop: true })}
+                        onClick={() => fireGit(run({ op: 'stash-apply', index: s.index, pop: true }), 'Pop stash')}
                       >
                         Pop
                       </Button>
                       <Button size="xs" variant="outline" disabled={busy} onClick={() => setBranchFor({ index: s.index, value: '' })}>
                         Branch from stash…
                       </Button>
-                      <Button size="xs" variant="ghost" disabled={busy} onClick={() => void drop(s.index)}>
+                      <Button size="xs" variant="ghost" disabled={busy} onClick={() => fireGit(drop(s.index), 'Drop stash')}>
                         Drop…
                       </Button>
                     </div>
@@ -241,7 +262,7 @@ export function StashesPanel({ view }: GitPanelProps) {
                         className="cdx-git__form"
                         onSubmit={(e) => {
                           e.preventDefault()
-                          void branchFromStash()
+                          fireGit(branchFromStash(), 'Branch from stash')
                         }}
                       >
                         <input
@@ -300,7 +321,11 @@ export function RemotesPanel({ view }: GitPanelProps) {
   const remove = async (name: string): Promise<void> => {
     let res = await run({ op: 'remote-remove', name })
     if (!res.ok && res.code === 'needs_confirmation') {
-      if (!window.confirm(`${res.message}\n\nRemove the remote ${name}?`)) return
+      const confirmed = await confirmDialog(`${res.message}\n\nRemove the remote ${name}?`, {
+        title: 'Remove remote?',
+        confirmLabel: 'Remove remote'
+      })
+      if (!confirmed) return
       res = await run({ op: 'remote-remove', name, confirmed: true })
     }
     if (res.ok) setOpen(null)
@@ -323,7 +348,7 @@ export function RemotesPanel({ view }: GitPanelProps) {
         className="cdx-git__form"
         onSubmit={(e) => {
           e.preventDefault()
-          void add()
+          fireGit(add(), 'Add remote')
         }}
       >
         <input
@@ -350,7 +375,7 @@ export function RemotesPanel({ view }: GitPanelProps) {
           className="cdx-git__form"
           onSubmit={(e) => {
             e.preventDefault()
-            void applyEdit()
+            fireGit(applyEdit(), 'Update remote')
           }}
         >
           <span className="cdx-git__stat">{editing.kind === 'rename' ? `Rename ${editing.name}` : `URL of ${editing.name}`}</span>
@@ -386,7 +411,7 @@ export function RemotesPanel({ view }: GitPanelProps) {
                 </div>
                 {isOpen && (
                   <div className="cdx-git__row-actions cdx-git__row-actions--open">
-                    <Button size="xs" variant="outline" disabled={busy} onClick={() => void run({ op: 'fetch', remote: r.name, prune: true })}>
+                    <Button size="xs" variant="outline" disabled={busy} onClick={() => fireGit(run({ op: 'fetch', remote: r.name, prune: true }), 'Fetch remote')}>
                       Fetch
                     </Button>
                     <Button size="xs" variant="outline" disabled={busy} onClick={() => setEditing({ kind: 'rename', name: r.name, value: r.name })}>
@@ -395,7 +420,7 @@ export function RemotesPanel({ view }: GitPanelProps) {
                     <Button size="xs" variant="outline" disabled={busy} onClick={() => setEditing({ kind: 'url', name: r.name, value: r.url })}>
                       Change URL…
                     </Button>
-                    <Button size="xs" variant="ghost" disabled={busy} onClick={() => void remove(r.name)}>
+                    <Button size="xs" variant="ghost" disabled={busy} onClick={() => fireGit(remove(r.name), 'Remove remote')}>
                       Remove…
                     </Button>
                   </div>
@@ -459,10 +484,18 @@ export function WorktreesPanel({ view, onOpenProject }: WorktreesPanelProps) {
   const remove = async (path: string): Promise<void> => {
     let res = await run({ op: 'worktree-remove', path })
     if (!res.ok && res.code === 'needs_confirmation') {
-      if (!window.confirm(`${res.message}\n\nRemove ${path}?`)) return
+      const confirmed = await confirmDialog(`${res.message}\n\nRemove ${path}?`, {
+        title: 'Remove worktree?',
+        confirmLabel: 'Remove'
+      })
+      if (!confirmed) return
       res = await run({ op: 'worktree-remove', path, confirmed: true })
       if (!res.ok && /modified|untracked|local changes/i.test(`${res.message} ${res.detail ?? ''}`)) {
-        if (!window.confirm(`${path} has uncommitted changes.\n\nRemove it anyway? Those changes are lost.`)) return
+        const forceConfirmed = await confirmDialog(
+          `${path} has uncommitted changes.\n\nRemove it anyway? Those changes are lost.`,
+          { title: 'Force-remove dirty worktree?', confirmLabel: 'Force remove' }
+        )
+        if (!forceConfirmed) return
         res = await run({ op: 'worktree-remove', path, force: true, confirmed: true })
       }
     }
@@ -478,7 +511,7 @@ export function WorktreesPanel({ view, onOpenProject }: WorktreesPanelProps) {
           variant="ghost"
           disabled={busy}
           title="Forget worktrees whose folder no longer exists"
-          onClick={() => void run({ op: 'worktree-prune' })}
+          onClick={() => fireGit(run({ op: 'worktree-prune' }), 'Prune worktrees')}
         >
           Prune
         </Button>
@@ -488,7 +521,7 @@ export function WorktreesPanel({ view, onOpenProject }: WorktreesPanelProps) {
         className="cdx-git__form"
         onSubmit={(e) => {
           e.preventDefault()
-          void create()
+          fireGit(create(), 'Create worktree')
         }}
       >
         {existing ? (
@@ -567,7 +600,7 @@ export function WorktreesPanel({ view, onOpenProject }: WorktreesPanelProps) {
                       </Button>
                     )}
                     {!isMain && !w.current && (
-                      <Button size="xs" variant="ghost" disabled={busy} onClick={() => void remove(w.path)}>
+                      <Button size="xs" variant="ghost" disabled={busy} onClick={() => fireGit(remove(w.path), 'Remove worktree')}>
                         Remove…
                       </Button>
                     )}
@@ -630,7 +663,8 @@ function RefFileDiff({
       .then((s) => {
         if (alive) setSides(s)
       })
-      .catch(() => {
+      .catch((err) => {
+        swallow(err, 'ui.git_ref_diff_failed', { root, from, to, path: file.path })
         if (alive) setSides(null)
       })
     return () => {
@@ -679,7 +713,8 @@ export function ComparePanel({ view }: GitPanelProps) {
       .then((d) => {
         if (alive) setCmp({ key, data: d })
       })
-      .catch(() => {
+      .catch((err) => {
+        swallow(err, 'ui.git_compare_refs_failed', { root, from, to })
         if (alive) setCmp({ key, data: null })
       })
     return () => {

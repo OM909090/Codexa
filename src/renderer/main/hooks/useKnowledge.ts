@@ -35,19 +35,24 @@ export function useKnowledge(filter: KgFilter) {
   // for a filter the user had already moved off. It also set state after unmount.
   const epoch = useRef(0)
 
+  const invalidate = useCallback(() => {
+    epoch.current += 1
+  }, [])
+
   const load = useCallback(() => {
     if (!hasBridge) {
       setState((s) => ({ ...s, loading: false }))
       return
     }
-    const mine = epoch.current
+    const mine = ++epoch.current
     void codexa
       .getKnowledgeGraph(filterRef.current)
       .then(({ graph, stats }) => {
         if (mine !== epoch.current) return
         setState((s) => ({ ...s, graph, stats, loading: false }))
       })
-      .catch(() => {
+      .catch((err) => {
+        swallow(err, 'ui.knowledge_graph_failed', {}, 'warn')
         if (mine !== epoch.current) return
         setState((s) => ({ ...s, loading: false }))
       })
@@ -55,14 +60,11 @@ export function useKnowledge(filter: KgFilter) {
 
   useEffect(() => {
     // Invalidate anything still in flight for the PREVIOUS filter.
-    epoch.current++
+    invalidate()
     setState((s) => ({ ...s, loading: true }))
     load()
-    return () => {
-      epoch.current++
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterKey])
+    return invalidate
+  }, [filterKey, invalidate, load])
 
   // Live refresh on graph changes (debounced).
   useEffect(() => {

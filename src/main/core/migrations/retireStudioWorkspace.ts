@@ -31,17 +31,30 @@ export interface MigrationDb {
   prepare(sql: string): { run(): { changes: number | bigint } }
 }
 
+const SAFE_SQL_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
+
+function assertSafeIdent(ident: string, kind: 'table' | 'column'): string {
+  if (!SAFE_SQL_IDENT_RE.test(ident)) {
+    throw new Error(`retireStudioWorkspace: unsafe SQL ${kind} identifier "${ident}"`)
+  }
+  return ident
+}
+
 /** `studio` → `assistant`, and `studio#<rest>` → `assistant#<rest>`. */
 function scopeRewrite(table: string, column: string): string {
+  const t = assertSafeIdent(table, 'table')
+  const c = assertSafeIdent(column, 'column')
   // substr() is 1-based: position 7 is the character after `studio`.
   return (
-    `UPDATE OR IGNORE ${table} SET ${column} = 'assistant' || substr(${column}, 7) ` +
-    `WHERE ${column} = 'studio' OR ${column} LIKE 'studio#%'`
+    `UPDATE OR IGNORE ${t} SET ${c} = 'assistant' || substr(${c}, 7) ` +
+    `WHERE ${c} = 'studio' OR ${c} LIKE 'studio#%'`
   )
 }
 
 function workspaceRewrite(table: string, column: string): string {
-  return `UPDATE OR IGNORE ${table} SET ${column} = 'assistant' WHERE ${column} = 'studio'`
+  const t = assertSafeIdent(table, 'table')
+  const c = assertSafeIdent(column, 'column')
+  return `UPDATE OR IGNORE ${t} SET ${c} = 'assistant' WHERE ${c} = 'studio'`
 }
 
 /** Every relabel, in order. Exported for tests. */
@@ -64,10 +77,54 @@ export const STUDIO_RETIREMENT_STATEMENTS: readonly string[] = [
 ]
 
 /**
+ * Tables whose primary/unique scope key can collide with an existing
+ * `assistant` row during `UPDATE OR IGNORE`. When explicit deduplication is
+ * requested, any remaining legacy `studio` row whose target `assistant` key
+ * already exists is removed after merging/keeping the live `assistant` row.
+ */
+const CONFLICT_DEDUP_TARGETS: ReadonlyArray<{ table: string; column: string }> = [
+  { table: 'conversation_sessions', column: 'conversation_key' },
+  { table: 'working_memory', column: 'scope' },
+  { table: 'working_notes', column: 'scope' },
+  { table: 'kg_extract_state', column: 'scope' }
+]
+
+/**
+ * Deduplicate leftover `studio` rows whose relabelled `assistant` key already
+ * exists in the table. Keeps the existing `assistant` row and deletes only
+ * colliding legacy `studio` duplicates (never removes non-colliding rows).
+ */
+export function mergeStudioConflicts(
+  db: MigrationDb,
+  onSkip?: (sql: string, err: unknown) => void
+): number {
+  let removed = 0
+  for (const { table, column } of CONFLICT_DEDUP_TARGETS) {
+    const t = assertSafeIdent(table, 'table')
+    const c = assertSafeIdent(column, 'column')
+    const sql =
+      `DELETE FROM ${t} WHERE (${c} = 'studio' OR ${c} LIKE 'studio#%') ` +
+      `AND EXISTS (SELECT 1 FROM ${t} AS existing WHERE existing.${c} = 'assistant' || substr(${t}.${c}, 7))`
+    try {
+      removed += Number(db.prepare(sql).run().changes)
+    } catch (err) {
+      onSkip?.(sql, err)
+    }
+  }
+  return removed
+}
+
+/**
  * Run the relabel. Returns how many rows changed. `onSkip` receives each
  * statement that could not run, for example because its table does not exist.
+ * Pass `{ deduplicateConflicts: true }` to remove colliding legacy `studio`
+ * rows whose target `assistant` key already exists.
  */
-export function retireStudioWorkspace(db: MigrationDb, onSkip?: (sql: string, err: unknown) => void): number {
+export function retireStudioWorkspace(
+  db: MigrationDb,
+  onSkip?: (sql: string, err: unknown) => void,
+  opts?: { deduplicateConflicts?: boolean }
+): number {
   let changed = 0
   for (const sql of STUDIO_RETIREMENT_STATEMENTS) {
     try {
@@ -75,6 +132,9 @@ export function retireStudioWorkspace(db: MigrationDb, onSkip?: (sql: string, er
     } catch (err) {
       onSkip?.(sql, err)
     }
+  }
+  if (opts?.deduplicateConflicts) {
+    changed += mergeStudioConflicts(db, onSkip)
   }
   return changed
 }

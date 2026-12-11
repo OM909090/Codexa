@@ -40,7 +40,8 @@ function classifyMediaSource(source: string, platform: 'wa' | 'tg'): { kind: 're
   if (/^file:\/\//i.test(s)) {
     try {
       return { kind: 'local', path: new URL(s).pathname }
-    } catch {
+    } catch (err) {
+      swallow(err, 'messaging.file_url_parse_failed', { source: s }, 'debug')
       return { kind: 'local', path: s.replace(/^file:\/\//i, '') }
     }
   }
@@ -173,7 +174,11 @@ export async function resolveWaRecipient(rawTo: string, wa: WhatsAppMediaSender)
   // Already a JID (…@s.whatsapp.net) → use directly.
   if (to.includes('@')) return { jid: to }
   const hits = wa.findContacts(to)
-  if (hits.length === 1) return { jid: hits[0]!.jid, label: hits[0]!.name }
+  const firstHit = hits[0]
+  if (hits.length === 1 && firstHit) {
+    if (!firstHit.jid) return { error: `Contact "${firstHit.name || to}" has no valid WhatsApp JID.` }
+    return { jid: firstHit.jid, label: firstHit.name }
+  }
   if (hits.length > 1) {
     const list = hits.slice(0, 8).map((h) => `${h.name} — ${h.jid}`).join('\n')
     return { error: `"${to}" matches multiple contacts — pass the exact JID of the one you mean:\n${list}` }
@@ -394,8 +399,10 @@ export function createMessagingTools(
       let who = rawTo
       if (!rawTo.includes('@')) {
         const recipient = await resolveWaRecipient(rawTo, wa)
-        if (recipient.error) return { text: recipient.error, isError: true }
-        jid = recipient.jid!
+        if (recipient.error || !recipient.jid) {
+          return { text: recipient.error ?? `Could not resolve WhatsApp recipient "${rawTo}".`, isError: true }
+        }
+        jid = recipient.jid
         who = recipient.label ?? jid
       }
       const scopeError = workerChatError(input, jid)
@@ -467,12 +474,13 @@ export function createMessagingTools(
         if (guard.resolvedPath && lookupAssetHash) {
           try {
             expectedHash = await lookupAssetHash(sentSource)
-          } catch {
+          } catch (err) {
             // A lookup failure must not block every send: the hash check is
             // skipped and the other checks (existence / scope / type / size)
             // still run. Best-effort by design — the lookup is wired to the
             // ingestion store by storage_ref (see the parameter docs above),
             // but a transient store failure degrades to "no registered hash".
+            swallow(err, 'messaging.lookup_asset_hash_failed', { source: sentSource }, 'debug')
             expectedHash = undefined
           }
         }
@@ -643,8 +651,10 @@ export function createMessagingTools(
       const message = String(input.message ?? '').trim()
       if (!message) return { text: 'Provide a `message` to send.', isError: true }
       const recipient = await resolveWaRecipient(pick(input.to, input.__conversationId), wa)
-      if (recipient.error) return { text: recipient.error, isError: true }
-      const jid = recipient.jid!
+      if (recipient.error || !recipient.jid) {
+        return { text: recipient.error ?? 'Could not resolve WhatsApp recipient.', isError: true }
+      }
+      const jid = recipient.jid
       const who = recipient.label ?? jid
       const scopeError = workerChatError(input, jid)
       if (scopeError) return { text: scopeError, isError: true }
@@ -1088,7 +1098,7 @@ function resolveSourcePath(
       void err
     }
   }
-  return candidates[0]!
+  return candidates[0] ?? raw
 }
 
 function opt(v: unknown): string | undefined {
@@ -1142,7 +1152,8 @@ async function buildPreview(type: MediaType, source: string): Promise<string | n
     if (!st.isFile() || st.size === 0 || st.size > PREVIEW_MAX_BYTES) return null
     const bytes = await readFile(p)
     return `data:${mime};base64,${bytes.toString('base64')}`
-  } catch {
+  } catch (err) {
+    swallow(err, 'messaging.build_preview_failed', { type }, 'debug')
     return null
   }
 }
@@ -1160,7 +1171,8 @@ function sentDescriptor(source: string): string {
     ? (() => {
         try {
           return new URL(s).pathname
-        } catch {
+        } catch (err) {
+          swallow(err, 'messaging.descriptor_url_parse_failed', { source: s }, 'debug')
           return s
         }
       })()

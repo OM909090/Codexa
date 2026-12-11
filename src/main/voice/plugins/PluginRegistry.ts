@@ -330,12 +330,55 @@ export class PluginRegistry {
     }
     try {
       const out = await exec(py, ['-c', ENGINE_PROBE_SCRIPT], 15_000)
-      const parsed = JSON.parse(out.trim()) as EngineProbe
-      this.probeCache = { engines: parsed.engines ?? EMPTY_PROBE.engines, kokoroLangs: parsed.kokoroLangs ?? {} }
+      const parsed = parseEngineProbeOutput(out)
+      if (!parsed) {
+        log.warn('engine probe produced no valid JSON payload:', out.trim().slice(0, 200))
+        this.probeCache = EMPTY_PROBE
+      } else {
+        this.probeCache = parsed
+      }
     } catch (err) {
       log.warn('engine probe failed:', (err as Error).message)
       this.probeCache = EMPTY_PROBE
     }
     return this.probeCache ?? EMPTY_PROBE
   }
+}
+
+/**
+ * Extract the last valid {@link EngineProbe} JSON line from subprocess stdout,
+ * ignoring any preceding Python deprecation warnings or library banners.
+ */
+export function parseEngineProbeOutput(raw: string): EngineProbe | null {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]
+    if (!line || !line.startsWith('{')) continue
+    try {
+      const parsed: unknown = JSON.parse(line)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      const rec = parsed as Record<string, unknown>
+      if (!rec.engines || typeof rec.engines !== 'object' || Array.isArray(rec.engines)) continue
+      const engines = rec.engines as Partial<EngineProbe['engines']>
+      const kokoroLangs =
+        rec.kokoroLangs && typeof rec.kokoroLangs === 'object' && !Array.isArray(rec.kokoroLangs)
+          ? (rec.kokoroLangs as Record<string, boolean>)
+          : {}
+      return {
+        engines: {
+          kokoro: Boolean(engines.kokoro),
+          kittentts: Boolean(engines.kittentts),
+          piper: Boolean(engines.piper)
+        },
+        kokoroLangs
+      }
+    } catch (err) {
+      // Continue scanning upward in case trailing non-JSON output appeared after JSON.
+      log.debug('skipping non-JSON engine probe line:', (err as Error).message)
+    }
+  }
+  return null
 }

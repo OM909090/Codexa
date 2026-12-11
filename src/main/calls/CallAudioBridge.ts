@@ -247,7 +247,7 @@ export function splitInto(buf: Buffer, size: number): Buffer[] {
  * Small helper the gateway uses to write a binary frame without letting a dead
  * socket throw into the caller.
  */
-export function safeSend(send: (data: Buffer) => void, frame: Buffer): boolean {
+export function safeSend<T = Buffer>(send: (data: T) => void, frame: T): boolean {
   try {
     send(frame)
     return true

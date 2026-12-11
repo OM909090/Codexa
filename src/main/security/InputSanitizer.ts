@@ -98,6 +98,9 @@ export class InputSanitizer {
         // guarding with it would intermittently miss leading control chars.)
         return this.stripControlChars(s)
       }
+      if (typeof value === 'bigint') {
+        return value.toString()
+      }
       return value
     }
 

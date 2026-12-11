@@ -9,6 +9,7 @@
  * Each domain agent: implement your interface, register your class under its
  * key in the composition root, and depend only on other domains' interfaces.
  */
+import type { ToolExecutionContext } from './agent/toolDispatchHelpers'
 import {
   ActivitySnapshot,
   AgentEvent,
@@ -487,6 +488,23 @@ export interface ProviderCallOptions {
    * historical prune (every other workspace, and wa-master).
    */
   keepAllImages?: boolean
+  /**
+   * Explicit per-call output token ceiling (overrides settings.provider.maxTokens).
+   * Used by compaction and subagents so they can request the model's full output
+   * capacity instead of inheriting a small default cap.
+   */
+  maxTokens?: number
+  /**
+   * Request the model's full resolved maxOutputTokens ceiling on this call
+   * (clamped safely to remaining window room). Used for compaction summaries
+   * and subagent/team final handbacks so detailed output is never truncated.
+   */
+  requestMaxOutput?: boolean
+  /**
+   * Optional stable routing key for provider-side prompt cache affinity
+   * (e.g. OpenAI `prompt_cache_key`, derived from workspace/session scope).
+   */
+  cacheKey?: string
 }
 
 export interface IProviderService {
@@ -495,6 +513,8 @@ export interface IProviderService {
   modelVision(): 'yes' | 'no' | 'unknown'
   /** Context capacity for the active or specified model. */
   contextWindowFor(model?: string): number
+  /** Maximum single-response output tokens for the active or specified model. */
+  maxOutputTokensFor?(model?: string): number
   /**
    * Ensure the model registry is warm for `model` (default: the active one) so the
    * SYNCHRONOUS capability getters — {@link contextWindowFor}, {@link modelVision}
@@ -610,7 +630,12 @@ export interface IToolRegistry {
    *  servers whose tools load BY DOMAIN (explicit `mcp:<server>` selectors only);
    *  omitted ⇒ legacy blanket `mcp` behavior. */
   listFor(workspace: WorkspaceId, activeGroups?: ReadonlySet<string>, partitioned?: ReadonlySet<string>, ownerPrivileged?: boolean): unknown[]
-  execute(name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult>
+  execute(
+    name: string,
+    input: Record<string, unknown>,
+    signal: AbortSignal,
+    ctx?: ToolExecutionContext
+  ): Promise<ToolResult>
   has(name: string): boolean
   /** Resolve a possibly-mangled tool name (e.g. a model that wrote
    *  `mcp_x_y` for the registered `mcp__x__y`) to the exact registered name,
@@ -695,6 +720,12 @@ export interface RunOptions {
    * Never auto-enabled by the agent or by keyword matching.
    */
   codeMode?: boolean
+  /**
+   * Request the model's full maximum output token ceiling on steps of this run.
+   * Enabled by TeamService for subagent/team runs so subagents return complete,
+   * detailed findings without hitting a low default output cap.
+   */
+  requestMaxOutput?: boolean
 }
 
 /** Which live-runtime role a run plays. */

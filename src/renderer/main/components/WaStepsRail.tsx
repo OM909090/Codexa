@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ListTree, X } from 'lucide-react'
 import type { TimelineItem, TimelineTask } from '../hooks/useAgentStream'
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap'
 
 /**
  * The "Steps rail": the owner-only, desktop-only list of the internal tool-call
@@ -88,7 +89,7 @@ export function buildStepsModel(task: TimelineTask | undefined, limit = MAX_STEP
   if (!task) return { items: [], total: 0, omitted: 0 }
   const tools = task.items.filter((it): it is Tool => it.kind === 'tool')
   const items: WaStepsRailItem[] = tools.map((t, index) => {
-    const { verb, target } = describe(t.name, (t.input ?? {}) as Record<string, unknown>)
+    const { verb, target } = describe(t.name, t.input ?? {})
     return {
       index: index + 1,
       kind: 'tool',
@@ -110,21 +111,17 @@ export function WaStepsRail({ task }: { task: TimelineTask | undefined }) {
   const [open, setOpen] = useState(false)
   const popoverRef = useRef<HTMLDivElement>(null)
   const chipRef = useRef<HTMLButtonElement>(null)
+  useDialogFocusTrap(open, popoverRef, () => setOpen(false))
   useEffect(() => {
     if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
     const onPointer = (e: PointerEvent) => {
       const t = e.target as Node | null
       if (!t) return
       if (popoverRef.current?.contains(t) || chipRef.current?.contains(t)) return
       setOpen(false)
     }
-    window.addEventListener('keydown', onKey)
     window.addEventListener('pointerdown', onPointer, true)
     return () => {
-      window.removeEventListener('keydown', onKey)
       window.removeEventListener('pointerdown', onPointer, true)
     }
   }, [open])
@@ -151,7 +148,7 @@ export function WaStepsRail({ task }: { task: TimelineTask | undefined }) {
         </span>
       </button>
       {open && (
-        <div ref={popoverRef} className="cdx-wa-steps__popover" role="dialog" aria-label="Internal steps for this turn">
+        <div ref={popoverRef} tabIndex={-1} className="cdx-wa-steps__popover" role="dialog" aria-modal="true" aria-label="Internal steps for this turn">
           <div className="cdx-wa-steps__head">
             <span className="cdx-wa-steps__title">Steps · {model.total}</span>
             <button type="button" className="cdx-wa-steps__close" onClick={() => setOpen(false)} aria-label="Close">

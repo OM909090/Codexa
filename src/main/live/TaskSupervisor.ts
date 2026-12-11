@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs'
+import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { AgentEvent, ChatMessage, WorkspaceId } from '@shared/types'
@@ -144,6 +144,7 @@ interface PendingQuestion {
   taskId: string
   questionId: string
   resolve: (answer: string, by: AnswerSource) => void
+  cancel: (reason: string) => void
 }
 
 export type AskOutcome = { answered: true; answer: string; by: AnswerSource } | { answered: false; reason: string }
@@ -300,25 +301,36 @@ export class TaskSupervisor implements ILiveRunHooks {
     const ref = this.deps.session.append(sessionId, userTurn)
     this.deps.memory.remember(memKey, userTurn, ref || undefined)
 
-    const settled = withCorrelation(
-      {
-        taskId: runId,
-        workspace: view.workspace,
-        subAgentId: `task-${view.ordinal}`,
-        ...(projectRoot ? { projectRoot } : {}),
-        sandbox
-      },
-      () =>
-        this.deps.orchestrator.run({
+    const ensureDirs = Promise.all(
+      sandbox.writeRoots.map((dir) =>
+        mkdir(dir, { recursive: true }).catch((err: unknown) => {
+          log.warn('could not create a task folder', { dir, err })
+        })
+      )
+    )
+
+    const settled = ensureDirs.then(() => {
+      if (controller.signal.aborted) return
+      return withCorrelation(
+        {
           taskId: runId,
           workspace: view.workspace,
-          prompt,
-          signal: controller.signal,
-          memoryKey: memKey,
-          sessionId,
-          live: { role: 'worker', liveTaskId: view.taskId }
-        })
-    )
+          subAgentId: `task-${view.ordinal}`,
+          ...(projectRoot ? { projectRoot } : {}),
+          sandbox
+        },
+        () =>
+          this.deps.orchestrator.run({
+            taskId: runId,
+            workspace: view.workspace,
+            prompt,
+            signal: controller.signal,
+            memoryKey: memKey,
+            sessionId,
+            live: { role: 'worker', liveTaskId: view.taskId }
+          })
+      )
+    })
     void settled
       .catch((err: unknown) => {
         run.lastError = err instanceof Error ? err.message : String(err)
@@ -337,13 +349,6 @@ export class TaskSupervisor implements ILiveRunHooks {
   ): SandboxPolicy {
     const privateDir = (this.deps.privateDirFor ?? agentPrivateDir)(workspace, parentSessionId, `task-${ordinal}-${taskId.slice(0, 8)}`)
     const shared = (this.deps.sharedDirFor ?? sharedArtifactDir)(workspace, parentSessionId)
-    for (const dir of [privateDir, shared]) {
-      try {
-        mkdirSync(dir, { recursive: true })
-      } catch (err) {
-        log.warn('could not create a task folder', { dir, err })
-      }
-    }
     const root = grants.includes('project_write') && projectRoot ? projectRoot : privateDir
     const writeRoots = unique([root, privateDir, shared])
     const readRoots = unique([projectRoot ?? '', this.deps.workspaceDataDir(workspace)]).filter(
@@ -454,9 +459,17 @@ export class TaskSupervisor implements ILiveRunHooks {
     if (run.ended) return
     run.ended = true
     this.runs.delete(run.runId)
-    if (this.activeByTask.get(run.taskId) === run.runId) this.activeByTask.delete(run.taskId)
+    if (this.activeByTask.get(run.taskId) === run.runId) {
+      this.activeByTask.delete(run.taskId)
+      this.sandboxes.delete(run.taskId)
+    }
     this.deps.broker.releaseAll(run.runId)
-    for (const [qid, q] of this.pending) if (q.taskId === run.taskId) this.pending.delete(qid)
+    for (const [qid, q] of [...this.pending]) {
+      if (q.taskId === run.taskId) {
+        this.pending.delete(qid)
+        q.cancel('the task ended before anyone answered')
+      }
+    }
     this.disarmWatchdogIfIdle()
     const view = this.deps.store.view(run.taskId)
     if (!view || isTerminalStatus(view.status)) return
@@ -511,6 +524,32 @@ export class TaskSupervisor implements ILiveRunHooks {
       this.deps.store.append(run.taskId, body)
       log.warn(`task #${view.ordinal} "${view.title}": ${stallReason(body)}${p.notice ? ` (last notice: ${p.notice})` : ''}`)
     }
+    this.pruneOrphans()
+  }
+
+  /**
+   * Sweep `sandboxes` and `pending` maps for entries whose task no longer has
+   * an active run (e.g. after an abort or crash path that bypassed normal
+   * teardown), preventing leaked SandboxPolicy / PendingQuestion references.
+   */
+  pruneOrphans(): { sandboxes: number; pending: number } {
+    let sandboxes = 0
+    for (const taskId of [...this.sandboxes.keys()]) {
+      if (!this.activeByTask.has(taskId)) {
+        this.sandboxes.delete(taskId)
+        sandboxes++
+      }
+    }
+    let pending = 0
+    for (const [qid, q] of [...this.pending]) {
+      const view = this.deps.store.view(q.taskId)
+      if (!this.activeByTask.has(q.taskId) || !view || isTerminalStatus(view.status)) {
+        this.pending.delete(qid)
+        q.cancel('the task is no longer running')
+        pending++
+      }
+    }
+    return { sandboxes, pending }
   }
 
   private armWatchdog(): void {
@@ -605,20 +644,24 @@ export class TaskSupervisor implements ILiveRunHooks {
     }
     const questionId = randomUUID().slice(0, 8)
     return new Promise<AskOutcome>((resolve) => {
-      const onAbort = (): void => {
+      let settled = false
+      const finish = (outcome: AskOutcome): void => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
         this.pending.delete(questionId)
-        resolve({ answered: false, reason: 'the task was stopped before anyone answered' })
+        resolve(outcome)
+      }
+      const onAbort = (): void => {
+        finish({ answered: false, reason: 'the task was stopped before anyone answered' })
       }
       if (signal.aborted) return onAbort()
       signal.addEventListener('abort', onAbort, { once: true })
       this.pending.set(questionId, {
         taskId: run.taskId,
         questionId,
-        resolve: (answer, by) => {
-          signal.removeEventListener('abort', onAbort)
-          this.pending.delete(questionId)
-          resolve({ answered: true, answer, by })
-        }
+        resolve: (answer, by) => finish({ answered: true, answer, by }),
+        cancel: (reason) => finish({ answered: false, reason })
       })
       this.deps.store.append(run.taskId, {
         type: 'QUESTION',
@@ -694,9 +737,19 @@ export class TaskSupervisor implements ILiveRunHooks {
       run.interruptedBy = 'Codexa was closed while this task was running'
       run.controller.abort()
     }
+    for (const [qid, q] of [...this.pending]) {
+      this.pending.delete(qid)
+      q.cancel('Codexa is shutting down')
+    }
+    this.sandboxes.clear()
     if (this.watchdog) clearInterval(this.watchdog)
     this.watchdog = null
     this.unsub()
+  }
+
+  /** Lifecycle alias for {@link shutdown}. */
+  dispose(): void {
+    this.shutdown()
   }
 
   isRunning(taskId: string): boolean {
@@ -941,7 +994,8 @@ function taskLine(t: LiveTaskView, fresh: boolean, now?: string): string {
   }
   const findings = t.findings.slice(-3)
   for (const f of findings) bits.push(`  found: ${f.summary} (confidence ${Math.round(f.confidence * 100)}%)`)
-  if (t.lastProgress && (!findings.length || t.lastProgress.seq > findings[findings.length - 1]!.seq)) {
+  const lastFinding = findings[findings.length - 1]
+  if (t.lastProgress && (!lastFinding || t.lastProgress.seq > lastFinding.seq)) {
     bits.push(`  latest: ${t.lastProgress.summary}`)
   }
   if (t.blocked && t.status === 'running') bits.push(`  blocked: ${t.blocked.reason}`)

@@ -33,9 +33,9 @@ export const SQLITE_MAX_VARIABLES = 999
 export function chunkForSqlite<T>(items: readonly T[], fixedParams = 0, repeats = 1): T[][] {
   if (items.length === 0) return []
   const budget = SQLITE_MAX_VARIABLES - Math.max(0, fixedParams)
-  // Leave ~20% headroom so a caller that under-reports `fixedParams` by a few
-  // still cannot cross the hard limit.
-  const perChunk = Math.max(1, Math.floor((budget * 0.8) / Math.max(1, repeats)))
+  // Leave ~20% headroom and cap batches at 500 items so even statements with
+  // repeated IN lists or extra fixed parameters stay well below SQLite's limit.
+  const perChunk = Math.min(500, Math.max(1, Math.floor((budget * 0.8) / Math.max(1, repeats))))
   const out: T[][] = []
   for (let i = 0; i < items.length; i += perChunk) out.push(items.slice(i, i + perChunk))
   return out

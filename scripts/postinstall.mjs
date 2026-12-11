@@ -44,6 +44,11 @@ if (process.env.CODEXA_SKIP_REBUILD === '1') {
   process.exit(0)
 }
 
+if ((process.env.K_SERVICE || process.env.CONTROL_PLANE_PORT) && !process.env.CODEXA_FORCE_REBUILD) {
+  console.log('[postinstall] Hosted web preview environment detected — skipping Electron native rebuild.')
+  process.exit(0)
+}
+
 const result = spawnSync('electron-rebuild', ['-f', '-w', 'better-sqlite3'], {
   stdio: 'inherit',
   shell: process.platform === 'win32'

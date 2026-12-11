@@ -1,8 +1,9 @@
 import ReactMarkdown, { type Components } from 'react-markdown'
-import { Children, cloneElement, isValidElement, memo, useMemo, useState, type ReactNode } from 'react'
+import { Children, cloneElement, isValidElement, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { FileText } from 'lucide-react'
 import remarkGfm from 'remark-gfm'
 import { sanitizeHref, sanitizeImageSrc } from '@shared/href'
+import { swallow } from '@shared/swallow'
 import {
   parseInlineFileRef,
   parseMarkdownFileHref,
@@ -44,6 +45,9 @@ function makeUrlTransform(allowFileLinks: boolean) {
 
 function SafeImg({ src, alt }: { src: string; alt?: string }) {
   const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    setFailed(false)
+  }, [src])
   if (failed) {
     return (
       <span className="cdx-md__deadimg" title="Image failed to load">
@@ -53,6 +57,7 @@ function SafeImg({ src, alt }: { src: string; alt?: string }) {
   }
   return (
     <img
+      key={src}
       src={src}
       alt={alt ?? ''}
       loading="lazy"
@@ -131,7 +136,8 @@ function createComponents(onOpenFile?: (path: string, line?: number) => void): C
         const rawTarget = (() => {
           try {
             return decodeURIComponent(href.slice(FILE_LINK_PREFIX.length))
-          } catch {
+          } catch (err) {
+            swallow(err, 'ui.markdown_decode_file_href_failed', {}, 'warn')
             return href.slice(FILE_LINK_PREFIX.length)
           }
         })()
@@ -209,11 +215,17 @@ export interface SafeMarkdownProps {
 
 /** Render untrusted Markdown with link + image hardening and clickable file links. */
 export const SafeMarkdown = memo(function SafeMarkdown({ children, className, onOpenFile }: SafeMarkdownProps) {
+  const onOpenFileRef = useRef(onOpenFile)
+  onOpenFileRef.current = onOpenFile
+  const hasFileHandler = Boolean(onOpenFile)
+  const stableOpenFile = useCallback((path: string, line?: number) => {
+    onOpenFileRef.current?.(path, line)
+  }, [])
   const components = useMemo(
-    () => (onOpenFile ? createComponents(onOpenFile) : DEFAULT_COMPONENTS),
-    [onOpenFile]
+    () => (hasFileHandler ? createComponents(stableOpenFile) : DEFAULT_COMPONENTS),
+    [hasFileHandler, stableOpenFile]
   )
-  const urlTransform = onOpenFile ? FILE_URL_TRANSFORM : DEFAULT_URL_TRANSFORM
+  const urlTransform = hasFileHandler ? FILE_URL_TRANSFORM : DEFAULT_URL_TRANSFORM
   return (
     <div className={className}>
       <ReactMarkdown remarkPlugins={REMARK_PLUGINS} urlTransform={urlTransform} components={components}>

@@ -79,10 +79,11 @@ describe('ContextLedger — calibration', () => {
     expect(l.observe('s', { realInput: 90_000, estimatedSent: 60_000, estimated: true })).toBe(false)
     // Image-bearing requests under 10k tokens are skipped because image tile variance distorts calibration.
     expect(l.observe('s', { realInput: 9_000, estimatedSent: 6_000, hasImages: true })).toBe(false)
-    expect(l.observe('s', { realInput: 1_500, estimatedSent: 1_000 })).toBe(false)
+    // Requests below MIN_SAMPLE_TOKENS (500) are skipped because framing dominates.
+    expect(l.observe('s', { realInput: 450, estimatedSent: 300 })).toBe(false)
     expect(l.calibrationFor('s')).toEqual({ ratio: 1, calibrated: false })
     // …but the raw last input is still recorded for the hover.
-    expect(l.measure('s', parts(1, 1)).lastInputTokens).toBe(1_500)
+    expect(l.measure('s', parts(1, 1)).lastInputTokens).toBe(450)
   })
 
   it('rejects an out-of-band ratio instead of clamping it into the EWMA', () => {

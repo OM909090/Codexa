@@ -1,5 +1,8 @@
 import type { WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../contracts'
+import type { ToolExecutionContext } from './toolDispatchHelpers'
+
+export type { ToolExecutionContext }
 
 /**
  * A single executable tool surfaced to the model. Shared by the registry and
@@ -80,7 +83,7 @@ export interface Tool {
    * is tracked in the verification matrix, never silently claimed.
    */
   readBack?(input: Record<string, unknown>, result: ToolResult): Promise<{ observed: boolean; detail?: string }>
-  run(input: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult>
+  run(input: Record<string, unknown>, signal: AbortSignal, ctx?: ToolExecutionContext): Promise<ToolResult>
 }
 
 /** OpenAI/Anthropic-style function tool definition produced by `listFor`. */

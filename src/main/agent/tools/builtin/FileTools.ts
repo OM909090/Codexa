@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto'
 import { promises as fs, realpathSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { isHardIsolatedWorkspace, type WorkspaceId } from '@shared/types'
+import { swallow } from '@shared/swallow'
 import { errorMessage } from '@shared/utils'
 import { isMasterConversation } from '@shared/waMaster'
 import type { ToolResult } from '../../../contracts'
@@ -24,6 +26,42 @@ const MAX_READ_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file reads
 const MAX_WRITE_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file writes (OOM guard)
 const MAX_LIST_ENTRIES = 500
 const MAX_DIFF_BEFORE_BYTES = 256 * 1024
+/** Files up to 256 KiB are SHA-256 verified before reporting unchangedSince,
+ *  defeating coarse mtimeMs + same-size edits within the same filesystem tick. */
+const SMALL_HASH_MAX_BYTES = 256 * 1024
+
+/** Per-scope & global compaction epochs so context compaction immediately
+ *  invalidates read-deduplication caches across all FileTools instances. */
+let globalCompactionEpoch = 0
+const scopeCompactionEpochs = new Map<string, number>()
+
+export function invalidateFileReadCache(scope?: string): void {
+  if (scope) {
+    scopeCompactionEpochs.set(scope, (scopeCompactionEpochs.get(scope) ?? 0) + 1)
+  } else {
+    globalCompactionEpoch++
+  }
+}
+
+/** Split text on CRLF, CR, or LF consistently with Monaco line numbering and
+ *  return a `[lines a–b of N]` ranged slice without stray trailing `\r` characters. */
+export function sliceLinesNormalized(content: string, offset?: number, limit?: number): string {
+  const lines = content.split(/\r\n|\r|\n/)
+  const start = Math.max(0, (offset && offset > 0 ? Math.floor(offset) : 1) - 1)
+  const count = limit && limit > 0 ? Math.floor(limit) : Math.max(0, lines.length - start)
+  const slice = lines.slice(start, start + count)
+  const shownEnd = start + slice.length
+  const note = `[lines ${start + 1}–${shownEnd} of ${lines.length}]`
+  return `${note}\n${slice.join('\n')}`
+}
+
+function compactionEpochFor(scope: string): number {
+  return globalCompactionEpoch + (scopeCompactionEpochs.get(scope) ?? 0)
+}
+
+function sha256Of(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
 const LIST_DIR_IGNORED = new Set([
   'node_modules',
   '.git',
@@ -141,8 +179,9 @@ export function createFileTools(
         rel: typeof input.path === 'string' ? input.path : target,
         newContent
       })
-    } catch {
+    } catch (err) {
       /* snapshot is best-effort — never block or fail the write */
+      swallow(err, 'file_tools.snapshot_before_write_failed', { target }, 'debug')
     }
   }
 
@@ -213,6 +252,8 @@ export function createFileTools(
     step: number
     size: number
     mtimeMs: number
+    sha256?: string
+    compactionEpoch: number
   }
   const readCache = new Map<string, ReadCacheEntry>()
   const MAX_READ_CACHE_ENTRIES = 1000
@@ -232,22 +273,46 @@ export function createFileTools(
   }
 
   /** The one-line "unchanged since step N" note, or null to re-read disk. */
-  function unchangedSince(
+  async function unchangedSince(
     input: Record<string, unknown> | undefined,
     rel: unknown,
+    target: string,
     stat: { size: number; mtimeMs: number }
-  ): string | null {
+  ): Promise<string | null> {
     if (typeof rel !== 'string' || !rel) return null
     const taskId = taskIdOf(input)
     if (!taskId) return null
     const scope = scopeKeyOf(input)
-    const entry = readCache.get(readCacheKey(taskId, scope, rel))
+    const cacheKey = readCacheKey(taskId, scope, rel)
+    const entry = readCache.get(cacheKey)
     if (!entry) return null
+    // Context compaction removes earlier file bodies from the model's window —
+    // never tell the model "already in this conversation" after compaction.
+    if (entry.compactionEpoch !== compactionEpochFor(scope)) {
+      readCache.delete(cacheKey)
+      return null
+    }
     // The revision the agent last saw for this path (read or write). Unknown
     // ⇒ re-read: the fail-safe direction is always a fresh read, never a guess.
     const currentRevision = seenRevisions.get(`${scope}\u0000${canonicalRel(rel)}`)
     if (!currentRevision || currentRevision !== entry.revision) return null
     if (stat.size !== entry.size || stat.mtimeMs !== entry.mtimeMs) return null
+    // For small files, verify content SHA-256 so same-second, same-byte edits
+    // cannot spoof an unchanged hit.
+    if (stat.size <= SMALL_HASH_MAX_BYTES && entry.sha256) {
+      try {
+        const bytes = await fs.readFile(target, 'utf8')
+        if (sha256Of(bytes) !== entry.sha256) {
+          readCache.delete(cacheKey)
+          return null
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          swallow(err, 'file_tools.read_cache_hash_failed', { target }, 'debug')
+        }
+        return null
+      }
+    }
     return `[unchanged since step ${entry.step}] "${rel}" (revision ${entry.revision}) — content already in this conversation; use the earlier read, or re-read with offset/limit for a specific range.`
   }
 
@@ -256,7 +321,8 @@ export function createFileTools(
   function recordReadCache(
     input: Record<string, unknown> | undefined,
     rel: unknown,
-    stat: { size: number; mtimeMs: number }
+    stat: { size: number; mtimeMs: number },
+    content: string
   ): void {
     if (typeof rel !== 'string' || !rel) return
     const taskId = taskIdOf(input)
@@ -267,7 +333,14 @@ export function createFileTools(
     if (!revision) return
     const key = readCacheKey(taskId, scope, rel)
     readCache.delete(key)
-    readCache.set(key, { revision, step, size: stat.size, mtimeMs: stat.mtimeMs })
+    readCache.set(key, {
+      revision,
+      step,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      ...(stat.size <= SMALL_HASH_MAX_BYTES ? { sha256: sha256Of(content) } : {}),
+      compactionEpoch: compactionEpochFor(scope)
+    })
     while (readCache.size > MAX_READ_CACHE_ENTRIES) {
       const oldest = readCache.keys().next()
       if (oldest.done) break
@@ -301,9 +374,14 @@ export function createFileTools(
     let missing = false
     try {
       current = await fs.readFile(target, 'utf8')
-    } catch {
-      current = ''
-      missing = true
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        current = ''
+        missing = true
+      } else {
+        swallow(err, 'file_tools.stale_revision_read_failed', { target }, 'warn')
+        return { error: `Cannot verify file revision for "${label}": ${errorMessage(err)}`, code: 'REVISION_READ_FAILED' }
+      }
     }
     const actual = missing ? MISSING_REVISION : revisionOf(current)
     const check = checkRevision(expected, actual, missing)
@@ -327,7 +405,8 @@ export function createFileTools(
     if (!getOwnership) return undefined
     try {
       return getOwnership(input)
-    } catch {
+    } catch (err) {
+      swallow(err, 'file_tools.ownership_lookup_failed', {}, 'warn')
       return undefined
     }
   }
@@ -430,20 +509,14 @@ export function createFileTools(
     // re-sending the content. Ranged reads always re-read — the note cannot
     // stand in for a slice the model has not seen yet.
     if (!hasRange) {
-      const unchanged = unchangedSince(input, rel, stat)
+      const unchanged = await unchangedSince(input, rel, target, stat)
       if (unchanged) return unchanged
     }
     const content = await fs.readFile(target, 'utf8')
     recordRevision(scopeKeyOf(input), rel, content)
-    if (!hasRange) recordReadCache(input, rel, stat)
+    if (!hasRange) recordReadCache(input, rel, stat, content)
     if (!hasRange) return content
-    const lines = content.split('\n')
-    const start = Math.max(0, (offset && offset > 0 ? offset : 1) - 1)
-    const count = limit && limit > 0 ? limit : lines.length - start
-    const slice = lines.slice(start, start + count)
-    const shownEnd = start + slice.length
-    const note = `[lines ${start + 1}–${shownEnd} of ${lines.length}]`
-    return `${note}\n${slice.join('\n')}`
+    return sliceLinesNormalized(content, offset, limit)
   }
 
   const readFile: Tool = {
@@ -941,7 +1014,10 @@ export function isInsideRoot(root: string, candidate: string): boolean {
   if (within(lexical)) return true
   try {
     return within(realpathSync(lexical))
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      swallow(err, 'file_tools.is_inside_root_realpath_failed', { root: lexical }, 'debug')
+    }
     return false
   }
 }

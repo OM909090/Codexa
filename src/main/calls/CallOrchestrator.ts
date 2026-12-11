@@ -792,9 +792,15 @@ export class CallOrchestrator {
     if (inQuiet && !(priority === 'urgent' && this.policy.allowUrgentBypassQuietHours)) {
       return deny('quiet_hours', 'It is quiet hours, so the call was not placed.')
     }
-    const times = this.recentCalls.get(this.rateKey(workspace)) ?? []
+    const rateKey = this.rateKey(workspace)
+    const times = this.recentCalls.get(rateKey) ?? []
     const window = this.policy.rateLimit.windowMs
     const recent = times.filter((t) => now - t < window)
+    if (recent.length === 0) {
+      this.recentCalls.delete(rateKey)
+    } else if (recent.length !== times.length) {
+      this.recentCalls.set(rateKey, recent)
+    }
     if (recent.length >= this.policy.rateLimit.max) {
       return deny('rate_limited', 'Too many calls recently — try again later.')
     }
@@ -830,13 +836,15 @@ export class CallOrchestrator {
     if (call.direction !== 'agent_to_user') return
     const key = this.rateKey(call.workspace)
     const window = this.policy.rateLimit.windowMs
-    // PRUNE ON WRITE, not only on read. The limiter filters its timestamps when
-    // it checks them, but storing them all meant a long-running app accumulated
-    // one entry per call per workspace for the life of the process — the filter
-    // made the *decision* correct while the *memory* grew without bound.
+    // Sweep stale keys across the map so workspaces with no recent calls do not linger in memory.
+    for (const [k, list] of this.recentCalls) {
+      if (k === key) continue
+      const fresh = list.filter((t) => now - t < window)
+      if (fresh.length === 0) this.recentCalls.delete(k)
+      else if (fresh.length !== list.length) this.recentCalls.set(k, fresh)
+    }
     const kept = (this.recentCalls.get(key) ?? []).filter((t) => now - t < window)
     kept.push(now)
-    // A cap as well as a window, so a huge window cannot itself become the leak.
     if (kept.length > MAX_RATE_SAMPLES) kept.splice(0, kept.length - MAX_RATE_SAMPLES)
     this.recentCalls.set(key, kept)
   }

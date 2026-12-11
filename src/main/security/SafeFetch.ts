@@ -898,3 +898,96 @@ export async function readResponseCapped(res: Response, maxBytes: number): Promi
   return Buffer.concat(chunks.map((c) => Buffer.from(c)))
 }
 
+/**
+ * True when `hostname` refers strictly to the local loopback interface
+ * (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped loopback
+ * `::ffff:127.x.x.x`). Used to decide when plaintext `http://` is acceptable
+ * for local sidecars while requiring `https://` for all remote endpoints.
+ */
+export function isLoopbackHostname(hostname: string): boolean {
+  const host = bareHost((hostname ?? '').trim().toLowerCase()).split('%')[0] ?? ''
+  if (!host) return false
+  if (host === 'localhost' || host.endsWith('.localhost')) return true
+  const v = net.isIP(host)
+  if (v === 4) {
+    return host.startsWith('127.')
+  }
+  if (v === 6) {
+    const g = parseV6Groups(host)
+    if (!g || g.length !== 8) return false
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = g as [number, number, number, number, number, number, number, number]
+    const topZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0
+    if (topZero && g5 === 0 && g6 === 0 && g7 === 1) return true // ::1
+    if (topZero && g5 === 0xffff && ((g6 >> 8) & 0xff) === 127) return true // ::ffff:127.x.x.x
+  }
+  return false
+}
+
+/**
+ * Validate a configured cloud service endpoint (e.g. remote TTS / STT server).
+ *
+ * Extends {@link validateConfiguredEndpoint} with transport & port hardening:
+ *  - Rejects plaintext `http://` for ALL non-loopback hosts so bearer tokens
+ *    and user audio are never transmitted in cleartext over a network.
+ *  - Rejects unspecified addresses (`0.0.0.0`, `::`) and internal service ports.
+ *  - Retains cloud-metadata / link-local / userinfo / scheme checks.
+ */
+export function validateSecureEndpoint(raw: string): string | null {
+  const base = validateConfiguredEndpoint(raw)
+  if (!base) return null
+  let url: URL
+  try {
+    url = new URL(base)
+  } catch (err) {
+    log.debug('validateSecureEndpoint: URL re-parse failed', err)
+    return null
+  }
+  const host = bareHost(url.hostname.toLowerCase())
+  if (host === '0.0.0.0' || host === '::') return null
+  const port = url.port ? parseInt(url.port, 10) : (url.protocol === 'https:' ? 443 : 80)
+  if (isInternalServicePort(port)) {
+    log.warn(`validateSecureEndpoint: blocked internal service port ${port}`)
+    return null
+  }
+  if (url.protocol === 'http:' && !isLoopbackHostname(url.hostname)) {
+    log.warn(`validateSecureEndpoint: refusing plaintext http:// for non-loopback host "${host}" — use https://`)
+    return null
+  }
+  return base
+}
+
+/**
+ * Read an HTTP error response body with a strict byte ceiling so a hostile or
+ * misconfigured server cannot cause unbounded memory allocation via `res.text()`.
+ */
+export async function readErrorTextCapped(res: Response, maxBytes = 4096): Promise<string> {
+  try {
+    if (res.body || typeof res.arrayBuffer === 'function') {
+      const buf = await readResponseCapped(res, maxBytes)
+      return buf.toString('utf8')
+    }
+    if (typeof res.text === 'function') {
+      return (await res.text()).slice(0, maxBytes)
+    }
+    return ''
+  } catch (err) {
+    // Size cap exceeded or stream failed — body already cancelled inside readResponseCapped.
+    log.debug('readErrorTextCapped: error body read aborted or failed', err)
+    return ''
+  }
+}
+
+/**
+ * Cancel an unread Fetch response body so undici/keep-alive sockets return cleanly
+ * to the connection pool instead of leaking or stalling.
+ */
+export async function cancelResponseBody(res: Response, context: string): Promise<void> {
+  if (!res.body) return
+  try {
+    await res.body.cancel()
+  } catch (err) {
+    log.debug(`cancelResponseBody(${context}): cancel failed`, err)
+  }
+}
+
+

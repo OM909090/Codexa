@@ -10,6 +10,7 @@ import {
   X
 } from 'lucide-react'
 import { TerminalTabs } from '../../components/TerminalTabs'
+import { pushToast } from '../../components/Toast'
 import { basename } from '../../lib/format'
 import './BottomWorkbenchDock.css'
 
@@ -86,10 +87,19 @@ export function BottomWorkbenchDock({
 
   const copyOutput = (): void => {
     if (outputLines.length === 0) return
-    void navigator.clipboard.writeText(outputLines.join('\n')).then(() => {
-      setCopiedOutput(true)
-      window.setTimeout(() => setCopiedOutput(false), 1500)
-    })
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      pushToast('Clipboard is unavailable in this context', 'error')
+      return
+    }
+    void navigator.clipboard
+      .writeText(outputLines.join('\n'))
+      .then(() => {
+        setCopiedOutput(true)
+        window.setTimeout(() => setCopiedOutput(false), 1500)
+      })
+      .catch(() => {
+        pushToast('Failed to copy output to clipboard', 'error')
+      })
   }
 
   return (
@@ -267,7 +277,7 @@ export function BottomWorkbenchDock({
             ) : (
               <div className="cdx-bdock__output-log">
                 {outputLines.map((line, i) => (
-                  <div key={i} className="cdx-bdock__output-line">
+                  <div key={`out-${i + 1}-${line.slice(0, 32)}`} className="cdx-bdock__output-line">
                     <span className="cdx-bdock__output-num">{i + 1}</span>
                     <span className="cdx-bdock__output-text">{line}</span>
                   </div>

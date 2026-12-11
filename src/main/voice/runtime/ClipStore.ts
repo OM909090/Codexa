@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile, rename, readdir, stat, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createLogger } from '@shared/logger'
@@ -84,9 +84,10 @@ export class DiskClipStore implements ClipStore {
     const index = await this.ensureIndex()
     const file = fileFor(key)
     const target = join(this.dir, file)
-    // temp + rename: a crash mid-write must never leave a truncated WAV that a
-    // later run reads back as a clip and plays as a burst of noise.
-    const temp = `${target}.${process.pid}.tmp`
+    // temp + rename: unique per-write temp file prevents concurrent writes to
+    // the same key from clobbering each other, and a crash mid-write never
+    // leaves a truncated WAV at the final path.
+    const temp = `${target}.${process.pid}.${randomUUID()}.tmp`
     try {
       await mkdir(this.dir, { recursive: true, mode: 0o700 })
       await writeFile(temp, wav, { mode: 0o600 })
@@ -100,7 +101,7 @@ export class DiskClipStore implements ClipStore {
       return
     }
     const existing = index.get(file)
-    if (existing) this.bytes -= existing.bytes
+    if (existing) this.bytes = Math.max(0, this.bytes - existing.bytes)
     index.set(file, { file, bytes: wav.byteLength, usedAt: Date.now() })
     this.bytes += wav.byteLength
     await this.prune(index)
@@ -145,6 +146,13 @@ export class DiskClipStore implements ClipStore {
       try {
         const s = await stat(join(this.dir, name))
         if (!s.isFile()) continue
+        if (s.size === 0 || s.size > MAX_CLIP_BYTES) {
+          // Drop zero-byte or oversized corrupt clips from interrupted writes.
+          await rm(join(this.dir, name), { force: true }).catch((rmErr) =>
+            log.debug(`could not reclaim corrupt clip ${name}: ${(rmErr as Error).message}`)
+          )
+          continue
+        }
         index.set(name, { file: name, bytes: s.size, usedAt: s.mtimeMs })
         this.bytes += s.size
       } catch (err) {
@@ -163,7 +171,7 @@ export class DiskClipStore implements ClipStore {
     for (const entry of byAge) {
       if (this.bytes <= MAX_TOTAL_BYTES && index.size <= MAX_FILES) break
       index.delete(entry.file)
-      this.bytes -= entry.bytes
+      this.bytes = Math.max(0, this.bytes - entry.bytes)
       await rm(join(this.dir, entry.file), { force: true }).catch((err) =>
         log.debug(`could not evict a cached clip: ${(err as Error).message}`)
       )
