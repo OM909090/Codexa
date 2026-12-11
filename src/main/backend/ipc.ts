@@ -1,7 +1,7 @@
 import type { WhatsAppMasterFacade } from '../services/whatsapp/master/WhatsAppMasterFacade'
 import { app, ipcMain, dialog, shell, clipboard, BrowserWindow } from 'electron'
 import { readdir, readFile, stat } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { existsSync, unlinkSync } from 'node:fs'
 import { basename, extname, join, relative, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { IPC, type WindowControl, type VoiceControl, type ChatAttachment, type KgFilter, type AddMcpInput, type KnowledgeHealth, type FileContentSearchMatch, type FileContentSearchResult } from '@shared/ipc'
@@ -11,6 +11,7 @@ import type { GenerationSnapshotService } from '../agent/GenerationSnapshotServi
 import type { DeepPartialSettings } from '@shared/settings'
 import { autonomyFor, isWorkspaceId, type WorkspaceId } from '@shared/types'
 import { createLogger, logEvent } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 import {
   KEYS,
   type IChatService, type IConfigService, type IEventBus, type IFileService, type IFileWatcher, type IIslandController,
@@ -23,7 +24,17 @@ import {
 import type { Container } from '../di/Container'
 import type { SecurityGateway } from '../security/SecurityGateway'
 import type { PathValidator } from '../security/PathValidator'
-import { IpcGuard, RateLimiter, assertIpcWindowAuthorized, assertTrustedIpcSender, estimatePayloadBytes, resolveIpcWindowRole } from '../security'
+import {
+  IpcGuard,
+  RateLimiter,
+  assertIpcWindowAuthorized,
+  assertTrustedIpcSender,
+  compileSafeSearchRegex,
+  compileSearchGlobs,
+  estimatePayloadBytes,
+  resolveIpcWindowRole,
+  sanitizeIpcErrorMessage
+} from '../security'
 import { optionalWorkspaceFilter, strictWorkspace } from './workspaceScope'
 
 import { sanitizeVoiceAudioPayload } from '../voice/audioPayload'
@@ -76,9 +87,30 @@ const log = createLogger('ipc')
  */
 let benchSamplePath: string | null = null
 let benchSamplePending: Promise<string> | null = null
+let benchCleanupRegistered = false
+
+function registerBenchSampleCleanup(): void {
+  if (benchCleanupRegistered) return
+  benchCleanupRegistered = true
+  app?.once?.('will-quit', () => {
+    const p = benchSamplePath
+    benchSamplePath = null
+    if (p && existsSync(p)) {
+      try {
+        unlinkSync(p)
+      } catch (err) {
+        swallow(err, 'ipc.bench_sample_cleanup', { path: p }, 'debug')
+      }
+    }
+  })
+}
 
 async function benchSampleWav(): Promise<string> {
-  if (benchSamplePath) return benchSamplePath
+  if (benchSamplePath) {
+    if (existsSync(benchSamplePath)) return benchSamplePath
+    // OS tmp cleaner removed the cached WAV — regenerate below.
+    benchSamplePath = null
+  }
   if (benchSamplePending) return benchSamplePending
   const text =
     'Hey, this is a low latency voice pipeline test for the desktop assistant.'
@@ -87,6 +119,7 @@ async function benchSampleWav(): Promise<string> {
     const res = await synthesizeToFile(text, out, { voice: DEFAULT_KOKORO_VOICE })
     if (!res.ok) throw new Error(res.reason ?? 'could not render the benchmark sample')
     benchSamplePath = out
+    registerBenchSampleCleanup()
     return out
   })()
   try {
@@ -267,6 +300,7 @@ export function registerIpc(c: Container): void {
     ipcMain.handle(channel, async (e, ...args) => {
       assertTrustedIpcSender(e, channel)
       assertIpcWindowAuthorized(e.sender, channel, registeredWindows())
+      guard.trackSender(e.sender)
       guard.checkLockout(e.sender.id)
       guard.checkChannel(e.sender.id, channel)
       // Payload ceiling — previously DEAD (`checkPayloadSize` had zero call
@@ -279,9 +313,10 @@ export function registerIpc(c: Container): void {
       if (!RATE_EXEMPT.has(channel)) {
         guard.checkRate(
           e.sender.id,
-          `${channel}#default`,
+          channel,
           DEFAULT_RATE_OVERRIDES[channel] ?? DEFAULT_RATE_LIMIT,
-          DEFAULT_RATE_WINDOW_MS
+          DEFAULT_RATE_WINDOW_MS,
+          'default'
         )
       }
       // Establish the correlation scope for the whole handler: every structured
@@ -305,7 +340,7 @@ export function registerIpc(c: Container): void {
           } else {
             log.error(`ipc "${channel}" failed:`, err)
           }
-          throw new Error(err instanceof Error ? err.message : String(err))
+          throw new Error(sanitizeIpcErrorMessage(err))
         }
       })
     })
@@ -605,7 +640,8 @@ export function registerIpc(c: Container): void {
     try {
       const img = await e.sender.capturePage({ x, y, width, height })
       return img.isEmpty() ? null : img.toDataURL()
-    } catch {
+    } catch (err) {
+      swallow(err, 'ipc.window_capture_region', {}, 'debug')
       return null
     }
   })
@@ -1103,7 +1139,8 @@ export function registerIpc(c: Container): void {
         forgetProject(dir)
         return null
       }
-    } catch {
+    } catch (err) {
+      swallow(err, 'ipc.project_open_path_stat', {}, 'debug')
       forgetProject(dir)
       return null
     }
@@ -1137,47 +1174,8 @@ export function registerIpc(c: Container): void {
     '.exe', '.dll', '.so', '.dylib', '.bin', '.o', '.a', '.pyc', '.class', '.jar', '.wasm',
     '.db', '.sqlite', '.sqlite3', '.sqlite-wal', '.sqlite-shm', '.lockb'
   ])
-  const compileGlobs = (raw: string): Array<{ re: RegExp; hasSlash: boolean }> => {
-    const parts = raw
-      .split(/[\n,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const out: Array<{ re: RegExp; hasSlash: boolean }> = []
-    for (const pat of parts) {
-      const norm = pat.replace(/\\/g, '/').replace(/^\.\//, '')
-      const hasSlash = norm.includes('/')
-      let rx = '^'
-      for (let i = 0; i < norm.length; i++) {
-        const ch = norm[i]!
-        if (ch === '*') {
-          if (norm[i + 1] === '*') {
-            if (norm[i + 2] === '/') {
-              rx += '(?:.*/)?'
-              i += 2
-            } else {
-              rx += '.*'
-              i += 1
-            }
-          } else {
-            rx += '[^/]*'
-          }
-        } else if (ch === '?') {
-          rx += '[^/]'
-        } else if (/[.+^${}()|[\]\\]/.test(ch)) {
-          rx += '\\' + ch
-        } else {
-          rx += ch
-        }
-      }
-      rx += '$'
-      try {
-        out.push({ re: new RegExp(rx, 'i'), hasSlash })
-      } catch {
-        /* ignore malformed glob */
-      }
-    }
-    return out
-  }
+  const compileGlobs = (raw: string): Array<{ re: RegExp; hasSlash: boolean }> =>
+    compileSearchGlobs(raw)
   const matchesGlobs = (globs: Array<{ re: RegExp; hasSlash: boolean }>, relPosix: string): boolean => {
     const base = basename(relPosix)
     for (const g of globs) {
@@ -1204,11 +1202,7 @@ export function registerIpc(c: Container): void {
     const excludeGlobs = typeof o.exclude === 'string' && o.exclude.trim() ? compileGlobs(str(o.exclude)) : []
     let regex: RegExp | null = null
     if (useRegex) {
-      try {
-        regex = new RegExp(q, caseSensitive ? 'g' : 'gi')
-      } catch (err) {
-        throw new Error(`Invalid regular expression: ${err instanceof Error ? err.message : String(err)}`)
-      }
+      regex = compileSafeSearchRegex(q, caseSensitive)
     }
     const needle = caseSensitive ? q : q.toLowerCase()
     const matches: FileContentSearchMatch[] = []
@@ -1220,7 +1214,8 @@ export function registerIpc(c: Container): void {
       let entries
       try {
         entries = await readdir(dir, { withFileTypes: true })
-      } catch {
+      } catch (err) {
+        swallow(err, 'ipc.search_readdir', {}, 'debug')
         continue
       }
       for (const entry of entries) {
@@ -1245,14 +1240,16 @@ export function registerIpc(c: Container): void {
         let st
         try {
           st = await stat(full)
-        } catch {
+        } catch (err) {
+          swallow(err, 'ipc.search_stat', {}, 'debug')
           continue
         }
         if (st.size === 0 || st.size > SEARCH_MAX_FILE_BYTES) continue
         let buf: Buffer
         try {
           buf = await readFile(full)
-        } catch {
+        } catch (err) {
+          swallow(err, 'ipc.search_read', {}, 'debug')
           continue
         }
         const sampleLen = Math.min(buf.length, 8192)
@@ -1709,7 +1706,8 @@ export function registerIpc(c: Container): void {
     const scope = wsStrict(w, 'workspace:files-list')
     try {
       return await file.tree(workspaceRootFor(scope))
-    } catch {
+    } catch (err) {
+      swallow(err, 'ipc.workspace_files_list', { scope }, 'debug')
       return []
     }
   })
@@ -1850,8 +1848,9 @@ export function registerIpc(c: Container): void {
           const clean = g.replace(/^Continue:\s*/i, '').trim().slice(0, 64)
           if (clean) push(`Continue: ${clean}`)
         }
-      } catch {
+      } catch (err) {
         // best-effort — episodes unavailable on a fresh workspace
+        swallow(err, 'ipc.welcome_episodes', {}, 'debug')
       }
     }
 
@@ -2278,10 +2277,10 @@ export function registerIpc(c: Container): void {
     const identity = c.resolveOptional<import('../identity/IdentityService').IdentityService>(KEYS.identity)
     if (!identity) return null
     const profile = (() => {
-      try { return identity.getProfile(scope) } catch { return undefined }
+      try { return identity.getProfile(scope) } catch (err) { swallow(err, 'ipc.wa_contact_profile', {}, 'debug'); return undefined }
     })()
     const notes = (() => {
-      try { return identity.listMemories(scope) ?? [] } catch { return [] }
+      try { return identity.listMemories(scope) ?? [] } catch (err) { swallow(err, 'ipc.wa_contact_notes', {}, 'debug'); return [] }
     })()
     const last = notes.reduce((m, n) => (n.createdAt && n.createdAt > m ? n.createdAt : m), 0)
     // Scoped memory-book TOC (books + chapters) for the same scope.
@@ -2297,13 +2296,13 @@ export function registerIpc(c: Container): void {
           entryCount: b.entryCount,
           chapters: (b.chapters ?? []).slice(0, 20).map((ch) => ({ title: ch.title, entryCount: ch.entries.length }))
         }))
-      } catch { return [] }
+      } catch (err) { swallow(err, 'ipc.wa_contact_books', {}, 'debug'); return [] }
     })()
     // Staged (pending) profile writes — owner hasn't accepted yet. Bounded
     // to 8 rows so the panel doesn't grow unwieldy. Each carries provenance
     // and stagedAt so the UI can render a sortable queue.
     const staged = (() => {
-      try { return identity.listStagedWrites(scope).slice(0, 8) } catch { return [] }
+      try { return identity.listStagedWrites(scope).slice(0, 8) } catch (err) { swallow(err, 'ipc.wa_contact_staged', {}, 'debug'); return [] }
     })()
     return {
       jid: j,
@@ -2329,7 +2328,7 @@ export function registerIpc(c: Container): void {
     const scope = `whatsapp#${j}`
     const identity = c.resolveOptional<import('../identity/IdentityService').IdentityService>(KEYS.identity)
     if (!identity) return null
-    try { return identity.acceptStagedWrite(scope, id) ?? null } catch { return null }
+    try { return identity.acceptStagedWrite(scope, id) ?? null } catch (err) { swallow(err, 'ipc.wa_accept_staged', {}, 'debug'); return null }
   })
   // Owner rejects a staged profile write. No mutation to the contact profile.
   handle(IPC.whatsappRejectStagedWrite, (e, jid: unknown, stagedId: unknown) => {
@@ -2339,7 +2338,7 @@ export function registerIpc(c: Container): void {
     const scope = `whatsapp#${j}`
     const identity = c.resolveOptional<import('../identity/IdentityService').IdentityService>(KEYS.identity)
     if (!identity) return false
-    try { return identity.rejectStagedWrite(scope, id) } catch { return false }
+    try { return identity.rejectStagedWrite(scope, id) } catch (err) { swallow(err, 'ipc.wa_reject_staged', {}, 'debug'); return false }
   })
   // Owner-only hard forget for ONE contact — notes scoped to THIS chat,
   // the per-contact profile, and the scoped memory-book entries all go. After
@@ -2356,28 +2355,30 @@ export function registerIpc(c: Container): void {
     try {
       const book = c.resolveOptional<MemoryBookService>(KEYS.memoryBook)
       book?.removeScope?.(scope)
-    } catch { /* best-effort */ }
+    } catch (err) { swallow(err, 'ipc.wa_forget_books', {}, 'debug') }
     // 2. Wipe scoped identity notes (the `remember`-tool surface persisted under this scope).
     if (identity) {
-      try { identity.forgetMemory(scope) } catch { /* best-effort */ }
+      try { identity.forgetMemory(scope) } catch (err) { swallow(err, 'ipc.wa_forget_memory', {}, 'debug') }
     }
     // 3. Tear down KG nodes/edges scoped to this jid;
     //    stays auditable in provenance but never surfaces again.
-    try { knowledge?.forgetScope?.(scope) } catch { /* best-effort */ }
+    try { knowledge?.forgetScope?.(scope) } catch (err) { swallow(err, 'ipc.wa_forget_kg', {}, 'debug') }
     // 3. Erase the per-contact profile file (name, relation, callThem, notes).
     try {
       const { dataDir } = require('../core/paths')
       const { unlink } = require('node:fs/promises')
       const safe = scope.replace(/[^a-zA-Z0-9._@-]/g, '_').slice(0, 80) || 'unknown'
       const file = join(dataDir(), 'identity', 'contacts', `${safe}.json`)
-      if (existsSync(file)) unlink(file).catch(() => undefined)
-    } catch { /* best-effort */ }
+      if (existsSync(file)) {
+        void unlink(file).catch((err: unknown) => swallow(err, 'ipc.wa_forget_profile_unlink', {}, 'debug'))
+      }
+    } catch (err) { swallow(err, 'ipc.wa_forget_profile', {}, 'debug') }
     // 4. The WhatsApp master forgets this chat's worker: its identity, its own
     //    standing instructions, tasks and events. Global instructions and the
     //    message archive are not touched.
     try {
       c.resolveOptional<import('../services/whatsapp/master/WhatsAppMasterService').WhatsAppMasterService>(KEYS.whatsappMaster)?.forgetWorker(j)
-    } catch { /* best-effort */ }
+    } catch (err) { swallow(err, 'ipc.wa_forget_worker', {}, 'debug') }
     logEvent('whatsapp', 'contact_forgotten', { jidSuffix: j.slice(-6) })
   })
   // Media view: decrypt + download one message's attachment on demand. Bounded

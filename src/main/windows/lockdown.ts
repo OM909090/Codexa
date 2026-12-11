@@ -1,21 +1,32 @@
-import { shell, type BrowserWindow, type Session } from 'electron'
+import { app, shell, type BrowserWindow, type Session } from 'electron'
+import { RENDERER_CSP_POLICY } from '@shared/csp'
 import { sanitizeHref } from '@shared/href'
 import { createLogger } from '@shared/logger'
 import { isTrustedSenderUrl } from '../security/IpcSenderGuard'
+import { trustedRendererEntries } from '../security'
 
 const log = createLogger('windows:lockdown')
 
+/** Lowercase set of security header names replaced canonically by {@link buildCspResponseHeaders}. */
+const MANAGED_SECURITY_HEADERS: ReadonlySet<string> = new Set([
+  'content-security-policy',
+  'x-content-type-options',
+  'x-frame-options',
+  'referrer-policy'
+])
+
 /**
- * Content Security Policy for the renderer windows. Restricts what sources of
- * content (scripts, styles, images, connections) the renderer is allowed to load.
+ * Content Security Policy for the renderer windows. Sourced from `@shared/csp`
+ * so the HTTP response header injected here and the `<meta>` tags in
+ * `src/renderer/index.html` and `src/renderer/island.html` stay unified:
  *
  * - `default-src 'self'` — baseline: only same-origin resources.
  * - `script-src 'self'` — scripts only from the app bundle (no inline, no eval).
  * - `style-src 'self' 'unsafe-inline'` — allow inline styles (React CSS-in-JS).
- * - `img-src 'self' data: blob:` — images from app, data URIs (screenshots), blobs.
- * - `font-src 'self' data:` — fonts from the app bundle or inline.
- * - `connect-src 'self' https:` — XHR/fetch to app or any HTTPS (LLM providers).
- * - `media-src 'self' blob:` — audio/video from app or blobs (voice).
+ * - `img-src 'self' data: blob:` — images from app, data URIs (screenshots), blobs (no external beacons).
+ * - `font-src 'self' data:` — local/system fonts only.
+ * - `connect-src 'self' data: blob:` — IPC handles external providers; renderer only needs self/data/blob.
+ * - `media-src 'self' blob: data:` — audio/video from app, blobs, or data URIs (voice).
  * - `worker-src 'self' blob:` — workers from app or blobs (Monaco editor).
  * - `frame-src 'self' data: blob:` — the in-app file viewer renders the app's
  *   OWN generated files (PDF via Chromium's viewer, HTML/DOCX in a sandboxed
@@ -25,24 +36,7 @@ const log = createLogger('windows:lockdown')
  * - `base-uri 'self'` — prevent base-tag hijacking.
  * - `form-action 'self'` — forms can only submit to the app itself.
  */
-const CSP_POLICY = [
-  "default-src 'self'",
-  // 'unsafe-eval' is required by Monaco (the code editor) and some bundled deps
-  // at runtime. Crucially we still OMIT 'unsafe-inline' here, so injected inline
-  // <script> — the primary stored-XSS vector via agent/markdown output — is
-  // still blocked; only eval-family execution is permitted.
-  "script-src 'self' 'unsafe-eval'",
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob: https:",
-  "font-src 'self' data:",
-  "connect-src 'self' https: http://localhost:* ws://localhost:*",
-  "media-src 'self' blob: data:",
-  "worker-src 'self' blob:",
-  "frame-src 'self' data: blob:",
-  "object-src 'none'",
-  "base-uri 'self'",
-  "form-action 'self'"
-].join('; ')
+export const CSP_POLICY: string = RENDERER_CSP_POLICY
 
 /**
  * The permission allow/deny reference lists now live in `security/PermissionPolicy`
@@ -74,8 +68,6 @@ export { ALLOWED_PERMISSIONS, DENIED_PERMISSIONS } from '../security/PermissionP
  *   7. New renderer processes inherit the same restrictions.
  */
 export function applyWindowLockdown(win: BrowserWindow): void {
-  const devUrl = process.env.ELECTRON_RENDERER_URL
-
   // ONE trusted-entry predicate, shared with the IPC sender gate and the
   // permission handlers. This function used to carry its own copy that suffix-
   // matched `file:` paths and accepted the whole dev ORIGIN — so a crafted local
@@ -120,8 +112,12 @@ export function applyWindowLockdown(win: BrowserWindow): void {
     log.warn('rejected invalid certificate')
   })
 
-  // --- Disable devtools in production ---
-  if (!devUrl) {
+  // --- Disable devtools in packaged production builds ---
+  // Gate on Electron's immutable `app.isPackaged` rather than the mutable
+  // `ELECTRON_RENDERER_URL` env var (which a local caller could otherwise set
+  // on a packaged binary to bypass DevTools lockdown).
+  const isPackaged = typeof app?.isPackaged === 'boolean' ? app.isPackaged : true
+  if (isPackaged) {
     win.webContents.on('devtools-opened', () => {
       win.webContents.closeDevTools()
       log.warn('blocked devtools in production build')
@@ -142,16 +138,76 @@ export function applyWindowLockdown(win: BrowserWindow): void {
  * embedded agent browser, or CSP would break arbitrary browsed sites. The
  * embedded browser is isolated onto its own partition for exactly this reason.
  */
+/**
+ * True when `url` belongs to one of the app's own renderer origins/directories
+ * (derived from the pinned trusted renderer entries). Scoping CSP injection to
+ * app responses prevents clobbering third-party OAuth/preview pages that might
+ * ever share the session.
+ */
+export function isAppResponseUrl(url: string, entries: readonly string[] = trustedRendererEntries()): boolean {
+  if (!url || entries.length === 0) return false
+  let candidate: URL
+  try {
+    candidate = new URL(url)
+  } catch (err) {
+    void err
+    return false
+  }
+  for (const rawEntry of entries) {
+    let entry: URL
+    try {
+      entry = new URL(rawEntry)
+    } catch (err) {
+      void err
+      continue
+    }
+    if (entry.protocol === 'http:' || entry.protocol === 'https:') {
+      if (candidate.origin === entry.origin) return true
+    } else if (entry.protocol === 'file:') {
+      const slash = entry.pathname.lastIndexOf('/')
+      const dirPrefix = slash >= 0 ? entry.pathname.slice(0, slash + 1) : ''
+      if (candidate.protocol === 'file:' && dirPrefix !== '' && candidate.pathname.startsWith(dirPrefix)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Produce the response header map for a session response:
+ * - Non-app URLs are returned unmodified.
+ * - App URLs strip any pre-existing case-insensitive copies of the managed
+ *   security headers (`content-security-policy`, `x-frame-options`, etc.)
+ *   before writing canonical Title-Case headers so Chromium never sees
+ *   conflicting duplicate headers.
+ */
+export function buildCspResponseHeaders(
+  url: string,
+  responseHeaders: Record<string, string[]> | undefined,
+  entries?: readonly string[]
+): Record<string, string[]> | undefined {
+  if (!isAppResponseUrl(url, entries)) {
+    return responseHeaders
+  }
+  const next: Record<string, string[]> = {}
+  if (responseHeaders) {
+    for (const [key, value] of Object.entries(responseHeaders)) {
+      if (MANAGED_SECURITY_HEADERS.has(key.toLowerCase())) continue
+      next[key] = value
+    }
+  }
+  next['Content-Security-Policy'] = [CSP_POLICY]
+  next['X-Content-Type-Options'] = ['nosniff']
+  next['X-Frame-Options'] = ['DENY']
+  next['Referrer-Policy'] = ['strict-origin-when-cross-origin']
+  return next
+}
+
 export function applyCspHeaders(ses: Session): void {
   ses.webRequest.onHeadersReceived((details, callback) => {
     callback({
-      responseHeaders: {
-        ...details.responseHeaders,
-        'Content-Security-Policy': [CSP_POLICY],
-        'X-Content-Type-Options': ['nosniff'],
-        'X-Frame-Options': ['DENY'],
-        'Referrer-Policy': ['strict-origin-when-cross-origin']
-      }
+      responseHeaders: buildCspResponseHeaders(details.url, details.responseHeaders)
     })
   })
   log.info('CSP headers applied to app session')

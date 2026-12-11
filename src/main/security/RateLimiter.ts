@@ -25,8 +25,8 @@ export class RateLimiter {
 
   constructor() {
     this.gcTimer = setInterval(() => this.gc(), GC_INTERVAL_MS)
-    // Prevent the timer from keeping the process alive during shutdown.
-    if (this.gcTimer.unref) this.gcTimer.unref()
+    // Prevent the timer from keeping the process alive during shutdown/tests.
+    this.gcTimer.unref?.()
   }
 
   /**
@@ -84,12 +84,19 @@ export class RateLimiter {
     return this.hits.size
   }
 
-  /** Stop the background GC timer (call during app shutdown). */
+  /** True once {@link dispose} has cleared the background GC interval. */
+  get isDisposed(): boolean {
+    return this.gcTimer === null
+  }
+
+  /** Stop the background GC timer and release tracked state (call during shutdown). */
   dispose(): void {
     if (this.gcTimer) {
       clearInterval(this.gcTimer)
       this.gcTimer = null
     }
+    this.hits.clear()
+    this.lastAccess.clear()
   }
 
   /**

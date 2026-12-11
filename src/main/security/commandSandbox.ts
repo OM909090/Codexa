@@ -47,14 +47,44 @@ const log = createLogger('security:sandbox')
 
 /** Cached result of the one-time bwrap capability probe. */
 let bwrapUsable: boolean | null = null
+/** Ensures the non-Linux unsandboxed warning is logged once per process. */
+let nonLinuxWarned = false
+
+/**
+ * Returns a human-readable warning when OS-level command sandboxing is not
+ * active (macOS/Windows have no bwrap equivalent; Linux may lack bwrap or have
+ * it disabled via env), or null when sandboxing is available/unknown-active.
+ */
+export function getSandboxWarning(platform: NodeJS.Platform = process.platform): string | null {
+  if (platform !== 'linux') {
+    return `OS-level command sandboxing (bubblewrap) is not supported on ${platform}; jailed shell commands run without an OS filesystem sandbox.`
+  }
+  if (isDisabled()) {
+    return 'OS-level command sandboxing is disabled via CODEXA_DISABLE_SANDBOX; jailed shell commands run without an OS filesystem sandbox.'
+  }
+  if (bwrapUsable === false) {
+    return 'bubblewrap (bwrap) is unavailable on this host; jailed shell commands run without an OS filesystem sandbox.'
+  }
+  return null
+}
 
 /** True only on Linux with a working, permission-capable `bwrap`. Probed once. */
 export function sandboxAvailable(): boolean {
-  if (process.platform !== 'linux') return false
+  if (process.platform !== 'linux') {
+    if (!nonLinuxWarned) {
+      nonLinuxWarned = true
+      log.warn(getSandboxWarning(process.platform) ?? 'command sandbox unavailable on non-Linux platform')
+    }
+    return false
+  }
   if (isDisabled()) return false
   if (bwrapUsable !== null) return bwrapUsable
   bwrapUsable = probeBwrap()
-  log.info(bwrapUsable ? 'command sandbox active (bubblewrap)' : 'command sandbox unavailable — running commands unwrapped (install bubblewrap to enable)')
+  if (bwrapUsable) {
+    log.info('command sandbox active (bubblewrap)')
+  } else {
+    log.warn('command sandbox unavailable — running commands unwrapped (install bubblewrap to enable)')
+  }
   return bwrapUsable
 }
 
@@ -117,8 +147,7 @@ function isAncestorOrSelf(p: string, cwd: string): boolean {
 }
 
 /** Credential directories to overlay with an empty tmpfs inside the sandbox. */
-function sensitiveDirs(home: string): string[] {
-  const data = dataDir()
+export function sensitiveDirs(home: string, data: string = dataDir()): string[] {
   return [
     path.join(home, '.ssh'),
     path.join(home, '.aws'),
@@ -132,24 +161,34 @@ function sensitiveDirs(home: string): string[] {
     path.join(home, '.config', 'helm'),
     path.join(home, '.config', 'doctl'),
     path.join(home, '.local', 'share', 'keyrings'),
+    path.join(home, '.local', 'share', 'kwalletd'),
+    path.join(home, '.mozilla'),
+    path.join(home, '.chrome'),
     path.join(home, '.password-store'),
     path.join(home, '.terraform.d'),
     // The app's own private stores. The WhatsApp bridge/auth dirs hold linked
     // device session keys; identity holds owner/contact profiles; generations
-    // holds undo snapshots a command must not be able to tamper with.
+    // holds undo snapshots; logs/attachments/artifacts/knowledge/memory/skills
+    // contain private user data and executable skill definitions.
     path.join(data, 'whatsapp-mcp'),
     path.join(data, 'whatsapp-auth'),
     path.join(data, 'identity'),
-    path.join(data, 'generations')
+    path.join(data, 'generations'),
+    path.join(data, 'logs'),
+    path.join(data, 'attachments'),
+    path.join(data, 'artifacts'),
+    path.join(data, 'knowledge'),
+    path.join(data, 'memory'),
+    path.join(data, 'skills')
   ]
 }
 
 /** Secret FILES to overlay with /dev/null inside the sandbox. */
-function sensitiveFiles(home: string): string[] {
-  const data = dataDir()
+export function sensitiveFiles(home: string, data: string = dataDir()): string[] {
   return [
     path.join(data, 'settings.json'), // the app's own provider API keys
     path.join(data, 'mcp-servers.json'), // MCP server tokens & headers
+    path.join(data, 'call-devices.json'), // paired calling device credentials/tokens
     // Corrupt-settings backups are full copies of settings.json (secrets included).
     ...settingsBackups(data),
     // The database (and its live WAL/SHM sidecars) holds every transcript,
@@ -166,6 +205,8 @@ function sensitiveFiles(home: string): string[] {
     path.join(home, '.vault-token'),
     path.join(home, '.bash_history'),
     path.join(home, '.zsh_history'),
+    path.join(home, '.node_repl_history'),
+    path.join(home, '.python_history'),
     path.join(home, '.psql_history'),
     path.join(home, '.mysql_history')
   ]
@@ -183,8 +224,15 @@ function settingsBackups(data: string): string[] {
   }
 }
 
-/** Common writable build caches kept read/write in STRICT mode so installs work. */
-function writableCaches(home: string): string[] {
+/**
+ * Package-manager / toolchain caches mounted READ-ONLY in STRICT mode.
+ *
+ * Mounting `~/.npm`, `~/.cargo`, etc. read-write allowed a sandboxed command to
+ * persist poisoned `~/.npmrc` / cargo hooks / cached packages across runs.
+ * Keeping them `--ro-bind` lets builds read pre-populated caches without giving
+ * a jailed command a persistent write/execution vector outside the workspace.
+ */
+function readOnlyCaches(home: string): string[] {
   return [
     path.join(home, '.cache'),
     path.join(home, '.npm'),
@@ -201,6 +249,72 @@ function writableCaches(home: string): string[] {
 export interface SandboxedCommand {
   command: string
   args: string[]
+}
+
+export interface BuildBwrapArgsOptions {
+  shell: string
+  args: string[]
+  cwd: string
+  strict?: boolean
+  writable?: readonly string[]
+  home?: string
+  dataRoot?: string
+  dirExistsFn?: (p: string) => boolean
+  fileExistsFn?: (p: string) => boolean
+}
+
+/**
+ * Pure builder for the `bwrap` argument vector (exported for direct unit
+ * testing regardless of whether `bwrap` is installed on the test host).
+ */
+export function buildBwrapArgs(input: BuildBwrapArgsOptions): string[] {
+  const home = input.home ?? os.homedir()
+  const data = input.dataRoot ?? dataDir()
+  const cwd = path.resolve(input.cwd)
+  const strict = input.strict === true || isStrict()
+  const checkDirExists = input.dirExistsFn ?? dirExists
+  const checkFileExists = input.fileExistsFn ?? fileExists
+
+  const bwrap: string[] = []
+  if (strict) {
+    // Whole FS read-only; carve out writable workspace + ephemeral /tmp, and
+    // keep package caches read-only (never writable `--bind` on ~/.npm / ~/.cargo).
+    bwrap.push('--ro-bind', '/', '/')
+    bwrap.push('--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp')
+    bwrap.push('--bind', cwd, cwd)
+    for (const w of input.writable ?? []) {
+      const dir = path.resolve(w)
+      if (dir !== cwd && checkDirExists(dir)) bwrap.push('--bind', dir, dir)
+    }
+    for (const c of readOnlyCaches(home)) {
+      if (checkDirExists(c) && !isAncestorOrSelf(c, cwd)) bwrap.push('--ro-bind', c, c)
+    }
+  } else {
+    // Full read/write view (unchanged behaviour) — only credentials are hidden.
+    bwrap.push('--bind', '/', '/')
+    bwrap.push('--dev', '/dev', '--proc', '/proc')
+  }
+
+  // Hide credential directories unconditionally with empty tmpfs (even when a
+  // directory does not exist yet at spawn time, preventing pre-creation of
+  // ~/.ssh or app data subdirectories) — never hiding an ancestor of cwd or
+  // mounting tmpfs over an existing regular file.
+  for (const d of sensitiveDirs(home, data)) {
+    if (!isAncestorOrSelf(d, cwd) && !checkFileExists(d)) {
+      bwrap.push('--tmpfs', d)
+    }
+  }
+  // Hide credential files (overlay /dev/null) — never the cwd itself.
+  for (const f of sensitiveFiles(home, data)) {
+    if (checkFileExists(f) && path.resolve(f) !== cwd) {
+      bwrap.push('--ro-bind', '/dev/null', f)
+    }
+  }
+
+  bwrap.push('--die-with-parent', '--chdir', cwd)
+  bwrap.push('--', input.shell, ...input.args)
+
+  return bwrap
 }
 
 /**
@@ -220,40 +334,5 @@ export function buildSandboxedCommand(input: {
   writable?: readonly string[]
 }): SandboxedCommand | null {
   if (!sandboxAvailable()) return null
-  const home = os.homedir()
-  const cwd = path.resolve(input.cwd)
-  const strict = input.strict === true || isStrict()
-
-  const bwrap: string[] = []
-  if (strict) {
-    // Whole FS read-only; carve out writable workspace + scratch + caches.
-    bwrap.push('--ro-bind', '/', '/')
-    bwrap.push('--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp')
-    bwrap.push('--bind', cwd, cwd)
-    for (const w of input.writable ?? []) {
-      const dir = path.resolve(w)
-      if (dir !== cwd && dirExists(dir)) bwrap.push('--bind', dir, dir)
-    }
-    for (const c of writableCaches(home)) {
-      if (dirExists(c) && !isAncestorOrSelf(c, cwd)) bwrap.push('--bind', c, c)
-    }
-  } else {
-    // Full read/write view (unchanged behaviour) — only credentials are hidden.
-    bwrap.push('--bind', '/', '/')
-    bwrap.push('--dev', '/dev', '--proc', '/proc')
-  }
-
-  // Hide credential directories (empty tmpfs) — never one containing the cwd.
-  for (const d of sensitiveDirs(home)) {
-    if (dirExists(d) && !isAncestorOrSelf(d, cwd)) bwrap.push('--tmpfs', d)
-  }
-  // Hide credential files (overlay /dev/null) — never the cwd itself.
-  for (const f of sensitiveFiles(home)) {
-    if (fileExists(f) && path.resolve(f) !== cwd) bwrap.push('--ro-bind', '/dev/null', f)
-  }
-
-  bwrap.push('--die-with-parent', '--chdir', cwd)
-  bwrap.push('--', input.shell, ...input.args)
-
-  return { command: 'bwrap', args: bwrap }
+  return { command: 'bwrap', args: buildBwrapArgs(input) }
 }

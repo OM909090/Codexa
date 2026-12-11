@@ -59,12 +59,32 @@ const CREDENTIAL_PATTERNS: readonly RegExp[] = [
   /\.kube\/config\b/i,
   /\bkubeconfig\b/i,
   /\.docker\/config\.json\b/i,
-  // The app's own settings file, named directly rather than via its directory.
+  // The app's own settings/database/config stores, named directly rather than via directory.
   /\bsettings\.json\b/i,
+  /\bcodexa\.db(?:-(?:wal|shm|journal))?\b/i,
+  /\bmcp-servers\.json\b/i,
+  /\bcall-devices\.json\b/i,
+  /\/proc\/(?:self|\d+)\/environ\b/i,
   /\.env(?:\.[A-Za-z0-9_.-]+)?\b/i,
   /\.(?:pem|p12|pfx|jks|keystore)\b/i,
   /\bnetrc\b/i,
   /\.npmrc\b/i
+]
+
+/**
+ * Glob/wildcard obfuscations targeting protected credential paths (e.g.
+ * `cat ~/.ss?/id_rsa`, `cat ~/.ssh/id_rs*`, `cat ~/.aw?/credentials`) that
+ * avoid spelling the literal filename after normalization.
+ */
+const CREDENTIAL_GLOB_PATTERNS: readonly RegExp[] = [
+  /(?:^|[\s/])\.s(?:[s?*]|\[\S+?\])h(?:\/|$|\s)/i,
+  /(?:^|[\s/])\.ss[?*](?:\/|$|\s)/i,
+  /(?:^|[\s/])\.aw[?*](?:\/|$|\s)/i,
+  /(?:^|[\s/])\.gnup[?*](?:\/|$|\s)/i,
+  /(?:^|[\s/])\.npmr[?*](?:\/|$|\s)/i,
+  /(?:^|[\s/])\.kub[?*](?:\/|$|\s)/i,
+  /(?:^|[\s/])\.en[?*](?:\/|$|\s)/i,
+  /(?:^|[\s/])id_(?:rs[?*]|ed2551[?*]|ecds[?*]|ds[?*]|\*)/i
 ]
 
 /**
@@ -77,11 +97,21 @@ const CREDENTIAL_PATTERNS: readonly RegExp[] = [
  * embedded programs, the inline-program FORM is refused in jailed mode — the
  * same command written as a script file goes through the file tools, which have a
  * real path jail.
+ *
+ * Matches bare, glued (`python3 -c"..."`, `node -e"..."`), and clustered
+ * (`python3 -uc "..."`, `python3 -BSc "..."`) flags, plus Node preload/run
+ * flags (`--require`, `--import`, `--loader`, `--print`, `--run`, `--eval`) and
+ * Python stdlib code-exec modules (`python3 -m timeit`, `python3 -m pdb`, etc.).
  */
 const INLINE_PROGRAM_RE =
-  // Flags: -c (python/sh), -e (perl/ruby/node), -r (php/node preload), -E (perl),
-  // -p (perl loop), --eval / --command long forms.
-  /\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php|lua|Rscript|osascript|pwsh|powershell)\b[^|;&\n]*\s(?:-[cerEp]\b|--(?:eval|command)\b)/i
+  /\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php|lua|Rscript|osascript|pwsh|powershell)\b[^|;&\n]*\s(?:-[cerEp](?![a-z]*version\b)|-[bBdEhiIOPqsSuvVxR]+c|--(?:eval|command|print|require|import|loader|experimental-loader|run|input-type)(?:=|\s|$))/i
+
+/**
+ * Python `-m <stdlib-exec-module>` invocations (bare, glued `-mtimeit`, or
+ * clustered `-umtimeit`) that evaluate arbitrary inline code in jailed mode.
+ */
+const PYTHON_INLINE_MODULE_RE =
+  /\bpython[0-9.]*\b[^|;&\n]*\s-[bBdEhiIOPqsSuvVxR]*m\s*(?:timeit|pdb|bdb|code|codeop|idlelib|pydoc|webbrowser|http\.server|smtpd|ftplib|telnetlib|subprocess|os|shutil|runpy|cprofile|profile|trace|ctypes|pickle|base64|uu)\b/i
 
 /**
  * The SAME "code we can't scan" form, delivered through a HEREDOC or stdin
@@ -98,11 +128,90 @@ const INLINE_PROGRAM_RE =
 const HEREDOC_PROGRAM_RE =
   /\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php|lua|Rscript|osascript|pwsh|powershell)\b[^|;&\n]*<<-?\s*\\?['"]?[A-Za-z_]/i
 
+/**
+ * Here-string (`<<<`) feeding inline code directly to an interpreter or shell
+ * (e.g. `python3 <<< 'import os; ...'`, `node <<< '...'`, `bash <<< '...'`).
+ */
+const HERESTRING_PROGRAM_RE =
+  /\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php|lua|Rscript|osascript|pwsh|powershell|sh|bash|zsh|dash)\b[^|;&\n]*<<</i
+
+/**
+ * Process substitution (`<(...)`) supplying a synthetic script stream to an
+ * interpreter or shell (e.g. `python3 <(echo "...")`, `bash <(printf ...)`).
+ */
+const PROCESS_SUB_PROGRAM_RE =
+  /\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php|lua|Rscript|osascript|pwsh|powershell|sh|bash|zsh|dash|source)\b[^|;&\n]*<\(/i
+
 /** `base64`/`xxd`/`uudecode` piped into a shell — an opaque payload. */
-const OPAQUE_DECODE_RE = /\b(?:base64|base32|xxd|uudecode|openssl\s+enc)\b[^|;&\n]*\|[^|;&\n]*\b(?:sh|bash|zsh|dash|python[0-9.]*|node|perl)\b/i
+const OPAQUE_DECODE_RE = /\b(?:base64|base32|xxd|uudecode|openssl\s+enc|tr|rev|od|awk|sed)\b[^|;&\n]*\|[^|;&\n]*\b(?:sh|bash|zsh|dash|ksh|python[0-9.]*|node|deno|bun|perl|ruby|php)\b/i
 
 /** `curl`/`wget` piped straight into an interpreter — remote code execution. */
-const PIPE_TO_SHELL_RE = /\b(?:curl|wget|fetch)\b[^|;&\n]*\|[^|;&\n]*\b(?:sh|bash|zsh|dash|python[0-9.]*|node|perl|ruby)\b/i
+const PIPE_TO_SHELL_RE = /\b(?:curl|wget|fetch)\b[^|;&\n]*\|[^|;&\n]*\b(?:sh|bash|zsh|dash|ksh|python[0-9.]*|node|deno|bun|perl|ruby|php)\b/i
+
+/**
+ * Any command piping stdin directly into a non-shell scripting interpreter
+ * (`echo ... | python3`, `printf ... | node`, `cat ... | perl`), or emitting
+ * opaque strings into a shell (`echo ... | sh`, `printf ... | bash`).
+ */
+const PIPE_TO_INTERPRETER_RE =
+  /(?:\|[^|;&\n]*\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php|lua|Rscript|osascript|pwsh|powershell)\b|\b(?:echo|printf|cat)\b[^|;&\n]*\|[^|;&\n]*\b(?:sh|bash|zsh|dash|ksh)\b)/i
+
+/**
+ * Decode bash/zsh ANSI-C `$'...'` escape sequences (`\x2e`, `\056`, `\u002e`,
+ * etc.) so obfuscated paths like `$'\x2essh'/id_rsa` are scanned as `.ssh/id_rsa`.
+ */
+function decodeAnsiCQuotes(command: string): string {
+  return command.replace(/\$'((?:\\.|[^'\\])*)'/g, (_match, body: string) =>
+    body.replace(/\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([0-7]{1,3})|([abefnrtv\\'"?]))/g, (
+      _esc,
+      hex: string | undefined,
+      u4: string | undefined,
+      u8: string | undefined,
+      oct: string | undefined,
+      simple: string | undefined
+    ) => {
+      if (hex !== undefined) return String.fromCharCode(parseInt(hex, 16))
+      if (u4 !== undefined) return String.fromCharCode(parseInt(u4, 16))
+      if (u8 !== undefined) {
+        const cp = parseInt(u8, 16)
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+      }
+      if (oct !== undefined) return String.fromCharCode(parseInt(oct, 8) & 0xff)
+      switch (simple) {
+        case 'n': return '\n'
+        case 'r': return '\r'
+        case 't': return '\t'
+        case '\\': return '\\'
+        case "'": return "'"
+        case '"': return '"'
+        default: return simple ?? ''
+      }
+    })
+  )
+}
+
+/**
+ * Expand simple brace-list obfuscations like `/.{ssh,aws}/id_rsa` and
+ * single-character bracket globs like `/.ss[h]/id_rsa` so the underlying
+ * credential path names become visible to the scanner.
+ */
+function expandSimpleGlobsAndBraces(input: string): string {
+  let s = input
+  // Single-character bracket classes: `[h]` -> `h`, `[.]` -> `.`
+  s = s.replace(/\[([^\s\]^!-])\]/g, '$1')
+  // Brace expansion: `prefix{a,b}suffix` -> `prefixasuffix prefixbsuffix`
+  // Run up to 3 passes to unwind shallow nested/adjacent braces safely.
+  for (let pass = 0; pass < 3; pass++) {
+    const next = s.replace(/([^\s/;,|&]*)\{([^{}\s]+)\}([^\s;,|&]*)/g, (full, pre: string, inner: string, post: string) => {
+      if (!inner.includes(',')) return `${pre}${inner}${post}`
+      const parts = inner.split(',').slice(0, 16)
+      return parts.map((p) => `${pre}${p}${post}`).join(' ')
+    })
+    if (next === s) break
+    s = next
+  }
+  return s
+}
 
 /**
  * Normalize a command string BEFORE deny-scanning it, so the scan matches what
@@ -112,6 +221,8 @@ const PIPE_TO_SHELL_RE = /\b(?:curl|wget|fetch)\b[^|;&\n]*\|[^|;&\n]*\b(?:sh|bas
  * Every one of these was a working bypass of the raw-string scan:
  *   • `$HOME/.ssh/id_rsa`, `${HOME}/…`, `~/…`   → the pattern needs a literal path
  *   • `cat ~/.ss''h/id_rsa`, `"i"d_rsa`         → quote splitting breaks `\b.ssh\b`
+ *   • `cat ~/$'\x2essh'/id_rsa`                 → ANSI-C hex/octal escapes
+ *   • `cat ~/.ss[h]/id_rsa`, `/.{ssh,aws}/…`    → bracket/brace obfuscation
  *   • `cat  ~/.ssh//id_rsa`, `~/./.ssh/`        → separator noise
  *   • `${IFS}` in place of a space
  *   • backslash line-continuations mid-token
@@ -121,6 +232,8 @@ const PIPE_TO_SHELL_RE = /\b(?:curl|wget|fetch)\b[^|;&\n]*\|[^|;&\n]*\b(?:sh|bas
  */
 function normalizeForScan(command: string, home: string): string {
   let s = command
+  // Decode ANSI-C `$'...'` escapes BEFORE stripping quotes/backslashes.
+  s = decodeAnsiCQuotes(s)
   // Join backslash-newline continuations, then collapse `${IFS}` and friends.
   s = s.replace(/\\\r?\n/g, '')
   s = s.replace(/\$\{IFS\}|\$IFS/g, ' ')
@@ -131,6 +244,8 @@ function normalizeForScan(command: string, home: string): string {
   // (`.ss''h`, `"i"d_rsa`, `id\_rsa`) collapses back to the plain name.
   s = s.replace(/['"`]/g, '')
   s = s.replace(/\\(.)/g, '$1')
+  // Unwrap single-char bracket globs and brace expansions.
+  s = expandSimpleGlobsAndBraces(s)
   // Collapse duplicate and same-directory separators.
   s = s.replace(/\/{2,}/g, '/')
   s = s.replace(/\/\.\//g, '/')
@@ -212,21 +327,142 @@ function stripHeredocBodies(command: string): string {
 }
 
 /**
+ * Extract shell command segments with quote/escape awareness and recursively
+ * inspect `$(...)` and backtick command substitutions (outside single quotes).
+ *
+ * Avoids false positives on `;` / `|` inside quoted string arguments (e.g.
+ * `echo "a; import b"`) while catching obfuscated subshell invocations such as
+ * `echo $(xdotool getactivewindow)` or ``x=`scrot /tmp/s.png` ``.
+ */
+function extractShellCommandSegments(input: string, depth = 0): string[][] {
+  if (depth > 8) return []
+  const segments: string[][] = []
+  let currentSegment: string[] = []
+  let currentToken = ''
+  let inSingle = false
+  let inDouble = false
+
+  const flushToken = (): void => {
+    if (currentToken.length > 0) {
+      currentSegment.push(currentToken)
+      currentToken = ''
+    }
+  }
+  const flushSegment = (): void => {
+    flushToken()
+    if (currentSegment.length > 0) {
+      segments.push(currentSegment)
+      currentSegment = []
+    }
+  }
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charAt(i)
+    if (inSingle) {
+      if (ch === "'") inSingle = false
+      else currentToken += ch
+      continue
+    }
+    if (ch === '\\' && i + 1 < input.length) {
+      currentToken += input.charAt(i + 1)
+      i++
+      continue
+    }
+    // Command substitution `$(...)` is active both unquoted and inside double quotes.
+    if (ch === '$' && input[i + 1] === '(') {
+      let nest = 1
+      let j = i + 2
+      let subSingle = false
+      let subDouble = false
+      while (j < input.length && nest > 0) {
+        const c = input.charAt(j)
+        if (subSingle) {
+          if (c === "'") subSingle = false
+        } else if (c === '\\') {
+          j++
+        } else if (subDouble) {
+          if (c === '"') subDouble = false
+        } else if (c === "'") {
+          subSingle = true
+        } else if (c === '"') {
+          subDouble = true
+        } else if (c === '(') {
+          nest++
+        } else if (c === ')') {
+          nest--
+          if (nest === 0) break
+        }
+        j++
+      }
+      const inner = input.slice(i + 2, j)
+      segments.push(...extractShellCommandSegments(inner, depth + 1))
+      i = j
+      continue
+    }
+    // Legacy backtick substitution `` `...` `` is active both unquoted and inside double quotes.
+    if (ch === '`') {
+      let j = i + 1
+      let inner = ''
+      while (j < input.length) {
+        const c = input.charAt(j)
+        if (c === '\\' && j + 1 < input.length) {
+          inner += input.charAt(j + 1)
+          j += 2
+          continue
+        }
+        if (c === '`') break
+        inner += c
+        j++
+      }
+      segments.push(...extractShellCommandSegments(inner, depth + 1))
+      i = j
+      continue
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false
+      else currentToken += ch
+      continue
+    }
+    if (ch === "'") {
+      inSingle = true
+      continue
+    }
+    if (ch === '"') {
+      inDouble = true
+      continue
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r' || ch === '|' || ch === '&') {
+      flushSegment()
+      if ((ch === '|' || ch === '&') && input[i + 1] === ch) i++
+      continue
+    }
+    if (ch === '(' || ch === ')') {
+      flushSegment()
+      continue
+    }
+    if (/\s/.test(ch)) {
+      flushToken()
+      continue
+    }
+    currentToken += ch
+  }
+  flushSegment()
+  return segments
+}
+
+/**
  * The GUI-control binary a command would actually run, or null. Splits the
- * command on shell separators and, per segment, skips leading `VAR=val`
- * assignments and known wrappers (sudo/env/…) before matching the BASENAME of
- * the first real token. So `xdotool …`, `/usr/bin/xdotool …`, `sudo ydotool …`
- * and `foo && gnome-screenshot …` all match, while a mere substring inside an
- * unrelated argument (e.g. a path that contains "import") does not.
+ * command with shell-quote awareness and inspects `$(...)` / backtick
+ * command substitutions, skipping leading `VAR=val` assignments and known
+ * wrappers (sudo/env/…) before matching the BASENAME of the first real token.
  *
  * Heredoc bodies are stripped FIRST (see {@link stripHeredocBodies}) so a
  * language keyword inside an embedded script — most notably a Python `import` —
  * is never mistaken for the ImageMagick `import` binary.
  */
-function guiControlBinary(command: string): string | null {
-  const segments = stripHeredocBodies(command).split(/(?:\|\||&&|[;\n|&])+/)
-  for (const seg of segments) {
-    const tokens = seg.trim().split(/\s+/).filter(Boolean)
+export function guiControlBinary(command: string): string | null {
+  const segments = extractShellCommandSegments(stripHeredocBodies(command))
+  for (const tokens of segments) {
     let i = 0
     for (; i < tokens.length; i++) {
       const t = tokens[i]
@@ -369,29 +605,46 @@ export function createShellTools(
         // `cat /home/me/.ssh/id_rsa` all sail past patterns that only ever
         // matched the `~`-less, quote-free, relative spelling.
         const scanned = normalizeForScan(command, os.homedir())
-        if (CREDENTIAL_PATTERNS.some((re) => re.test(scanned))) {
+        if (
+          CREDENTIAL_PATTERNS.some((re) => re.test(scanned)) ||
+          CREDENTIAL_GLOB_PATTERNS.some((re) => re.test(scanned))
+        ) {
           return Promise.resolve({
             text: 'Refused: this command references a protected credential path (ssh keys, cloud credentials, .env/PEM files, or Codexa config/auth). Turn on "Full access" in the composer to allow it, or handle secrets directly.',
             isError: true
           })
         }
-        // An inline program or an opaque decode pipeline defeats the scan above
-        // by construction, so the FORM is refused rather than its contents
-        // guessed at. Writing the same logic to a file goes through the file
-        // tools, which enforce a real path jail.
-        if (INLINE_PROGRAM_RE.test(scanned) || HEREDOC_PROGRAM_RE.test(scanned)) {
+        // An inline program, here-string, process substitution, or heredoc-fed
+        // interpreter defeats the scan above by construction, so the FORM is
+        // refused rather than its contents guessed at. Writing the same logic to
+        // a file goes through the file tools, which enforce a real path jail.
+        if (
+          INLINE_PROGRAM_RE.test(command) ||
+          INLINE_PROGRAM_RE.test(scanned) ||
+          PYTHON_INLINE_MODULE_RE.test(command) ||
+          PYTHON_INLINE_MODULE_RE.test(scanned) ||
+          HEREDOC_PROGRAM_RE.test(scanned) ||
+          HERESTRING_PROGRAM_RE.test(command) ||
+          HERESTRING_PROGRAM_RE.test(scanned) ||
+          PROCESS_SUB_PROGRAM_RE.test(command) ||
+          PROCESS_SUB_PROGRAM_RE.test(scanned)
+        ) {
           return Promise.resolve({
             text:
-              'Refused: inline interpreter programs (`python -c`, `node -e`, `perl -e`, or a `python3 <<EOF` heredoc, …) ' +
+              'Refused: inline interpreter programs (`python -c`, `node -e`, `perl -e`, here-strings `<<<`, process substitution `<(...)`, or a `python3 <<EOF` heredoc, …) ' +
               'are not allowed in jailed mode — the code they carry cannot be checked against the protected-path rules. ' +
               'Write the script with write_file and run that file instead, or turn on "Full access" in the composer.',
             isError: true
           })
         }
-        if (OPAQUE_DECODE_RE.test(scanned) || PIPE_TO_SHELL_RE.test(scanned)) {
+        if (
+          OPAQUE_DECODE_RE.test(scanned) ||
+          PIPE_TO_SHELL_RE.test(scanned) ||
+          PIPE_TO_INTERPRETER_RE.test(scanned)
+        ) {
           return Promise.resolve({
             text:
-              'Refused: piping decoded or downloaded content straight into a shell hides what will actually run. ' +
+              'Refused: piping decoded, downloaded, or inline content straight into an interpreter or shell hides what will actually run. ' +
               'Fetch or decode to a file first, show it, then run it — or turn on "Full access" in the composer.',
             isError: true
           })

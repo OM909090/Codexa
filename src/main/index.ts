@@ -8,7 +8,11 @@ import { join } from 'node:path'
 import { initFileLogging, disposeFileLogging } from './core/fileLogger'
 import { installConsoleGuard, isLostConsoleError } from './core/consoleGuard'
 import { installCorrelation } from './core/correlation'
-import { configureTrustedSenderEntries, isTrustedSenderUrl } from './security/IpcSenderGuard'
+import {
+  configureTrustedSenderEntries,
+  configureTrustedSenderMode,
+  isTrustedSenderUrl
+} from './security/IpcSenderGuard'
 import { decideAppPermission } from './security/PermissionPolicy'
 import { createBackend, type BackendContext } from './backend/createBackend'
 import { reportError } from './core/ErrorReporter'
@@ -115,8 +119,11 @@ app.setName('Codexa')
 
 // Pin the EXACT packaged renderer entry URLs so the IPC sender-trust gate can
 // reject any other local file (a suffix check alone would trust
-// file:///tmp/evil/renderer/index.html). Prod only; dev uses the origin check.
-if (!process.env.ELECTRON_RENDERER_URL) {
+// file:///tmp/evil/renderer/index.html). Gate dev fallback strictly on
+// `!app.isPackaged` so launching a packaged binary with ELECTRON_RENDERER_URL
+// can never hijack sender verification.
+configureTrustedSenderMode({ isPackaged: app.isPackaged })
+if (app.isPackaged || !process.env.ELECTRON_RENDERER_URL) {
   // Exactly the two entries the app builds and loads. The overlay entry was
   // pinned here after its source and its HTML were deleted, which kept a live
   // trust grant for a document this app can no longer legitimately load — trust

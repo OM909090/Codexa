@@ -6,8 +6,8 @@
   "license": "MIT",
   "main": "./out/main/index.js",
   "scripts": {
-    "dev": "electron-vite dev",
-    "predev": "node scripts/ensure-native-abi.mjs electron",
+    "dev": "vite --port 3000 --host 0.0.0.0",
+    "dev:electron": "node scripts/ensure-native-abi.mjs electron && electron-vite dev",
     "start": "electron-vite preview",
     "prestart": "node scripts/ensure-native-abi.mjs electron",
     "build": "electron-vite build",

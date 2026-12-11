@@ -11,6 +11,10 @@
  *   - Control character stripping from string values (null bytes, etc.).
  */
 
+import { createLogger } from '@shared/logger'
+
+const log = createLogger('security:sanitizer')
+
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
 
 /** Maximum nesting depth before sanitization refuses to recurse deeper. */
@@ -22,8 +26,15 @@ const MAX_NODES = 50_000
 /** Maximum individual string length preserved during sanitization. */
 const MAX_STRING_LENGTH = 1_048_576 // 1 MiB per string
 
-/** Control characters that should never appear in sanitized text values. */
-const CONTROL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g
+/**
+ * Control and directional spoofing characters that must never appear in
+ * sanitized text values:
+ *   - C0 controls (except \t, \n, \r) + DEL (\x7F)
+ *   - C1 controls (\u0080-\u009F, including 8-bit CSI \u009B)
+ *   - Unicode BiDi overrides / isolates / marks (Trojan Source spoofing)
+ */
+const CONTROL_CHAR_RE =
+  /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0080-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g
 
 export class InputSanitizer {
   /**
@@ -44,7 +55,7 @@ export class InputSanitizer {
     return s.length > max ? s.slice(0, max) : s
   }
 
-  /** Strip control characters from a string (preserves \t, \n, \r). */
+  /** Strip C0/C1 control characters and BiDi overrides from a string (preserves \t, \n, \r). */
   stripControlChars(s: string): string {
     return s.replace(CONTROL_CHAR_RE, '')
   }
@@ -74,12 +85,15 @@ export class InputSanitizer {
       if (typeof value === 'string') {
         let s = value
         if (s.length > MAX_STRING_LENGTH) {
+          log.warn('truncated oversized string during sanitization', {
+            originalLength: s.length,
+            maxLength: MAX_STRING_LENGTH
+          })
           s = s.slice(0, MAX_STRING_LENGTH)
         }
-        // Strip ALL C0/C7 control characters (not just NUL) — terminal escape
-        // sequences, backspace, form-feed, DEL, etc. are all injection vectors
-        // (log spoofing, ANSI escape abuse, TTY control). \t, \n, \r are
-        // preserved by stripControlChars so legitimate whitespace survives.
+        // Strip C0/C1 controls and BiDi overrides — terminal escape sequences,
+        // 8-bit CSI, Trojan Source overrides, NUL, DEL, etc. are all injection
+        // vectors. \t, \n, \r are preserved so legitimate text survives.
         // (Called unconditionally: `.test()` on a global regex is stateful, so
         // guarding with it would intermittently miss leading control chars.)
         return this.stripControlChars(s)
@@ -105,13 +119,51 @@ export class InputSanitizer {
       return out
     }
 
-    // Well-known non-plain objects collapse to a safe primitive representation.
-    // (Handled before the generic rebuild so their internal slots aren't lost.)
+    // Well-known non-plain objects: preserve binary/collection types and guard
+    // invalid Dates so they neither crash nor collapse into `{}` / indexed objects.
     if (value instanceof Date) {
-      return value.toISOString()
+      return Number.isFinite(value.getTime()) ? value.toISOString() : null
     }
     if (value instanceof RegExp) {
       return value.source
+    }
+    if (Buffer.isBuffer(value)) {
+      const copy = Buffer.from(value)
+      seen.set(value, copy)
+      return copy
+    }
+    if (ArrayBuffer.isView(value)) {
+      const sliced = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength)
+      if (value instanceof DataView) {
+        const copy = new DataView(sliced)
+        seen.set(value, copy)
+        return copy
+      }
+      const TypedCtor = value.constructor as new (buf: ArrayBuffer) => ArrayBufferView
+      const copy = new TypedCtor(sliced)
+      seen.set(value, copy)
+      return copy
+    }
+    if (value instanceof ArrayBuffer) {
+      const copy = value.slice(0)
+      seen.set(value, copy)
+      return copy
+    }
+    if (value instanceof Map) {
+      const out = new Map<unknown, unknown>()
+      seen.set(value, out)
+      for (const [k, v] of value.entries()) {
+        out.set(this.scrub(k, seen, depth + 1, state), this.scrub(v, seen, depth + 1, state))
+      }
+      return out
+    }
+    if (value instanceof Set) {
+      const out = new Set<unknown>()
+      seen.set(value, out)
+      for (const item of value.values()) {
+        out.add(this.scrub(item, seen, depth + 1, state))
+      }
+      return out
     }
 
     // Rebuild EVERY remaining object — plain, prototype-polluted, or a class

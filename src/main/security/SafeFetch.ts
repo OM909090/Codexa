@@ -204,15 +204,27 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
       }
       throw new SafeFetchError(err instanceof Error ? err.message : String(err), 'network')
     }
-    // Redirect: only headers were read — release the deadline and dispatcher.
+    // Redirect: cancel unread body before releasing the deadline and dispatcher.
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location')
       if (loc) {
         clearTimeout(timer)
         opts.signal?.removeEventListener('abort', onAbort)
+        if (res.body) {
+          await res.body.cancel().catch((err: unknown) => {
+            log.debug('redirect body cancel failed:', err)
+          })
+        }
         closeDispatcher(dispatch)
         if (hop === maxRedirects) throw new SafeFetchError('too many redirects', 'redirect')
-        current = new URL(loc, url).toString()
+        try {
+          current = new URL(loc, url).toString()
+        } catch (err) {
+          throw new SafeFetchError(
+            `malformed redirect Location: ${err instanceof Error ? err.message : String(err)}`,
+            'redirect'
+          )
+        }
         continue
       }
       // no Location → fall through and read the (error) body

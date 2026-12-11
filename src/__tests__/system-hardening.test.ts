@@ -122,7 +122,7 @@ describe('McpCommandValidator', () => {
 
   it('allows safe environment variables', () => {
     const v = new McpCommandValidator()
-    expect(v.validate('npx', ['pkg'], { PATH: '/usr/bin', HOME: '/home/user' }).ok).toBe(true)
+    expect(v.validate('npx', ['pkg'], { PATH: '/usr/bin', NODE_ENV: 'production' }).ok).toBe(true)
   })
 })
 

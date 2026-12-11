@@ -46,6 +46,26 @@ const log = createLogger('security:ipc-sender')
  */
 let trustedEntryUrls: readonly string[] = []
 
+/**
+ * Whether fallback to `ELECTRON_RENDERER_URL` is permitted when no packaged
+ * entry URLs are pinned.
+ *
+ * Defaults to `false` (fail-closed): before boot initializes sender trust, or
+ * in any packaged build (`app.isPackaged === true`), `ELECTRON_RENDERER_URL`
+ * is NEVER consulted even if set in the process environment. Only an explicit
+ * unpackaged dev boot (`configureTrustedSenderMode({ isPackaged: false })`)
+ * may enable dev-server fallback.
+ */
+let allowDevFallback = false
+
+/**
+ * Configure whether the process is running as a packaged production build.
+ * Must be called once at boot using Electron's immutable `app.isPackaged`.
+ */
+export function configureTrustedSenderMode(options: { isPackaged: boolean }): void {
+  allowDevFallback = !options.isPackaged
+}
+
 /** Pin the exact packaged entry file URLs (call once at boot, prod only). */
 export function configureTrustedSenderEntries(hrefs: string[]): void {
   trustedEntryUrls = [...hrefs]
@@ -63,6 +83,7 @@ const recentViolations: { url: string; channel: string; timestamp: number }[] = 
  * value would then authorize the wrong origin.
  */
 function devEntryUrls(): readonly string[] {
+  if (!allowDevFallback) return []
   const raw = process.env.ELECTRON_RENDERER_URL
   if (!raw) return []
   const entries = rendererEntryUrlsForDev(raw)
@@ -200,7 +221,7 @@ function recordViolation(url: string, channel: string): void {
   })
 }
 
-/** Get recent violations (for security dashboard/audit). */
+/** Get recent violations (for security dashboard/audit). Returns a defensive copy. */
 export function getRecentViolations(): readonly { url: string; channel: string; timestamp: number }[] {
-  return recentViolations
+  return recentViolations.map((entry) => ({ ...entry }))
 }

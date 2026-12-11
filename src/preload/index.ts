@@ -10,6 +10,7 @@ function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
  *  listener per channel so persistent multi-workspace views never exceed
  *  EventEmitter MaxListeners or duplicate contextBridge crossings. */
 const channelSubs = new Map<string, Set<(...args: unknown[]) => void>>()
+const channelHandlers = new Map<string, (e: IpcRendererEvent, ...args: unknown[]) => void>()
 
 /** Subscribe to a push channel; returns an unsubscribe function. */
 function on(channel: string, cb: (...args: never[]) => void): () => void {
@@ -18,7 +19,7 @@ function on(channel: string, cb: (...args: never[]) => void): () => void {
   if (!subs) {
     subs = new Set()
     channelSubs.set(channel, subs)
-    ipcRenderer.on(channel, (_e: IpcRendererEvent, ...args: unknown[]) => {
+    const handler = (_e: IpcRendererEvent, ...args: unknown[]): void => {
       for (const listener of [...(channelSubs.get(channel) ?? [])]) {
         try {
           listener(...args)
@@ -26,11 +27,23 @@ function on(channel: string, cb: (...args: never[]) => void): () => void {
           console.error(`[preload] listener error on ${channel}:`, err)
         }
       }
-    })
+    }
+    channelHandlers.set(channel, handler)
+    ipcRenderer.on(channel, handler)
   }
   subs.add(fn)
   return () => {
-    subs?.delete(fn)
+    const current = channelSubs.get(channel)
+    if (!current) return
+    current.delete(fn)
+    if (current.size === 0) {
+      channelSubs.delete(channel)
+      const handler = channelHandlers.get(channel)
+      if (handler) {
+        ipcRenderer.removeListener(channel, handler)
+        channelHandlers.delete(channel)
+      }
+    }
   }
 }
 

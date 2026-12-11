@@ -73,7 +73,7 @@ describe('unsafePathEntry — PATH entry validation', () => {
 
 describe('McpCommandValidator — PATH', () => {
   it('still allows a safe PATH (the documented behaviour)', () => {
-    expect(ok({ PATH: '/usr/bin', HOME: '/home/user' })).toBe(true)
+    expect(ok({ PATH: '/usr/bin', TZ: 'UTC' })).toBe(true)
   })
 
   it('refuses a PATH that hijacks name resolution', () => {
@@ -125,7 +125,9 @@ describe('McpCommandValidator — newly blocked injection variables', () => {
 
   it('still allows ordinary configuration variables', () => {
     // Hardening must not make legitimate MCP servers unlaunchable.
-    expect(ok({ HOME: '/home/user', LANG: 'en_US.UTF-8', API_BASE: 'https://api.example.com', LOG_LEVEL: 'debug' })).toBe(true)
+    // (HOME is intentionally excluded: overriding HOME redirects ~/.gitconfig,
+    // ~/.npmrc, ~/.ssh, etc. — see BUG-015.)
+    expect(ok({ TZ: 'UTC', LANG: 'en_US.UTF-8', API_BASE: 'https://api.example.com', LOG_LEVEL: 'debug' })).toBe(true)
   })
 })
 

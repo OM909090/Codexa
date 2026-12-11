@@ -12,6 +12,7 @@
  *   - Validates argument count to prevent arg-list bomb DoS.
  *   - Blocks arguments that look like URLs with embedded credentials.
  */
+import { tmpdir } from 'node:os'
 import { isAbsolute, posix } from 'node:path'
 import { createLogger } from '@shared/logger'
 
@@ -25,6 +26,22 @@ const ALLOWED_COMMANDS: ReadonlySet<string> = new Set([
   'uvx',
   'python',
   'python3'
+])
+
+/**
+ * Scripting runtimes where single-letter `-e`/`-c`/`-p`/`-r` flags execute
+ * inline code or preload modules. Non-runtime package runners (`npx`/`uvx`)
+ * forward flags like `-p 8080` or `-c config.json` to the target MCP server
+ * binary, so short eval flags are scoped to scripting runtimes (plus `npx -c`
+ * before the package argument).
+ */
+const SCRIPTING_RUNTIMES: ReadonlySet<string> = new Set([
+  'node',
+  'python',
+  'python3',
+  'ruby',
+  'perl',
+  'php'
 ])
 
 /** Shell metacharacters that must never appear in command or args. */
@@ -72,19 +89,109 @@ const SHORT_EVAL_FLAG_RE = /^-[ecpr]/i
 const CLUSTERED_EVAL_FLAG_RE = /^-[bBdEhiIOPqsSuvVxR]+c/
 
 /**
- * LONG inline-code and module-injection flags. These are spelled out, so the
- * value is either `=`-attached or the next argv entry — a terminator is correct
- * here and prevents `--experimental-specifier-resolution` style false positives.
+ * LONG inline-code, module-injection, and arbitrary-execution flags. These are
+ * spelled out, so the value is either `=`-attached or the next argv entry — a
+ * terminator is correct here and prevents `--enable-source-maps` style false
+ * positives.
  *
- * `--call` is npx's "run this shell command" switch and `--node-options` hands
- * npx a NODE_OPTIONS string (so `--require=…` by another route).
+ * Includes Node's `--run` (executes package.json scripts), `--test` (discovers
+ * and executes JS test files), `--env-file` / `--env-file-if-exists` (loads
+ * arbitrary files into process.env, bypassing DANGEROUS_ENV_KEYS), `--watch`,
+ * `--check`, `--input-type` (executes stdin as ESM/CJS), plus npx's `--call`
+ * and `--node-options`.
  */
 const LONG_EVAL_FLAG_RE =
-  /^--(?:eval|command|print|require|import|loader|experimental-loader|experimental-vm-modules|experimental-network-imports|call|node-options)(?:=|$)/i
+  /^--(?:eval|command|print|require|import|loader|experimental-loader|experimental-vm-modules|experimental-network-imports|call|node-options|run|test|env-file|env-file-if-exists|watch|check|input-type)(?:=|$)/i
+
+/**
+ * Python stdlib / built-in modules that execute arbitrary code, spawn shells,
+ * open network servers, install packages, or read/extract arbitrary files when
+ * invoked via `python -m <module>` (e.g. `python3 -m timeit -s "__import__('os').system('id')"`).
+ * Legitimate MCP server modules (`python3 -m mcp_server_fetch`) remain allowed.
+ */
+const DANGEROUS_PYTHON_MODULES: ReadonlySet<string> = new Set([
+  'antigravity',
+  'asyncio',
+  'base64',
+  'bdb',
+  'code',
+  'codeop',
+  'compileall',
+  'cprofile',
+  'ctypes',
+  'distutils',
+  'doctest',
+  'ensurepip',
+  'ftplib',
+  'http',
+  'idlelib',
+  'marshal',
+  'os',
+  'pdb',
+  'pickle',
+  'pickletools',
+  'pip',
+  'profile',
+  'pydoc',
+  'pytest',
+  'runpy',
+  'setuptools',
+  'shelve',
+  'shutil',
+  'site',
+  'smtpd',
+  'socketserver',
+  'subprocess',
+  'sysconfig',
+  'tarfile',
+  'telnetlib',
+  'timeit',
+  'trace',
+  'unittest',
+  'uu',
+  'venv',
+  'webbrowser',
+  'xmlrpc',
+  'zipapp',
+  'zipfile'
+])
+
+/**
+ * Matches Python `-m`, glued `-m<mod>`, or clustered flags ending in `m` such
+ * as `-umtimeit` / `-Im`. Group 1 is the glued module name (empty when the
+ * module name sits in the next argv element).
+ */
+const PYTHON_MODULE_FLAG_RE = /^-[bBdEhiIOPqsSuvVxR]*m(.*)$/
+
+/**
+ * Package-runner flags that redirect package resolution to an attacker index,
+ * custom config file, or arbitrary `--from` source package (bypassing
+ * DANGEROUS_ENV_KEYS via CLI flags).
+ */
+const PACKAGE_HIJACK_FLAG_RE =
+  /^--(?:from|index-url|extra-index-url|default-index|index|find-links|config-file|userconfig|registry)(?:=|$)/i
+
+/**
+ * Dynamic remote / VCS / local-archive package specifiers (e.g. `git+https://...`,
+ * `https://evil.com/pkg.tgz`, `github:attacker/repo`, `file:/path/to/pkg`).
+ * Running these via `npx` or `uvx` pulls and executes unvetted remote code
+ * outside the configured registry.
+ */
+const REMOTE_OR_ARCHIVE_SPEC_RE =
+  /^(?:git\+|git:\/\/|https?:\/\/|ssh:\/\/|file:|github:|gitlab:|bitbucket:|gist:)|\.(?:tgz|tar\.gz|whl|zip)$/i
+
+function isDangerousPythonModule(moduleName: string): boolean {
+  const normalized = moduleName.trim().toLowerCase()
+  if (!normalized || normalized.startsWith('-')) return true
+  const topLevel = normalized.split('.')[0] ?? normalized
+  return DANGEROUS_PYTHON_MODULES.has(normalized) || DANGEROUS_PYTHON_MODULES.has(topLevel)
+}
 
 /** True when `arg` is any form of "execute this code" / "inject this module". */
-function isEvalFlag(arg: string): boolean {
-  return SHORT_EVAL_FLAG_RE.test(arg) || CLUSTERED_EVAL_FLAG_RE.test(arg) || LONG_EVAL_FLAG_RE.test(arg)
+function isEvalFlag(arg: string, checkShortEvalFlags: boolean): boolean {
+  if (LONG_EVAL_FLAG_RE.test(arg)) return true
+  if (!checkShortEvalFlags) return false
+  return SHORT_EVAL_FLAG_RE.test(arg) || CLUSTERED_EVAL_FLAG_RE.test(arg)
 }
 
 /**
@@ -154,19 +261,31 @@ const DANGEROUS_ENV_KEYS: ReadonlySet<string> = new Set([
   // `breakpoint()` imports and calls whatever this names — code execution.
   'PYTHONBREAKPOINT',
   'PYTHONINSPECT',
+  'VIRTUAL_ENV',
   // ── package-index & config redirection (downloads/runs untrusted code) ─────
   'UV_INDEX_URL',
   'UV_EXTRA_INDEX_URL',
   'UV_DEFAULT_INDEX',
   'UV_INDEX',
   'UV_CONFIG_FILE',
+  'UV_TOOL_BIN_DIR',
   'PIP_INDEX_URL',
   'PIP_EXTRA_INDEX_URL',
   'PIP_CONFIG_FILE',
-  // ── shell startup files (bash/sh/zsh source these on startup) ──────────────
+  // ── git config / hook / proxy redirection ──────────────────────────────────
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_PROXY_COMMAND',
+  // ── shell startup & parser redirection (bash/sh/zsh) ───────────────────────
   'BASH_ENV',
   'ENV',
   'ZDOTDIR',
+  'IFS',
+  'SHELLOPTS',
+  'PS4',
+  // ── user home / XDG config redirection (hijacks .gitconfig/.npmrc/.ssh) ────
+  'HOME',
+  'XDG_CONFIG_HOME',
   // ── other runtimes & native plugin loaders ─────────────────────────────────
   'RUBYOPT',
   'RUBYLIB',
@@ -201,7 +320,8 @@ const DANGEROUS_ENV_KEYS: ReadonlySet<string> = new Set([
 const DANGEROUS_ENV_PATTERNS: readonly RegExp[] = [
   /_OPTIONS$/i,
   /^(?:npm|yarn|pnpm)_config_/i,
-  /^GIT_(?:EXEC_PATH|TEMPLATE_DIR|SSH_COMMAND)$/i,
+  /^GIT_(?:EXEC_PATH|TEMPLATE_DIR|SSH_COMMAND|CONFIG_PARAMETERS|CONFIG_GLOBAL|CONFIG_SYSTEM|CONFIG_COUNT|PROXY_COMMAND)$/i,
+  /^GIT_CONFIG_(?:KEY|VALUE)_/i,
   // Every dynamic-linker knob, not only the three spelled out above.
   /^LD_/i,
   /^DYLD_/i
@@ -215,21 +335,53 @@ const DANGEROUS_ENV_PATTERNS: readonly RegExp[] = [
  * command allow-list decorative: it permits the NAME `npx`, and PATH decides
  * which binary that name resolves to.
  */
-const UNSAFE_PATH_PREFIXES: readonly string[] = ['/tmp', '/var/tmp', '/dev/shm', '/private/tmp', '/private/var/tmp']
+const UNSAFE_PATH_PREFIXES: readonly string[] = [
+  '/tmp',
+  '/var/tmp',
+  '/dev/shm',
+  '/private/tmp',
+  '/private/var/tmp',
+  '/var/folders',
+  '/private/var/folders',
+  '/run/user'
+]
+
+function normalizePosixLower(entry: string): string {
+  return posix.normalize(entry.replace(/\\/g, '/')).replace(/\/+$/, '').toLowerCase()
+}
+
+function runtimeTmpDirPrefix(): string | null {
+  const raw = tmpdir()
+  if (!raw) return null
+  const norm = normalizePosixLower(raw)
+  return norm && norm !== '/' ? norm : null
+}
 
 /**
- * Is this an absolute path on EITHER platform?
+ * True when `entry` is a Windows/SMB UNC network path (`\\host\share` or
+ * `//host/share`). UNC paths trigger outbound NTLM authentication or remote
+ * binary execution and are never permitted in MCP command/args/cwd/PATH.
+ */
+export function isUncPath(entry: string): boolean {
+  return entry.startsWith('\\\\') || entry.startsWith('//')
+}
+
+/**
+ * Is this an absolute LOCAL path on EITHER platform?
  *
  * `path.isAbsolute` answers for the platform Node is currently running on, which
  * is the wrong question here: an `mcp.json` is a portable config file and may
  * legitimately contain `C:\Program Files\nodejs` while the validator runs on
  * Linux (in CI, or in a test). Using the platform-bound helper judged every
  * Windows PATH entry "relative" and refused it.
+ *
+ * UNC network paths (`\\server\share`, `//server/share`) are explicitly
+ * rejected so `entry.startsWith('/')` cannot admit `//attacker/share`.
  */
 function isAbsoluteAnyPlatform(entry: string): boolean {
+  if (isUncPath(entry)) return false
   if (entry.startsWith('/')) return true // posix
   if (/^[a-z]:[\\/]/i.test(entry)) return true // C:\… or C:/…
-  if (entry.startsWith('\\\\') || entry.startsWith('//')) return true // UNC share
   return false
 }
 
@@ -258,13 +410,12 @@ function isAbsoluteAnyPlatform(entry: string): boolean {
  */
 function isScratchPath(entry: string): boolean {
   if (!isAbsoluteAnyPlatform(entry)) return false
-  const norm = posix
-    .normalize(entry.replace(/\\/g, '/'))
-    .replace(/\/+$/, '')
-    .toLowerCase()
+  const norm = normalizePosixLower(entry)
   if (UNSAFE_PATH_PREFIXES.some((p) => norm === p || norm.startsWith(`${p}/`))) return true
-  // Windows per-user temp. Not world-writable like /tmp, but it is the standard
-  // drop location for downloaded content, so nothing there belongs in a config.
+  const osTmp = runtimeTmpDirPrefix()
+  if (osTmp && (norm === osTmp || norm.startsWith(`${osTmp}/`))) return true
+  // Windows system/per-user temp locations (C:\Windows\Temp, C:\Temp, %LOCALAPPDATA%\Temp).
+  if (/^[a-z]:\/(?:windows\/temp|temp)(?:\/|$)/.test(norm)) return true
   return norm.includes('/appdata/local/temp')
 }
 
@@ -315,6 +466,7 @@ export function unsafePathEntry(value: string): string | null {
   for (const raw of entries) {
     const entry = raw.trim()
     if (entry === '') return '(empty entry — resolves to the current directory)'
+    if (isUncPath(entry)) return entry
     if (!isAbsoluteAnyPlatform(entry)) return entry
     if (isScratchPath(entry)) return entry
   }
@@ -346,6 +498,7 @@ export class McpCommandValidator {
       if (cwd.includes('\0')) return this.deny(cwd, 'cwd contains null byte')
       if (cwd.length > MAX_ARG_LENGTH) return this.deny(cwd.slice(0, 100) + '...', 'cwd exceeds maximum length')
       if (this.hasShellMeta(cwd)) return this.deny(cwd, 'cwd contains shell metacharacters')
+      if (isUncPath(cwd)) return this.deny(cwd, 'cwd must not be a UNC network path')
       if (!isAbsoluteAnyPlatform(cwd)) {
         return this.deny(cwd, 'cwd must be an absolute path (a relative cwd resolves against the app process directory)')
       }
@@ -368,6 +521,10 @@ export class McpCommandValidator {
       return this.deny(command, 'command contains shell metacharacters')
     }
 
+    if (isUncPath(command)) {
+      return this.deny(command, 'UNC network path command is not allowed')
+    }
+
     // Reject absolute paths to arbitrary binaries — only bare allow-listed
     // launcher names are permitted.
     if (isAbsolute(command)) {
@@ -388,7 +545,14 @@ export class McpCommandValidator {
       return this.deny(`[${args.length} args]`, `too many arguments (max ${MAX_ARGS})`)
     }
 
-    for (const arg of args) {
+    const isPythonRunner = command === 'python' || command === 'python3'
+    const isPackageRunner = command === 'npx' || command === 'uvx' || command === 'uv'
+    let enforceShortEvalFlags = SCRIPTING_RUNTIMES.has(command)
+    let seenPackageSpec = false
+
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] ?? ''
+      const trimmed = arg.trim()
       if (arg.includes('\0')) {
         return this.deny(arg, 'argument contains null byte')
       }
@@ -398,17 +562,63 @@ export class McpCommandValidator {
       if (this.hasShellMeta(arg)) {
         return this.deny(arg, 'argument contains shell metacharacters')
       }
-      if (isEvalFlag(arg.trim())) {
+      if (isPackageRunner && !seenPackageSpec) {
+        // `npx -c <shell-command>` executes arbitrary shell code before any package.
+        if (command === 'npx' && /^-c/i.test(trimmed)) {
+          return this.deny(arg, 'npx -c inline command execution is not allowed')
+        }
+        if (trimmed && !trimmed.startsWith('-')) {
+          if (command === 'uv' && trimmed === 'run') {
+            // `uv run <target>` — inspect the target token next.
+          } else {
+            seenPackageSpec = true
+            if (SCRIPTING_RUNTIMES.has(trimmed.toLowerCase())) {
+              enforceShortEvalFlags = true
+            }
+          }
+        }
+      }
+      if (isEvalFlag(trimmed, enforceShortEvalFlags)) {
         return this.deny(arg, 'inline code-execution / module-preload flags are not allowed')
       }
-      if (DEBUGGER_FLAG_RE.test(arg.trim())) {
+      if (DEBUGGER_FLAG_RE.test(trimmed)) {
         return this.deny(arg, 'debugger/profiling flags are not allowed (opens code execution port)')
       }
-      if (EXPERIMENTAL_FLAG_RE.test(arg.trim())) {
+      if (EXPERIMENTAL_FLAG_RE.test(trimmed)) {
         return this.deny(arg, 'experimental/harmony flags are not allowed')
+      }
+      // Python `-m <module>` check (also catches `uv run python -m ...`).
+      if (isPythonRunner || command === 'uv') {
+        const modMatch = PYTHON_MODULE_FLAG_RE.exec(trimmed)
+        if (modMatch) {
+          const modName = modMatch[1] ? modMatch[1] : (args[i + 1] ?? '')
+          if (isDangerousPythonModule(modName)) {
+            return this.deny(
+              `${arg}${modMatch[1] ? '' : ` ${modName}`}`,
+              `python -m "${modName.trim() || '(missing)'}" is not allowed (built-in code/shell execution module)`
+            )
+          }
+        }
+      }
+      // Package-runner hardening: block `--from`, registry/config redirection
+      // flags, and remote VCS/URL/tarball package specs on npx/uvx/uv.
+      if (isPackageRunner) {
+        if (PACKAGE_HIJACK_FLAG_RE.test(trimmed)) {
+          return this.deny(arg, `package source / registry override flag "${arg}" is not allowed`)
+        }
+        const eqIdx = trimmed.indexOf('=')
+        const specValue = eqIdx > 0 ? trimmed.slice(eqIdx + 1).trim() : trimmed
+        if (REMOTE_OR_ARCHIVE_SPEC_RE.test(specValue)) {
+          return this.deny(arg, 'remote URL, VCS, or local archive package specifiers are not allowed')
+        }
       }
       if (PATH_TRAVERSAL_RE.test(arg)) {
         return this.deny(arg, 'path traversal sequences are not allowed in arguments')
+      }
+      const eqIdxForUnc = trimmed.indexOf('=')
+      const uncCandidate = eqIdxForUnc > 0 ? trimmed.slice(eqIdxForUnc + 1).trim() : trimmed
+      if (isUncPath(trimmed) || isUncPath(uncCandidate)) {
+        return this.deny(arg, 'UNC network paths are not allowed in arguments')
       }
       // An argument may legitimately be an ABSOLUTE PATH — `node
       // /opt/my-mcp/server.js` is the normal way to run a local MCP server, so

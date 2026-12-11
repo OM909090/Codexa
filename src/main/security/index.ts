@@ -10,6 +10,7 @@ export { IpcGuard, estimatePayloadBytes } from './IpcGuard'
 export {
   assertTrustedIpcSender,
   configureTrustedSenderEntries,
+  configureTrustedSenderMode,
   isTrustedSenderUrl,
   trustedRendererEntries
 } from './IpcSenderGuard'
@@ -42,3 +43,10 @@ export {
   type SafeFetchResult,
   type SafeFetchBinaryResult
 } from './SafeFetch'
+export {
+  sanitizeIpcErrorMessage,
+  validateSafeSearchRegex,
+  compileSafeSearchRegex,
+  compileSearchGlobs,
+  type CompiledGlob
+} from './ipcErrorSanitizer'

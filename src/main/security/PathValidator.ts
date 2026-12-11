@@ -13,7 +13,7 @@
  * Granted roots are themselves realpath-resolved so symlink games can't smuggle
  * a path "inside" a root that actually points elsewhere.
  */
-import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import { constants as fsConstants, lstatSync, openSync, readlinkSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, resolve, sep, normalize } from 'node:path'
 import { homedir } from 'node:os'
 import { createLogger } from '@shared/logger'
@@ -83,6 +83,7 @@ const PROTECTED_HOME_RELATIVE: readonly string[] = [
   '.kube',
   '.mozilla',
   '.chrome',
+  '.local/bin',
   '.local/share/keyrings',
   '.local/share/kwalletd',
   '.netrc',
@@ -105,26 +106,52 @@ const PROTECTED_HOME_RELATIVE: readonly string[] = [
 ]
 
 /**
- * Filename patterns that are sensitive regardless of location (matched against
- * the final path component). These prevent the agent from reading secrets that
- * happen to live inside a granted project root.
+ * Filename/segment patterns that are sensitive regardless of location (matched
+ * against EVERY path segment, not just the final leaf). These prevent the agent
+ * from reading or writing secrets that live inside a granted project root or
+ * nested inside a sensitive subdirectory.
  */
 const SENSITIVE_FILENAME_PATTERNS: readonly RegExp[] = [
   /^\.env(?:\..+)?$/i,            // .env, .env.local, .env.production
+  /^\.envrc$/i,
+  /^\.npmrc$/i,
+  /^\.pypirc$/i,
+  /^\.netrc$/i,
   /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/i,
   /^.*\.pem$/i,
   /^.*\.key$/i,
   /^.*\.p12$/i,
   /^.*\.pfx$/i,
   /^.*\.jks$/i,
+  /^.*\.p8$/i,
+  /^.*\.keystore$/i,
+  /^.*\.kdbx$/i,
   /^master\.key$/i,
   /^credentials\.json$/i,
-  /^service[_-]?account.*\.json$/i
+  /^service[_-]?account.*\.json$/i,
+  /^terraform\.tfstate(?:\.backup)?$/i,
+  /^kubeconfig(?:\.(?:ya?ml|json))?$/i,
+  /^secrets\.(?:json|ya?ml)$/i
 ]
 
-/** On case-insensitive filesystems (macOS default, Windows) `~/.SSH/id_rsa`
- *  resolves to the same file as `~/.ssh/id_rsa`, so case-sensitive protected-
- *  path comparisons can be bypassed. Compare case-insensitively there. */
+/** Hidden credential directory segments blocked anywhere inside a granted root. */
+const SENSITIVE_DIR_SEGMENTS: ReadonlySet<string> = new Set([
+  '.ssh',
+  '.gnupg',
+  '.gpg',
+  '.aws',
+  '.kube',
+  '.docker',
+  '.terraform.d',
+  '.password-store'
+])
+
+/** Windows 8.3 short-name segment pattern (e.g. `PROGRA~1`, `SECRE~1.ENV`). */
+const WINDOWS_SHORT_NAME_RE = /^[A-Z0-9_!#$%&'()\-@^`{} ]{1,6}~\d{1,4}(?:\.[A-Z0-9]{1,3})?$/i
+
+/** On case-insensitive filesystems (macOS default, Windows) root comparisons
+ *  fold case. Protected-location and sensitive-filename denylists ALWAYS fold
+ *  case on EVERY platform (Linux can mount case-insensitive NTFS/FAT/SMB). */
 const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32'
 function fold(s: string): string {
   return CASE_INSENSITIVE_FS ? s.toLowerCase() : s
@@ -223,8 +250,11 @@ export class PathValidator {
    * Resolve `p`, follow symlinks when the target exists, and verify the result
    * is inside a granted root and outside every protected path. Returns the safe
    * resolved path or throws.
+   *
+   * Relative paths are NEVER resolved against `process.cwd()` — callers must
+   * pass an explicit absolute `opts.baseDir`.
    */
-  validate(p: string, opts?: { checkSensitiveFilename?: boolean }): string {
+  validate(p: string, opts?: { checkSensitiveFilename?: boolean; baseDir?: string }): string {
     // --- Pre-resolution checks ---
     if (p.includes('\0')) {
       this.deny(p, 'null byte in path')
@@ -243,9 +273,28 @@ export class PathValidator {
       this.deny(p, 'percent-encoded path traversal detected')
     }
 
-    // Normalize to collapse redundant separators and resolve . / ..
-    const normalized = normalize(p)
-    const resolved = this.toRealPath(resolve(normalized))
+    // Never resolve relative paths implicitly against process.cwd(): require an
+    // explicit absolute baseDir from the caller.
+    let candidate: string
+    if (isAbsolute(p)) {
+      candidate = resolve(normalize(p))
+    } else {
+      const baseDir = opts?.baseDir
+      if (!baseDir || !isAbsolute(baseDir)) {
+        this.deny(p, 'relative path requires an explicit absolute baseDir')
+      }
+      candidate = resolve(baseDir, normalize(p))
+    }
+
+    // Reject Windows 8.3 short-name aliases (e.g. `PROGRA~1`, `SECRE~1.ENV`)
+    // that can alias protected directories or sensitive filenames on NTFS/FAT.
+    for (const seg of candidate.split(/[/\\]/)) {
+      if (seg && WINDOWS_SHORT_NAME_RE.test(seg)) {
+        this.deny(p, 'Windows 8.3 short-name alias is not allowed')
+      }
+    }
+
+    const resolved = this.toRealPath(candidate)
 
     // --- Post-resolution checks ---
     if (this.isProtected(resolved)) {
@@ -271,12 +320,41 @@ export class PathValidator {
   }
 
   /**
+   * Validate `p` and atomically open the resolved file descriptor with
+   * `O_NOFOLLOW` (where supported by the OS) to eliminate TOCTOU symlink-swap
+   * races between validation and I/O.
+   */
+  openNoFollow(
+    p: string,
+    flags: number = fsConstants.O_RDONLY,
+    mode?: number,
+    opts?: { checkSensitiveFilename?: boolean; baseDir?: string }
+  ): number {
+    this.validate(p, opts)
+    const candidate = isAbsolute(p)
+      ? resolve(normalize(p))
+      : resolve(opts?.baseDir ?? '', normalize(p))
+    const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
+    if (noFollow === 0) {
+      // Fallback for platforms (e.g. Windows) where O_NOFOLLOW is unavailable.
+      try {
+        if (lstatSync(candidate).isSymbolicLink()) {
+          this.deny(p, 'refusing to open symbolic link with openNoFollow')
+        }
+      } catch (err) {
+        assertResolvable(candidate, err)
+      }
+    }
+    return openSync(candidate, flags | noFollow, mode)
+  }
+
+  /**
    * Validate a path for read-only access with relaxed filename sensitivity.
    * Used for file listing/tree operations where seeing names is acceptable
    * but content access would still be blocked.
    */
-  validateForListing(p: string): string {
-    return this.validate(p, { checkSensitiveFilename: false })
+  validateForListing(p: string, opts?: { baseDir?: string }): string {
+    return this.validate(p, { checkSensitiveFilename: false, baseDir: opts?.baseDir })
   }
 
   /**
@@ -379,9 +457,11 @@ export class PathValidator {
   }
 
   private isProtected(resolved: string): boolean {
-    const r = fold(resolved)
+    // Always compare case-insensitively across all platforms so case-insensitive
+    // NTFS/FAT/SMB mounts on Linux cannot bypass protected-location denylists.
+    const r = resolved.toLowerCase()
     return this.protectedPaths.some((base) => {
-      const b = fold(base)
+      const b = base.toLowerCase()
       return r === b || r.startsWith(b + sep)
     })
   }
@@ -413,12 +493,15 @@ export class PathValidator {
     return false
   }
 
-  /** Check if the final filename component matches known credential patterns. */
+  /** Check if ANY path segment matches a known credential filename or secret dir. */
   private isSensitiveFilename(resolved: string): boolean {
-    const parts = resolved.split(sep)
-    const filename = parts[parts.length - 1]
-    if (!filename) return false
-    return SENSITIVE_FILENAME_PATTERNS.some((re) => re.test(filename))
+    const parts = resolved.split(/[/\\]/)
+    for (const seg of parts) {
+      if (!seg) continue
+      if (SENSITIVE_DIR_SEGMENTS.has(seg.toLowerCase())) return true
+      if (SENSITIVE_FILENAME_PATTERNS.some((re) => re.test(seg))) return true
+    }
+    return false
   }
 
   private deny(p: string, reason: string): never {

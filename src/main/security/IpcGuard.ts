@@ -50,12 +50,39 @@ export interface ChannelRateConfig {
   maxPayloadBytes?: number
 }
 
+export interface DestroyableSender {
+  readonly id: number
+  once?(event: 'destroyed', listener: () => void): unknown
+}
+
 export class IpcGuard {
   private readonly allowedChannels = new Map<string, ChannelRateConfig>()
   private readonly denialCounts = new Map<number, { count: number; firstAt: number }>()
   private readonly lockedOut = new Map<number, number>() // windowId → lockout expiry
+  private readonly trackedSenders = new Set<number>()
 
   constructor(private readonly rateLimiter: RateLimiter) {}
+
+  /**
+   * Attach a one-time `destroyed` listener to a WebContents so per-window
+   * denial/lockout state is pruned when the window closes instead of leaking
+   * across window open/close cycles.
+   */
+  trackSender(sender: DestroyableSender): void {
+    if (this.trackedSenders.has(sender.id)) return
+    if (typeof sender.once !== 'function') return
+    this.trackedSenders.add(sender.id)
+    sender.once('destroyed', () => {
+      this.pruneSender(sender.id)
+    })
+  }
+
+  /** Remove all denial/lockout tracking state for a destroyed sender window. */
+  pruneSender(senderWindowId: number): void {
+    this.denialCounts.delete(senderWindowId)
+    this.lockedOut.delete(senderWindowId)
+    this.trackedSenders.delete(senderWindowId)
+  }
 
   /**
    * Register a channel as allowed with optional rate config.
@@ -137,13 +164,20 @@ export class IpcGuard {
    * in under a second and lock the sender out of EVERY channel for five
    * minutes. The lockout stays for abuse-class denials, which is what it is for.
    */
-  checkRate(senderWindowId: number, channel: string, limit?: number, windowMs?: number): void {
+  checkRate(
+    senderWindowId: number,
+    channel: string,
+    limit?: number,
+    windowMs?: number,
+    bucketScope?: string
+  ): void {
     const config = this.allowedChannels.get(channel)
     const effectiveLimit = limit ?? config?.limit ?? DEFAULT_RATE_LIMIT
     const effectiveWindow = windowMs ?? config?.windowMs ?? DEFAULT_RATE_WINDOW_MS
     const burstLimit = config?.burstLimit
 
-    const key = `${senderWindowId}:${channel}`
+    const bucket = bucketScope ? `${channel}#${bucketScope}` : channel
+    const key = `${senderWindowId}:${bucket}`
     if (!this.rateLimiter.check(key, effectiveLimit, effectiveWindow, burstLimit)) {
       log.warn('rate denied', `window=${senderWindowId}`, `channel=${channel}`)
       throw new Error(`IpcGuard: rate limit exceeded for channel "${channel}"`)
@@ -216,6 +250,16 @@ export class IpcGuard {
     return count
   }
 
+  /** Number of sender windows currently tracked in denial history (diagnostics). */
+  get denialEntryCount(): number {
+    return this.denialCounts.size
+  }
+
+  /** Number of sender windows currently hooked for destroy-time pruning (diagnostics). */
+  get trackedSenderCount(): number {
+    return this.trackedSenders.size
+  }
+
   /** Clear lockouts and denial history (for testing or admin reset). */
   resetLockouts(): void {
     this.denialCounts.clear()
@@ -269,9 +313,9 @@ const ESTIMATE_NODE_BUDGET = 20_000
  * on a JS string is O(1).
  *
  * Walks iteratively (no recursion, so a hostile deeply-nested object cannot blow
- * the stack) and stops after {@link ESTIMATE_NODE_BUDGET} nodes, returning what
- * it measured so far. Under-counting a pathological shape is acceptable: the
- * channel allow-list and rate limiter still apply.
+ * the stack) and fails closed by returning `Infinity` once
+ * {@link ESTIMATE_NODE_BUDGET} nodes are exceeded so a payload padded with
+ * 20,001 tiny elements before a 200 MB string cannot bypass `checkPayloadSize()`.
  */
 export function estimatePayloadBytes(args: readonly unknown[]): number {
   let bytes = 0
@@ -279,12 +323,12 @@ export function estimatePayloadBytes(args: readonly unknown[]): number {
   const stack: unknown[] = [...args]
   const seen = new Set<object>()
   while (stack.length > 0) {
-    if (++visited > ESTIMATE_NODE_BUDGET) break
+    if (++visited > ESTIMATE_NODE_BUDGET) return Number.POSITIVE_INFINITY
     const v = stack.pop()
     if (typeof v === 'string') {
-      // Base64/ASCII (the shapes that get big) are 1 byte per char. A multi-byte
-      // UTF-8 string under-counts slightly, which is fine for a ceiling check.
-      bytes += v.length
+      // Measure true UTF-8 byte length so multi-byte text (Hindi/CJK/emoji)
+      // cannot undercount by 3×–4× compared to UTF-16 `.length`.
+      bytes += Buffer.byteLength(v, 'utf8')
     } else if (typeof v === 'number' || typeof v === 'boolean' || v == null) {
       bytes += 8
     } else if (typeof v === 'object') {
@@ -296,15 +340,24 @@ export function estimatePayloadBytes(args: readonly unknown[]): number {
         // calling Object.entries on a 100 MB Uint8Array would allocate millions
         // of index keys and freeze the main process while under-counting bytes.
         bytes += v.byteLength
-      } else if (v instanceof ArrayBuffer) {
+      } else if (v instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && v instanceof SharedArrayBuffer)) {
         // Object.entries(new ArrayBuffer(N)) returns [] (0 bytes), which would
         // bypass the payload size ceiling completely.
         bytes += v.byteLength
+      } else if (v instanceof Map) {
+        // Structured clone preserves Map entries, but Object.entries(map) is [].
+        for (const [mk, mv] of v.entries()) {
+          stack.push(mk)
+          stack.push(mv)
+        }
+      } else if (v instanceof Set) {
+        // Structured clone preserves Set values, but Object.entries(set) is [].
+        for (const item of v.values()) stack.push(item)
       } else if (Array.isArray(v)) {
         for (const item of v) stack.push(item)
       } else {
         for (const [k, item] of Object.entries(v as Record<string, unknown>)) {
-          bytes += k.length
+          bytes += Buffer.byteLength(k, 'utf8')
           stack.push(item)
         }
       }

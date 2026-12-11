@@ -152,8 +152,7 @@ export const CUA_DRIVER_TOOL_DENY: readonly string[] = [
  * allow-list — then handed the decision to PATH. The gate was preserved in form
  * and bypassed in substance.
  */
-const CUA_DRIVER_LOCATIONS: readonly string[] = [
-  join(homedir(), '.local', 'bin', 'cua-driver'),
+export const CUA_DRIVER_LOCATIONS: readonly string[] = [
   '/usr/local/bin/cua-driver',
   '/opt/homebrew/bin/cua-driver',
   '/usr/bin/cua-driver'

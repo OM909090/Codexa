@@ -125,7 +125,18 @@ const SECRET_PREFIXES: readonly string[] = [
  *   - JWT tokens (three dot-separated base64 segments)
  *   - URLs with embedded credentials (user:pass@host)
  */
-const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
+/**
+ * PEM private key / key-block markers. Checked BEFORE the length and whitespace
+ * early-returns in `isSecretEnvValue` because PEM blocks contain spaces in
+ * `-----BEGIN PRIVATE KEY-----` and 4096-bit RSA keys exceed 2048 characters.
+ */
+const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/
+
+/**
+ * High-confidence structured secret value patterns that never collide with
+ * ordinary POSIX filesystem paths.
+ */
+const STRUCTURED_SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   // JWT: three base64url segments separated by dots
   /^eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/,
   // URLs with credentials embedded
@@ -133,10 +144,19 @@ const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   // AWS-style keys: AKIA followed by 16 alphanum chars
   /^AKIA[0-9A-Z]{16}$/,
   // Long hex string (likely a hash/secret)
-  /^[0-9a-f]{40,}$/i,
-  // Generic high-entropy base64 (>40 chars, no spaces)
-  /^[A-Za-z0-9+/=_-]{40,}$/
+  /^[0-9a-f]{40,}$/i
 ]
+
+/** Generic high-entropy base64/token heuristic (>= 40 chars, no spaces). */
+const GENERIC_BASE64_SECRET_RE = /^[A-Za-z0-9+/=_-]{40,}$/
+
+/**
+ * Matches an absolute POSIX filesystem path (e.g.
+ * `/home/developer/.nvm/versions/node/v22/bin`, `/run/user/1000/pulse/native`)
+ * so toolchain environment variables like `XDG_RUNTIME_DIR`, `NVM_BIN`, or
+ * `VIRTUAL_ENV` are not misclassified as base64 secrets when >= 40 chars.
+ */
+const POSIX_PATH_RE = /^\/(?:[A-Za-z0-9._@+-]+\/)+[A-Za-z0-9._@+-]*$/
 
 /** True when an env var name looks like it holds a credential. */
 export function isSecretEnvKey(key: string): boolean {
@@ -148,12 +168,21 @@ export function isSecretEnvKey(key: string): boolean {
 
 /** True when a value looks like it contains a credential (heuristic). */
 export function isSecretEnvValue(value: string): boolean {
+  // Multi-line or single-line PEM private keys contain spaces and often exceed
+  // 2048 chars (e.g. 4096-bit RSA), so detect them BEFORE the length/space gates.
+  if (PEM_PRIVATE_KEY_RE.test(value)) return true
   // Skip short values (unlikely to be secrets) and very long values
   // (likely PATH-style or serialized data, not atomic secrets).
   if (value.length < 20 || value.length > 2048) return false
   // Skip values with spaces (likely human-readable, not secrets).
   if (value.includes(' ')) return false
-  return SECRET_VALUE_PATTERNS.some((re) => re.test(value))
+  if (STRUCTURED_SECRET_VALUE_PATTERNS.some((re) => re.test(value))) return true
+  // Avoid false positives on absolute POSIX paths (which contain `/` but no
+  // base64 `+` or `=` characters).
+  if (POSIX_PATH_RE.test(value) && !value.includes('+') && !value.includes('=')) {
+    return false
+  }
+  return GENERIC_BASE64_SECRET_RE.test(value)
 }
 
 /**
@@ -243,8 +272,24 @@ const TEXT_SECRET_PATTERNS: readonly { re: RegExp; with: string }[] = [
   // Telegram bot tokens: "<bot id>:<35-char secret>". This app runs a Telegram
   // bridge, so this token is genuinely present in its config and logs.
   { re: /\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b/g, with: REDACTED },
+  // Multi-line PEM private key blocks (RSA, EC, OPENSSH, DSA, ENCRYPTED, PGP).
+  {
+    re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
+    with: REDACTED
+  },
+  // Truncated or JSON-escaped single-line PEM private key headers.
+  {
+    re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[^\s"']*/g,
+    with: REDACTED
+  },
   // JWTs.
   { re: /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, with: REDACTED },
+  // Space-separated HTTP `Authorization: Bearer <opaque-token>` headers.
+  // Preserves `Bearer ` so logs stay diagnosable while scrubbing the credential.
+  {
+    re: /\b(Bearer[ \t]+)(?!\[redacted secret\])[A-Za-z0-9._~+/=-]{16,}(?=\s|$|["',;)\]}])/gi,
+    with: `$1${REDACTED}`
+  },
   // URLs with embedded credentials.
   { re: /\b[a-z][a-z0-9+.-]*:\/\/[^\s@/]+:[^\s@/]+@[^\s]+/gi, with: REDACTED },
   // QUOTED key → value, i.e. JSON / YAML / JS object literals:
