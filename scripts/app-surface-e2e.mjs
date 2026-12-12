@@ -32,7 +32,7 @@
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import net from 'node:net'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, createWriteStream, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, createWriteStream, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -56,7 +56,7 @@ function thread(name) {
   console.log(`\n── ${name} ${'─'.repeat(Math.max(0, 58 - name.length))}`)
 }
 const norm = (s) => (s ?? '').replace(/\s+$/, '')
-const same = (a, b) => norm(a) === norm(b)
+const _same = (a, b) => norm(a) === norm(b)
 
 // ─── isolated home ──────────────────────────────────────────────────────────
 function freePort() {
@@ -271,7 +271,7 @@ const typeText = async (cdp, text) => {
 }
 
 // ─── record toasts + errors from the renderer ───────────────────────────────
-const RECORD_TOASTS = `(() => {
+const _RECORD_TOASTS = `(() => {
   window.__e2eToasts = []
   const seen = new WeakSet()
   const scan = () => {
@@ -670,7 +670,7 @@ async function main() {
   const { home, project } = seedHome(providerPort)
   console.log(`home: ${home}\nout:  ${OUT}`)
 
-  const appLog = createWriteStream(join(OUT, 'app.log'))
+  const _appLog = createWriteStream(join(OUT, 'app.log'))
   const env = {
     ...process.env,
     HOME: home,

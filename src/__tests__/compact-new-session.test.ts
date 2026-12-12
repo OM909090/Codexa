@@ -146,11 +146,11 @@ function makeProviderNoWindow(): {
   }
 }
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
+ 
 function newOrchestrator(provider: unknown, memory: unknown, bus: unknown): Orchestrator {
   return new Orchestrator(provider as any, tools as any, bus as any, undefined, memory as any)
 }
-/* eslint-enable @typescript-eslint/no-explicit-any */
+ 
 
 async function runTurn(
   orchestrator: Orchestrator,

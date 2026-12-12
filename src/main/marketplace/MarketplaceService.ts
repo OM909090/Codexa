@@ -61,6 +61,7 @@ const MAX_LOADED_SKILL_CHARS = 24_000
  */
 export class MarketplaceService implements IMarketplaceService {
   private readonly clawhub = new ClawHubClient()
+  private readonly pendingDisconnects = new Map<string, Promise<void>>()
 
   constructor(
     private readonly store: MarketplacePersistence | null,
@@ -171,7 +172,7 @@ export class MarketplaceService implements IMarketplaceService {
   uninstall(id: string): MarketplaceItem[] {
     if (!this.store) return this.catalog()
     const rec = this.store.get(id)
-    if (rec?.type === 'mcp') void this.mcp.disconnect(id)
+    if (rec?.type === 'mcp') this.scheduleDisconnect(id)
     this.store.remove(id)
     this.changed()
     return this.catalog()
@@ -208,7 +209,7 @@ export class MarketplaceService implements IMarketplaceService {
     this.store.setEnabled(id, enabled)
     if (rec.type === 'mcp') {
       if (enabled) void this.connectRecord({ ...rec, enabled }).catch((err) => log.warn('connect failed', id, err))
-      else void this.mcp.disconnect(id)
+      else this.scheduleDisconnect(id)
     }
     this.changed()
     return this.catalog()
@@ -435,8 +436,9 @@ export class MarketplaceService implements IMarketplaceService {
       const deckMembers = entries
         .filter((e) => normalizeSlashKey(e.category) === normQuery)
         .sort((a, b) => a.name.localeCompare(b.name))
-      if (deckMembers.length > 0) {
-        return renderCategoryDeck(deckMembers[0]!.category, deckMembers)
+      const firstDeckMember = deckMembers[0]
+      if (firstDeckMember) {
+        return renderCategoryDeck(firstDeckMember.category, deckMembers)
       }
     }
     return renderSearchResults(rankSkills(entries, query, limit), query)
@@ -470,11 +472,12 @@ export class MarketplaceService implements IMarketplaceService {
         const deckMembers = entries
           .filter((e) => normalizeSlashKey(e.category) === normWanted)
           .sort((a, b) => a.name.localeCompare(b.name))
-        if (deckMembers.length === 1) {
-          return this.renderLoadedSkill(deckMembers[0]!)
+        const firstDeckMember = deckMembers[0]
+        if (deckMembers.length === 1 && firstDeckMember) {
+          return this.renderLoadedSkill(firstDeckMember)
         }
-        if (deckMembers.length > 1) {
-          return renderCategoryDeck(deckMembers[0]!.category, deckMembers)
+        if (deckMembers.length > 1 && firstDeckMember) {
+          return renderCategoryDeck(firstDeckMember.category, deckMembers)
         }
       }
       const near = rankSkills(entries, raw, 5)
@@ -794,9 +797,10 @@ export class MarketplaceService implements IMarketplaceService {
   }
 
   private async connectIdsSequential(ids: readonly string[]): Promise<string[]> {
-    if (!this.store) return []
+    const store = this.store
+    if (!store) return []
     const records = ids
-      .map((id) => this.store!.get(id))
+      .map((id) => store.get(id))
       .filter((r): r is MarketplaceRecord => Boolean(r?.type === 'mcp' && r.enabled))
       .filter((r) => {
         const verdict = this.canEnableMcp?.(r.id)
@@ -823,7 +827,24 @@ export class MarketplaceService implements IMarketplaceService {
   }
 
   // ── internals ────────────────────────────────────────────────────────────────
+  private scheduleDisconnect(id: string): void {
+    const prev = this.pendingDisconnects.get(id) ?? Promise.resolve()
+    const next = prev
+      .then(() => this.mcp.disconnect(id))
+      .catch((err) => {
+        swallow(err, 'marketplace.mcp_disconnect_failed', { id }, 'warn')
+      })
+    const tracked = next.finally(() => {
+      if (this.pendingDisconnects.get(id) === tracked) {
+        this.pendingDisconnects.delete(id)
+      }
+    })
+    this.pendingDisconnects.set(id, tracked)
+  }
+
   private async connectRecord(rec: MarketplaceRecord): Promise<void> {
+    const pending = this.pendingDisconnects.get(rec.id)
+    if (pending) await pending
     const spec = rec.install.mcp
     if (!spec) return
     // Workspace scope: the stored record's own pin wins; otherwise fall back to

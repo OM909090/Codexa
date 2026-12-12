@@ -1,4 +1,4 @@
-import { watch, type FSWatcher } from 'node:fs'
+import { readdirSync, watch, type FSWatcher } from 'node:fs'
 import path from 'node:path'
 import { createLogger } from '@shared/logger'
 import type { IEventBus } from '../contracts'
@@ -9,6 +9,8 @@ const log = createLogger('services:gitwatch')
 const GIT_DEBOUNCE_MS = 150
 /** Debounce for working-tree file events — a build or `npm install` writes in bursts. */
 const WORKTREE_DEBOUNCE_MS = 450
+/** Cap for non-recursive Linux `.git/refs` subdirectory watchers. */
+const MAX_LINUX_REFS_WATCHERS = 64
 
 interface GitDirs {
   top: string
@@ -26,20 +28,13 @@ interface Entry extends GitDirs {
 
 /**
  * Keeps the Git workspace in step with the repository WITHOUT polling.
- *
- * Watches the repository's own state — this worktree's git dir (HEAD, index,
- * in-progress operations) and the shared git dir (refs, packed-refs,
- * FETCH_HEAD) — and folds working-tree edits (already reported by the project
- * FileWatcher as `file:changed`) into the same signal. Everything is debounced
- * into one `git:changed { root, reasons }` per burst, so a terminal `git
- * checkout`, an agent's file write, a commit from another client and a fetch
- * all refresh the view the moment they land.
- *
- * Linked worktrees are handled: their git dir lives under the main repository's
- * `.git/worktrees/<name>` while refs are shared, which is why both dirs are watched.
  */
 export class GitWatcher {
   private readonly entries = new Map<string, Entry>()
+  /** Normalized requested root → resolved repo top-level so unwatch works even if deleted. */
+  private readonly rootToTop = new Map<string, string>()
+  /** In-flight watch() promises keyed by normalized root to prevent duplicate OS watchers. */
+  private readonly inFlight = new Map<string, Promise<string | null>>()
   private readonly unsubFile: () => void
 
   constructor(
@@ -51,8 +46,29 @@ export class GitWatcher {
 
   /** Start watching the repository containing `root`. Returns its top-level, or null. */
   async watch(root: string): Promise<string | null> {
+    const normRoot = path.resolve(root)
+    const inflight = this.inFlight.get(normRoot)
+    if (inflight) {
+      const top = await inflight
+      if (top) {
+        const entry = this.entries.get(top)
+        if (entry) entry.refs++
+      }
+      return top
+    }
+    const p = this.watchInner(root, normRoot)
+    this.inFlight.set(normRoot, p)
+    try {
+      return await p
+    } finally {
+      this.inFlight.delete(normRoot)
+    }
+  }
+
+  private async watchInner(root: string, normRoot: string): Promise<string | null> {
     const dirs = await this.resolve(root)
     if (!dirs) return null
+    this.rootToTop.set(normRoot, dirs.top)
     const existing = this.entries.get(dirs.top)
     if (existing) {
       existing.refs++
@@ -68,6 +84,11 @@ export class GitWatcher {
           if (reason) this.schedule(entry, reason, GIT_DEBOUNCE_MS)
         })
         w.on('error', (err) => {
+          try {
+            w.close()
+          } catch (closeErr) {
+            void closeErr
+          }
           const code = (err as NodeJS.ErrnoException)?.code
           if (code !== 'EACCES' && code !== 'EPERM' && code !== 'ENOENT') log.warn('git watch error', dir, err)
         })
@@ -87,17 +108,50 @@ export class GitWatcher {
     }
     add(entry.gitDir, false, gitDirReason)
     if (path.resolve(entry.commonDir) !== path.resolve(entry.gitDir)) add(entry.commonDir, false, gitDirReason)
-    add(path.join(entry.commonDir, 'refs'), true, () => 'refs')
+    const refsDir = path.join(entry.commonDir, 'refs')
+    if (process.platform === 'linux') {
+      this.watchRefsTreeLinux(refsDir, add)
+    } else {
+      add(refsDir, true, () => 'refs')
+    }
     this.entries.set(dirs.top, entry)
     return dirs.top
   }
 
+  private watchRefsTreeLinux(
+    refsDir: string,
+    add: (dir: string, recursive: boolean, map: (name: string) => string | null) => void
+  ): void {
+    const queue: string[] = [refsDir]
+    let count = 0
+    while (queue.length > 0 && count < MAX_LINUX_REFS_WATCHERS) {
+      const dir = queue.shift()
+      if (!dir) break
+      add(dir, false, () => 'refs')
+      count++
+      try {
+        for (const ent of readdirSync(dir, { withFileTypes: true })) {
+          if (ent.isDirectory() && !ent.isSymbolicLink() && count + queue.length < MAX_LINUX_REFS_WATCHERS) {
+            queue.push(path.join(dir, ent.name))
+          }
+        }
+      } catch (err) {
+        void err
+      }
+    }
+  }
+
   /** Stop watching (when the last view watching this repository lets go). */
   async unwatch(root: string): Promise<void> {
-    const dirs = await this.resolve(root)
-    const key = dirs?.top ?? root
+    const normRoot = path.resolve(root)
+    const mapped = this.rootToTop.get(normRoot)
+    const dirs = mapped ? null : await this.resolve(root)
+    const key = mapped ?? dirs?.top ?? root
     const entry = this.entries.get(key)
-    if (!entry) return
+    if (!entry) {
+      this.rootToTop.delete(normRoot)
+      return
+    }
     entry.refs--
     if (entry.refs > 0) return
     this.close(key, entry)
@@ -113,6 +167,7 @@ export class GitWatcher {
   dispose(): void {
     this.unsubFile()
     for (const [key, entry] of [...this.entries]) this.close(key, entry)
+    this.rootToTop.clear()
   }
 
   private close(key: string, entry: Entry): void {
@@ -120,11 +175,14 @@ export class GitWatcher {
     for (const w of entry.watchers) {
       try {
         w.close()
-      } catch {
-        /* already closed */
+      } catch (err) {
+        void err
       }
     }
     this.entries.delete(key)
+    for (const [r, top] of [...this.rootToTop]) {
+      if (top === key) this.rootToTop.delete(r)
+    }
   }
 
   private onFileChanged(p: string): void {
@@ -150,5 +208,6 @@ export class GitWatcher {
       entry.pending.clear()
       this.bus.emit('git:changed', { root: entry.top, reasons })
     }, delay)
+    entry.timer.unref?.()
   }
 }

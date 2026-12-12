@@ -489,7 +489,7 @@ export class AgentCommService implements IAgentCommService {
       }
       return hits.length === 1 ? (hits[0] ?? null) : null
     } catch (err) {
-      swallow('agent-comm', 'resolveHubRecipient', err)
+      swallow(err, 'agent-comm:resolveHubRecipient')
       return null
     }
   }
@@ -1287,7 +1287,7 @@ export function matchesContactName(text: string, name: string): boolean {
   try {
     return new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_-])${esc}(?![\\p{L}\\p{M}\\p{N}_-])`, 'u').test(lowerText)
   } catch (err) {
-    swallow('agent-comm', 'matchesContactName:regex', err, { name: lowerName })
+    swallow(err, 'agent-comm:matchesContactName', { name: lowerName })
     return lowerText.includes(lowerName)
   }
 }

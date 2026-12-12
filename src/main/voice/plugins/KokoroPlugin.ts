@@ -85,8 +85,8 @@ function kokoroVoicesDir(): string | null {
       const vd = join(base, snap, 'voices')
       if (existsSync(vd)) return vd
     }
-  } catch {
-    /* ignore */
+  } catch (err) {
+    void err
   }
   return null
 }
@@ -134,7 +134,8 @@ export function listKokoroVoices(): VoiceOption[] {
     const downloaded = new Set(ids)
     const merged = [...ids, ...KOKORO_FALLBACK_IDS.filter((id) => !downloaded.has(id))].sort()
     return merged.map((id) => kokoroMeta(id, downloaded.has(id)))
-  } catch {
+  } catch (err) {
+    void err
     return KOKORO_FALLBACK_IDS.map((id) => kokoroMeta(id, false))
   }
 }

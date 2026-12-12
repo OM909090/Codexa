@@ -1,12 +1,12 @@
 {
   "name": "codexa",
   "version": "0.1.0",
-  "description": "Codexa — personal AI desktop assistant (Electron + React, Linux)",
+  "description": "Codexa — personal AI desktop assistant (Electron + React, Linux / Windows / macOS)",
   "author": "OM PRAKASH",
   "license": "MIT",
   "main": "./out/main/index.js",
   "scripts": {
-    "dev": "vite --port 3000 --host 0.0.0.0",
+    "dev": "vite --port 3000",
     "dev:electron": "node scripts/ensure-native-abi.mjs electron && electron-vite dev",
     "start": "electron-vite preview",
     "prestart": "node scripts/ensure-native-abi.mjs electron",
@@ -30,7 +30,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@agent-sh/computer-use-linux": "^0.5.0",
     "@grammyjs/runner": "^2.0.3",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@monaco-editor/react": "^4.7.0",
@@ -55,10 +54,13 @@
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
     "tldraw": "^5.2.5",
-    "undici": "^7.29.0",
+    "undici": "^7.31.0",
     "uuid": "^14.0.0",
     "ws": "^8.21.0",
     "zod": "^4.1.5"
+  },
+  "optionalDependencies": {
+    "@agent-sh/computer-use-linux": "^0.5.0"
   },
   "devDependencies": {
     "@electron/rebuild": "^4.0.1",
@@ -82,17 +84,21 @@
     "react-dom": "^19.0.0",
     "typescript": "^5.7.2",
     "vite": "^7.0.0",
-    "vitest": "^3.0.0"
+    "vitest": "^3.2.8"
   },
   "overrides": {
     "dompurify": "^3.4.14",
-    "js-yaml@<5": "4.3.1",
+    "undici": "^7.31.0",
+    "tinypool": "^1.1.2",
+    "js-yaml@<5": "^4.3.2",
     "postcss": "^8.5.23",
-    "tar@^7": "7.5.22",
-    "fast-uri@<4": "3.1.5",
+    "tar@^7": "^7.5.24",
+    "fast-uri@<4": "^3.1.6",
     "nanoid@^3": "3.3.18",
-    "brace-expansion@<2": "1.1.18",
-    "brace-expansion@^2": "2.1.4",
-    "brace-expansion@>=3": "5.0.9"
+    "brace-expansion@<2": "^1.1.19",
+    "brace-expansion@^2": "^2.1.5",
+    "brace-expansion@>=3": "^5.0.10",
+    "minimatch": "^10.2.4",
+    "glob": "^11.0.3"
   }
 }

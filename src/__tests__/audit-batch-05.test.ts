@@ -290,9 +290,10 @@ describe('Audit Batch 05 — BUG-061 through BUG-110 regressions', () => {
     db.exec(extractTableDdl(DB_SERVICE_SRC, 'wa_master_events'))
 
     const repo = new WhatsAppMasterRepository(wrapDb(db))
-    expect(() => repo.patchWorker('123@s.whatsapp.net', {})).not.toThrow()
-    expect(() => repo.patchTask('t1', {})).not.toThrow()
-    expect(() => repo.patchRelay('r1', {})).not.toThrow()
+    const now = Date.now()
+    expect(() => repo.patchWorker('123@s.whatsapp.net', {}, now)).not.toThrow()
+    expect(() => repo.patchTask('t1', {}, now)).not.toThrow()
+    expect(() => repo.patchRelay('r1', {}, now)).not.toThrow()
     db.close()
   })
 
@@ -517,19 +518,14 @@ describe('Audit Batch 05 — BUG-061 through BUG-110 regressions', () => {
     expect(MAX_WAKES_PER_WORKSPACE).toBe(50)
     expect(MAX_PROMPT_LENGTH).toBe(16_384)
 
-    const dir = makeTmpDir('codexa-sched-')
-    const svc = new SchedulerService(
-      dir,
-      async () => ({ taskId: 'task-1' }),
-      {
-        startPolling: false
-      } as never
-    )
+    const svc = new SchedulerService({
+      fire: async () => ({ taskId: 'task-1' })
+    })
 
     expect(() =>
       svc.create({
         workspace: 'assistant',
-        name: 'huge',
+        label: 'huge',
         prompt: 'x'.repeat(MAX_PROMPT_LENGTH + 1),
         everyMs: 60_000
       })
@@ -538,7 +534,7 @@ describe('Audit Batch 05 — BUG-061 through BUG-110 regressions', () => {
     for (let i = 0; i < MAX_WAKES_PER_WORKSPACE; i++) {
       svc.create({
         workspace: 'assistant',
-        name: `wake-${i}`,
+        label: `wake-${i}`,
         prompt: `run ${i}`,
         everyMs: 60_000
       })
@@ -546,7 +542,7 @@ describe('Audit Batch 05 — BUG-061 through BUG-110 regressions', () => {
     expect(() =>
       svc.create({
         workspace: 'assistant',
-        name: 'one-too-many',
+        label: 'one-too-many',
         prompt: 'overflow',
         everyMs: 60_000
       })
@@ -557,12 +553,12 @@ describe('Audit Batch 05 — BUG-061 through BUG-110 regressions', () => {
       { id: 'run-old', wakeId: 'w1', wakeName: 'W', workspace: 'assistant', startedAt: 1000, status: 'running', taskId: 't-old' },
       { id: 'run-new', wakeId: 'w1', wakeName: 'W', workspace: 'assistant', startedAt: 2000, status: 'running', taskId: 't-new' }
     )
-    svc.settleRun({ runId: 'run-new' }, { status: 'ok', summary: 'done' })
+    svc.settleRun({ runId: 'run-new' }, { status: 'done', output: 'done' })
     expect(runLog.find((r) => r.id === 'run-old')?.status).toBe('running')
-    expect(runLog.find((r) => r.id === 'run-new')?.status).toBe('ok')
+    expect(runLog.find((r) => r.id === 'run-new')?.status).toBe('done')
 
     runLog.push({ id: 'run-latest', wakeId: 'w1', wakeName: 'W', workspace: 'assistant', startedAt: 3000, status: 'running' })
-    svc.settleRun({ wakeId: 'w1' }, { status: 'error', error: 'boom' })
+    svc.settleRun({ wakeId: 'w1' }, { status: 'error', reason: 'boom' })
     expect(runLog.find((r) => r.id === 'run-latest')?.status).toBe('error')
     expect(runLog.find((r) => r.id === 'run-old')?.status).toBe('running')
 
@@ -583,23 +579,24 @@ describe('Audit Batch 05 — BUG-061 through BUG-110 regressions', () => {
     const readTool = tools.find((t) => t.name === 'read_file')
     expect(readTool).toBeDefined()
 
-    await withCorrelation({ taskId: 't1', workspace: 'code', memoryKey: 'code#s1' }, async () => {
-      const r1 = await readTool!.run({ path: 'note.txt', __taskId: 't1', __step: 1, __workspace: 'code', __scope: 'code#s1' })
+    const ac = new AbortController()
+    await withCorrelation({ taskId: 't1', workspace: 'code' }, async () => {
+      const r1 = await readTool!.run({ path: 'note.txt', __taskId: 't1', __step: 1, __workspace: 'code', __scope: 'code#s1' }, ac.signal)
       expect(r1.text).toContain('AAAA')
 
-      const r2 = await readTool!.run({ path: 'note.txt', __taskId: 't1', __step: 2, __workspace: 'code', __scope: 'code#s1' })
+      const r2 = await readTool!.run({ path: 'note.txt', __taskId: 't1', __step: 2, __workspace: 'code', __scope: 'code#s1' }, ac.signal)
       expect(r2.text).toMatch(/unchanged/i)
 
       // Overwrite with SAME byte length and restore SAME mtime — SHA-256 must detect change!
       fs.writeFileSync(file, 'BBBB', 'utf8')
       fs.utimesSync(file, fixedTime, fixedTime)
-      const r3 = await readTool!.run({ path: 'note.txt', __taskId: 't1', __step: 3, __workspace: 'code', __scope: 'code#s1' })
+      const r3 = await readTool!.run({ path: 'note.txt', __taskId: 't1', __step: 3, __workspace: 'code', __scope: 'code#s1' }, ac.signal)
       expect(r3.text).toContain('BBBB')
       expect(r3.text).not.toMatch(/unchanged/i)
 
       // After compaction invalidation, read_file must return full content again
       invalidateFileReadCache('code#s1')
-      const r4 = await readTool!.run({ path: 'note.txt', __taskId: 't1', __step: 4, __workspace: 'code', __scope: 'code#s1' })
+      const r4 = await readTool!.run({ path: 'note.txt', __taskId: 't1', __step: 4, __workspace: 'code', __scope: 'code#s1' }, ac.signal)
       expect(r4.text).toContain('BBBB')
       expect(r4.text).not.toMatch(/unchanged/i)
     })

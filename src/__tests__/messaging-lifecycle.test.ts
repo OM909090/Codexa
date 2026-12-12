@@ -77,7 +77,7 @@ function tgHarness(): Harness<TelegramBotService> {
 /** Untyped view of a bridge's private lifecycle state, for the harness only.
  *  Mirrors the `(bridge as any)` pattern the existing bridge tests use to drive
  *  real private lifecycle methods without a live socket or network. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
+ 
 function internals(bridge: unknown): any {
   return bridge
 }

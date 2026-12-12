@@ -51,7 +51,7 @@ function makeConfig(): IConfigService {
 /** Drive one inbound message through the bridge's real entry point and await its
  *  per-JID lane so process() (and its eviction block) has fully run. */
 async function deliver(bridge: WhatsAppBridge, jid: string): Promise<void> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   const b = bridge as any
   b.onInbound({
     type: 'message',
@@ -77,7 +77,7 @@ describe('WhatsApp takeoverUntil eviction', () => {
   it('evicts a lapsed takeover hold when the JID is next processed', async () => {
     const bridge = new WhatsAppBridge(makeConfig(), new NoopChat() as unknown as IChatService, new EventBus())
     await bridge.start()
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     // A hold whose cooldown already lapsed (in the past).
     b.takeoverUntil.set(JID, Date.now() - 1_000)
@@ -93,7 +93,7 @@ describe('WhatsApp takeoverUntil eviction', () => {
   it('keeps an ACTIVE takeover hold (does not evict a live cooldown)', async () => {
     const bridge = new WhatsAppBridge(makeConfig(), new NoopChat() as unknown as IChatService, new EventBus())
     await bridge.start()
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     // A hold still in its cooldown window (far future).
     b.takeoverUntil.set(JID, Date.now() + 5 * 60_000)
@@ -108,7 +108,7 @@ describe('WhatsApp takeoverUntil eviction', () => {
   it('opportunistically sweeps ALL lapsed holds once the map grows past the bound', async () => {
     const bridge = new WhatsAppBridge(makeConfig(), new NoopChat() as unknown as IChatService, new EventBus())
     await bridge.start()
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     const past = Date.now() - 1_000
     // 300 stale holds (> the 256 sweep threshold) plus one for the delivering JID.
@@ -127,7 +127,7 @@ describe('WhatsApp takeoverUntil eviction', () => {
   it('preserves live holds while sweeping the lapsed ones', async () => {
     const bridge = new WhatsAppBridge(makeConfig(), new NoopChat() as unknown as IChatService, new EventBus())
     await bridge.start()
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     const past = Date.now() - 1_000
     const future = Date.now() + 5 * 60_000
@@ -152,13 +152,13 @@ describe('ClawHub cache bound', () => {
 
   it('enforces a hard size cap, evicting the oldest entries first', () => {
     const client = new ClawHubClient()
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const cache = (client as any).cache as Map<string, { at: number; page: unknown }>
     const now = Date.now()
     // 150 fresh entries inserted in order key-0 … key-149.
     for (let i = 0; i < 150; i++) cache.set(`key-${i}`, { at: now, page: { items: [] } })
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     ;(client as any).evictStale()
 
     expect(cache.size).toBe(CAP)
@@ -169,14 +169,14 @@ describe('ClawHub cache bound', () => {
 
   it('prunes entries older than the TTL', () => {
     const client = new ClawHubClient()
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const cache = (client as any).cache as Map<string, { at: number; page: unknown }>
     const now = Date.now()
     // 50 expired (older than the TTL) + 10 fresh entries.
     for (let i = 0; i < 50; i++) cache.set(`old-${i}`, { at: now - (TTL_MS + 1_000), page: { items: [] } })
     for (let i = 0; i < 10; i++) cache.set(`new-${i}`, { at: now, page: { items: [] } })
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     ;(client as any).evictStale()
 
     // Every expired entry is dropped; the fresh ones remain.

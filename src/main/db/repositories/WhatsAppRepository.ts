@@ -429,23 +429,26 @@ export class WhatsAppRepository {
       chips.push({ emoji: r.emoji, count: r.count })
       byMessage.set(r.messageId, chips)
     }
-    return rows.map((r) => ({
-      jid: r.jid,
-      direction: r.direction === 'outbound' ? 'outbound' : 'inbound',
-      text: r.text ?? '',
-      createdAt: r.created_at ?? 0,
-      ...(r.wa_id ? { waId: r.wa_id } : {}),
-      ...(r.sender_jid ? { senderJid: r.sender_jid } : {}),
-      ...(r.sender_name ? { senderName: r.sender_name } : {}),
-      ...(r.author_kind ? { authorKind: r.author_kind as WhatsAppMessage['authorKind'] } : {}),
-      // The stored quote (v43): the sender rides as its JID — the bridge
-      // re-resolves the display name at read time. A row without a quote
-      // carries no `quoted` field at all (never an invented one).
-      ...(r.quoted_id
-        ? { quoted: { id: r.quoted_id, ...(r.quoted_text ? { text: r.quoted_text } : {}), ...(r.quoted_sender ? { sender: r.quoted_sender } : {}) } }
-        : {}),
-      ...(r.wa_id && byMessage.get(r.wa_id) ? { reactions: byMessage.get(r.wa_id)! } : {})
-    }))
+    return rows.map((r) => {
+      const msgReactions = r.wa_id ? byMessage.get(r.wa_id) : undefined
+      return {
+        jid: r.jid,
+        direction: r.direction === 'outbound' ? 'outbound' : 'inbound',
+        text: r.text ?? '',
+        createdAt: r.created_at ?? 0,
+        ...(r.wa_id ? { waId: r.wa_id } : {}),
+        ...(r.sender_jid ? { senderJid: r.sender_jid } : {}),
+        ...(r.sender_name ? { senderName: r.sender_name } : {}),
+        ...(r.author_kind ? { authorKind: r.author_kind as WhatsAppMessage['authorKind'] } : {}),
+        // The stored quote (v43): the sender rides as its JID — the bridge
+        // re-resolves the display name at read time. A row without a quote
+        // carries no `quoted` field at all (never an invented one).
+        ...(r.quoted_id
+          ? { quoted: { id: r.quoted_id, ...(r.quoted_text ? { text: r.quoted_text } : {}), ...(r.quoted_sender ? { sender: r.quoted_sender } : {}) } }
+          : {}),
+        ...(msgReactions ? { reactions: msgReactions } : {})
+      }
+    })
   }
 
   /**

@@ -98,7 +98,12 @@ const MAX_INTERACTIVE_QUEUED_JOBS = 64
  * latter does NOT honor OMP_NUM_THREADS, so it is passed to fastembed as
  * `threads=`). Raise via CODEXA_EMBED_THREADS on a machine with cores to spare.
  */
-const EMBED_THREADS = Math.max(1, Number(process.env.CODEXA_EMBED_THREADS) || 1)
+export function clampEmbedThreads(raw: unknown): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 1) return 1
+  return Math.max(1, Math.min(16, Math.floor(n)))
+}
+const EMBED_THREADS = clampEmbedThreads(process.env.CODEXA_EMBED_THREADS)
 
 /**
  * The Python worker: loads a fastembed model ONCE, then answers newline-
@@ -159,7 +164,8 @@ def main():
             continue
         try:
             req = json.loads(line)
-        except Exception:
+        except Exception as e:
+            sys.stderr.write("malformed-json-input: " + repr(e) + "\\n"); sys.stderr.flush()
             continue
         if req.get("cmd") == "quit":
             break
@@ -501,7 +507,16 @@ export class LocalEmbedder {
     let msg: { ready?: boolean; dim?: number; model?: string; id?: string; ok?: boolean; vectors?: number[][]; error?: string }
     try {
       msg = JSON.parse(line)
-    } catch {
+    } catch (err) {
+      log.warn('embedder emitted malformed JSON protocol line', { preview: line.slice(0, 160), err })
+      const inf = this.inFlight
+      if (inf) {
+        clearTimeout(inf.timer)
+        this.inFlight = null
+        this.lastError = 'embedder emitted malformed JSON protocol line'
+        this.requeue(inf.job, true)
+        this.pump()
+      }
       return
     }
     if (msg.ready) {
@@ -797,7 +812,8 @@ function pythonWorkerFactory(model: string): EmbedWorkerFactory {
           try {
             proc.stdin.write(line)
             return true
-          } catch {
+          } catch (err) {
+            void err
             return false
           }
         },

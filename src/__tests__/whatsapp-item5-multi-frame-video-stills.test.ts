@@ -149,7 +149,7 @@ function stubFetchMedia(
     previews?: Preview[]
   }
 ): void {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   ;(bridge as any).fetchMedia = async () => ({
     relPath: `media/VID_1_${got.name}`,
     size: 1234,
@@ -242,7 +242,7 @@ describe('prepareInboundMedia — every extracted frame reaches the agent', () =
         { preview: 'data:image/png;base64,CCC', previewMime: 'image/png', label: 'frame 3 of 3' }
       ]
     })
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const res = await (bridge as any).prepareInboundMedia(videoEvt(), DM_JID)
     expect(res.attachments).toHaveLength(3)
     expect(res.attachments[0]).toEqual(res.attachment)
@@ -270,7 +270,7 @@ describe('prepareInboundMedia — every extracted frame reaches the agent', () =
       preview: 'data:image/png;base64,AAA',
       previewMime: 'image/png'
     })
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const res = await (bridge as any).prepareInboundMedia(videoEvt(), DM_JID)
     expect(res.attachments).toHaveLength(1)
     expect(res.attachments[0].name).toBe('video.mp4')
@@ -288,7 +288,7 @@ describe('prepareInboundMedia — every extracted frame reaches the agent', () =
       previewMime: 'image/jpeg',
       previews: [{ preview: 'data:image/jpeg;base64,AAA', previewMime: 'image/jpeg', label: 'photo' }]
     })
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const res = await (bridge as any).prepareInboundMedia(videoEvt({ mediaType: 'image', id: 'IMG_1', filename: 'photo.jpg' }), DM_JID)
     expect(res.attachments).toHaveLength(1)
     expect(res.attachments[0].name).toBe('photo.jpg')
@@ -297,7 +297,7 @@ describe('prepareInboundMedia — every extracted frame reaches the agent', () =
 
   it('returns no attachments for a message with no media', async () => {
     const bridge = makeBridge()
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const res = await (bridge as any).prepareInboundMedia(videoEvt({ mediaType: '', id: '' }), DM_JID)
     expect(res.attachment).toBeNull()
     expect(res.attachments).toEqual([])
@@ -306,9 +306,9 @@ describe('prepareInboundMedia — every extracted frame reaches the agent', () =
 
   it('returns no attachments when the download fails (note still names the fetch hint)', async () => {
     const bridge = makeBridge()
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     ;(bridge as any).fetchMedia = async () => null
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const res = await (bridge as any).prepareInboundMedia(videoEvt(), DM_JID)
     expect(res.attachments).toEqual([])
     expect(res.note).toContain('download failed')

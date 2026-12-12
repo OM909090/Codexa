@@ -8,7 +8,7 @@
 # Starts its own gateway, so the 60-second pairing code is always fresh — a stale
 # code failing here would say nothing about the network. Emits PASS/FAIL per step
 # and exits non-zero if any step fails, so it works as a check, not a demo.
-set -uo pipefail
+set -euo pipefail
 
 ADB="${ADB:-adb}"
 SERIAL="${SERIAL:-emulator-5554}"
@@ -18,12 +18,19 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0
 FAIL=0
 GW_PID=""
+TMP_DIR="$(mktemp -d -t codexa-verify-gw-XXXXXX)"
+chmod 700 "$TMP_DIR"
+GW_BUNDLE="$TMP_DIR/gateway.cjs"
+GW_LOG="$TMP_DIR/gateway.log"
 
 step() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL+1)); }
 
-cleanup() { [ -n "$GW_PID" ] && kill "$GW_PID" 2>/dev/null; }
+cleanup() {
+  [ -n "$GW_PID" ] && kill "$GW_PID" 2>/dev/null || true
+  rm -rf "$TMP_DIR" 2>/dev/null || true
+}
 trap cleanup EXIT
 
 # ── issue an HTTP request FROM THE EMULATOR ──────────────────────────────────
@@ -35,34 +42,34 @@ remote() {
   if [ -n "$body" ]; then
     printf "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n%sConnection: close\r\n\r\n%s" \
       "$method" "$path" "$HOST_IP" "${#body}" "$headers" "$body" \
-      | "$ADB" -s "$SERIAL" shell nc "$HOST_IP" "$PORT" 2>/dev/null
+      | "$ADB" -s "$SERIAL" shell nc "$HOST_IP" "$PORT" 2>/dev/null || true
   else
     printf "%s %s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n" \
       "$method" "$path" "$HOST_IP" "$headers" \
-      | "$ADB" -s "$SERIAL" shell nc "$HOST_IP" "$PORT" 2>/dev/null
+      | "$ADB" -s "$SERIAL" shell nc "$HOST_IP" "$PORT" 2>/dev/null || true
   fi
 }
 
-field() { printf '%s' "$1" | grep -oE "\"$2\":\"[^\"]+\"" | head -1 | cut -d'"' -f4; }
+field() { printf '%s' "$1" | grep -oE "\"$2\":\"[^\"]+\"" | head -1 | cut -d'"' -f4 || true; }
 
 # ── start a gateway for this run ──────────────────────────────────────────────
 step "Starting a gateway on port $PORT"
-cd "$ROOT" || exit 1
+cd "$ROOT"
 if ! ./node_modules/.bin/esbuild scripts/voice-gateway-dev.ts --bundle --platform=node \
       --format=cjs --alias:@shared=./src/shared --external:node:sqlite \
-      --outfile=/tmp/codexa-verify-gateway.cjs >/dev/null 2>&1; then
+      --outfile="$GW_BUNDLE" >/dev/null 2>&1; then
   bad "could not bundle the gateway"; exit 1
 fi
-node /tmp/codexa-verify-gateway.cjs --port "$PORT" > /tmp/codexa-verify-gw.log 2>&1 &
+node "$GW_BUNDLE" --lan --port "$PORT" > "$GW_LOG" 2>&1 &
 GW_PID=$!
 
 for _ in $(seq 1 25); do
-  grep -q "pair code" /tmp/codexa-verify-gw.log 2>/dev/null && break
+  grep -q "pair code" "$GW_LOG" 2>/dev/null && break
   sleep 0.4
 done
-CODE=$(grep -oE 'pair code +[0-9a-f]+' /tmp/codexa-verify-gw.log 2>/dev/null | tail -1 | awk '{print $NF}')
+CODE=$(grep -oE 'pair code +[0-9a-f]+' "$GW_LOG" 2>/dev/null | tail -1 | awk '{print $NF}' || true)
 if [ -z "$CODE" ]; then
-  bad "gateway did not start — see /tmp/codexa-verify-gw.log"
+  bad "gateway did not start — see $GW_LOG"
   exit 1
 fi
 ok "gateway listening on $HOST_IP:$PORT (pair code minted)"

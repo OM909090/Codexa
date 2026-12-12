@@ -1,5 +1,5 @@
 import { createLogger } from '@shared/logger'
-import { OWNER_WORKSPACE_IDS, isWorkspaceId, type WorkspaceId } from '@shared/types'
+import { OWNER_WORKSPACE_IDS, isWorkspaceId } from '@shared/types'
 import type { KgNode } from '@shared/ipc'
 import type { KnowledgeFabricSettings } from '@shared/settings'
 import type {
@@ -72,7 +72,8 @@ export class KnowledgeFabric implements IKnowledgeFabric {
   enabled(): boolean {
     try {
       return this.cfg().enabled === true
-    } catch {
+    } catch (err) {
+      log.debug('fabric enabled config read failed', err)
       return false
     }
   }
@@ -84,7 +85,8 @@ export class KnowledgeFabric implements IKnowledgeFabric {
     try {
       if (!this.cfg().qdrant.url?.trim()) return false
       return this.embeddings.enabled()
-    } catch {
+    } catch (err) {
+      log.debug('fabric vectorIngestEnabled config read failed', err)
       return false
     }
   }
@@ -95,7 +97,8 @@ export class KnowledgeFabric implements IKnowledgeFabric {
     if (!this.enabled() || !this.lightrag) return false
     try {
       return this.cfg().lightrag.ingest !== false
-    } catch {
+    } catch (err) {
+      log.debug('fabric graphIngestEnabled config read failed', err)
       return false
     }
   }
@@ -126,7 +129,10 @@ export class KnowledgeFabric implements IKnowledgeFabric {
         const s = this.embeddings.status?.()
         return { status: 'unavailable', reason: s?.lastError ?? 'the local embedder is unavailable' }
       }
-      const points = items.map((it, i) => ({ doc: it.doc, dense: vecs[i]!, sparse: encodeSparse(it.text) }))
+      const points = items.flatMap((it, i) => {
+        const dense = vecs[i]
+        return dense ? [{ doc: it.doc, dense, sparse: encodeSparse(it.text) }] : []
+      })
       const res = await this.qdrant.upsert(points)
       if (res && res.ok === false) return { status: 'unavailable', reason: res.reason ?? 'Qdrant upsert failed' }
       return { status: 'indexed', count: points.length }
@@ -294,7 +300,8 @@ export class KnowledgeFabric implements IKnowledgeFabric {
   private graphBudgetMs(): number {
     try {
       return Math.max(2_000, (this.cfg().lightrag.queryTimeoutMs ?? 20_000) + 2_000)
-    } catch {
+    } catch (err) {
+      log.debug('fabric graphBudgetMs config read failed', err)
       return 22_000
     }
   }
@@ -342,7 +349,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
 function sqliteHitToFabric(h: KgSearchHit): FabricHit {
   const n: KgNode = h.node
   const base = (n.scope ?? '').split('#')[0]
-  const workspace = isWorkspaceId(base) ? (base as WorkspaceId) : undefined
+  const workspace = isWorkspaceId(base) ? (base) : undefined
   const prov = evidenceParts(n).join(' · ')
   return {
     id: n.id,

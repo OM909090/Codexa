@@ -121,11 +121,20 @@ export function isEmptySparse(v: SparseVector | null | undefined): boolean {
 export function sparseDot(a: SparseVector, b: SparseVector): number {
   if (isEmptySparse(a) || isEmptySparse(b)) return 0
   const map = new Map<number, number>()
-  for (let i = 0; i < a.indices.length; i++) map.set(a.indices[i]!, a.values[i]!)
+  const aLen = Math.min(a.indices.length, a.values.length)
+  for (let i = 0; i < aLen; i++) {
+    const idx = a.indices[i]
+    const val = a.values[i]
+    if (idx !== undefined && val !== undefined) map.set(idx, val)
+  }
   let sum = 0
-  for (let i = 0; i < b.indices.length; i++) {
-    const w = map.get(b.indices[i]!)
-    if (w !== undefined) sum += w * b.values[i]!
+  const bLen = Math.min(b.indices.length, b.values.length)
+  for (let i = 0; i < bLen; i++) {
+    const idx = b.indices[i]
+    const val = b.values[i]
+    if (idx === undefined || val === undefined) continue
+    const w = map.get(idx)
+    if (w !== undefined) sum += w * val
   }
   return sum
 }

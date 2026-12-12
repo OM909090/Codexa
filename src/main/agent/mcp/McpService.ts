@@ -56,13 +56,18 @@ function loadSdk(): { Client: any; Stdio: any; Http: any } {
  * that don't already constrain mcp. `mcp==1.*` is used (not `mcp<2`) because the
  * command validator rejects '<' as a shell metacharacter.
  */
+const MCP_SERVER_TIME_SPEC_RE = /^mcp-server-time(?:(?:@|==|~=|!=|>=|<=|<|>).*)?$/i
+
 export function applyMcpCompatShims(command: string, args: string[]): string[] {
-  if (command !== 'uvx' || !args.includes('mcp-server-time')) return args
+  if (command !== 'uvx') return args
+  const pkgIdx = args.findIndex((a) => MCP_SERVER_TIME_SPEC_RE.test(a.trim()))
+  if (pkgIdx < 0) return args
   const alreadyPinned = args.some(
-    (a, i) => a === '--with' && /^mcp\s*(==|~=|<|>|!=)/.test(args[i + 1] ?? '')
+    (a, i) =>
+      (a === '--with' && /^mcp\s*(==|~=|<|>|!=)/.test(args[i + 1] ?? '')) ||
+      /^--with=mcp\s*(==|~=|<|>|!=)/.test(a)
   )
   if (alreadyPinned) return args
-  const pkgIdx = args.indexOf('mcp-server-time')
   return [...args.slice(0, pkgIdx), '--with', 'mcp==1.*', ...args.slice(pkgIdx)]
 }
 

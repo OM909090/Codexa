@@ -61,7 +61,7 @@ function makeBridge(): { bridge: TelegramBotService; bus: EventBus; appErrors: A
   const appErrors: AppError[] = []
   bus.on('app:error', (e) => appErrors.push(e as AppError))
   const bridge = new TelegramBotService(makeConfig(), new FakeChat(), bus)
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   bus.on('agent:event', (ev) => (bridge as any).onAgentEvent(ev))
   return { bridge, bus, appErrors }
 }
@@ -69,7 +69,7 @@ function makeBridge(): { bridge: TelegramBotService; bus: EventBus; appErrors: A
 /** Bind a taskId → chatId so the bridge owns agent events for `taskId`
  *  (mirrors what the `message:text` handler records after `chat.start`). */
 function bindTask(bridge: TelegramBotService, taskId = TASK, chatId = CHAT_ID): void {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   const b = bridge as any
   b.taskChat.set(taskId, chatId)
   b.taskBuf.set(taskId, '')
@@ -138,7 +138,7 @@ describe('Telegram degradation reproduction log', () => {
   it('does NOT report a degradation for a benign successful turn (¬C(X) preserved)', () => {
     const { bridge, bus, appErrors } = makeBridge()
     bindTask(bridge)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     ;(bridge as any).taskBuf.set(TASK, 'all done — here is your answer')
 
     bus.emit('agent:event', { type: 'done', taskId: TASK, workspace: 'telegram', reason: 'end_turn' })

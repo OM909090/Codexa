@@ -214,8 +214,8 @@ export class WhatsAppStoreReader {
     } finally {
       try {
         db.close()
-      } catch {
-        /* ignore */
+      } catch (err) {
+        log.debug('listChats db.close failed', err)
       }
     }
   }
@@ -232,7 +232,8 @@ export class WhatsAppStoreReader {
       const names = (db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map((c) => c.name)
       hasOrigin = names.includes('origin')
       hasQuoted = names.includes('quoted_id')
-    } catch {
+    } catch (err) {
+      log.debug('columns pragma check failed', err)
       hasOrigin = false
       hasQuoted = false
     }
@@ -314,8 +315,8 @@ export class WhatsAppStoreReader {
     } finally {
       try {
         db.close()
-      } catch {
-        /* ignore */
+      } catch (err) {
+        log.debug(`${label} db.close failed`, err)
       }
     }
   }

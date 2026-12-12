@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { createLogger } from '@shared/logger'
 import { dataSubdir, augmentedPath } from '../core/paths'
+import { scrubSecretEnv } from '../security/EnvScrubber'
 
 const log = createLogger('remotion:runtime')
 
@@ -74,7 +75,8 @@ export class RemotionRuntime {
     try {
       if (!existsSync(this.serverPath) || !existsSync(this.nodeModules)) return false
       return true
-    } catch {
+    } catch (err) {
+      log.debug('remotion isPrepared check failed', err)
       return false
     }
   }
@@ -101,9 +103,15 @@ export class RemotionRuntime {
    */
   ensurePrepared(): Promise<RemotionReadiness> {
     if (this.prepared) return this.prepared
+    const fail = (reason: string): RemotionReadiness => {
+      // Clear cached promise on EVERY failure so a transient offline error or
+      // missing npm never permanently poisons the session (BUG-178).
+      this.prepared = null
+      return { ok: false, reason }
+    }
     this.prepared = (async (): Promise<RemotionReadiness> => {
       const vendor = this.vendorDir()
-      if (!vendor) return { ok: false, reason: 'bundled remotion-mcp source not found (resources/remotion-mcp).' }
+      if (!vendor) return fail('bundled remotion-mcp source not found (resources/remotion-mcp).')
       try {
         await mkdir(this.root, { recursive: true })
 
@@ -111,7 +119,8 @@ export class RemotionRuntime {
         try {
           const prev = (await readFile(this.marker, 'utf8')).trim()
           fresh = prev === RUNTIME_VERSION && existsSync(this.serverPath) && existsSync(this.nodeModules)
-        } catch {
+        } catch (err) {
+          log.debug('remotion version marker absent or unreadable', err)
           fresh = false
         }
         if (fresh) return { ok: true }
@@ -125,17 +134,16 @@ export class RemotionRuntime {
 
         const npm = (await whichCmd(process.platform === 'win32' ? 'npm.cmd' : 'npm')) || (await whichCmd('npm'))
         if (!npm) {
-          return {
-            ok: false,
-            reason:
-              'npm was not found on PATH. Install Node.js 20+ (which includes npm), then call remotion_start again.'
-          }
+          return fail(
+            'npm was not found on PATH. Install Node.js 20+ (which includes npm), then call remotion_start again.'
+          )
         }
 
-        const env = { ...process.env, PATH: nodeAugmentedPath() }
+        // Scrub all Codexa secrets before invoking third-party npm install scripts (BUG-172).
+        const env: NodeJS.ProcessEnv = { ...scrubSecretEnv(process.env), PATH: nodeAugmentedPath() }
         const install = await this.exec(npm, ['install', '--no-audit', '--no-fund', '--loglevel', 'error'], env, 15 * 60_000)
         if (!install.ok) {
-          return { ok: false, reason: `npm install failed: ${install.detail.slice(0, 500)}` }
+          return fail(`npm install failed: ${install.detail.slice(0, 500)}`)
         }
 
         // Best-effort: fetch Remotion's headless render browser. A failure here is
@@ -147,20 +155,26 @@ export class RemotionRuntime {
         log.info('remotion runtime prepared at', this.root)
         return { ok: true }
       } catch (err) {
-        // Allow a later retry rather than caching a transient failure.
-        this.prepared = null
-        return { ok: false, reason: err instanceof Error ? err.message : String(err) }
+        return fail(err instanceof Error ? err.message : String(err))
       }
     })()
     return this.prepared
   }
 
   private exec(cmd: string, args: string[], env: NodeJS.ProcessEnv, timeout: number): Promise<{ ok: boolean; detail: string }> {
+    // On Windows Node 18.20+/22+, execFile('npm.cmd') throws EINVAL unless `shell: true`
+    // is passed; args here are strictly fixed constants (BUG-173).
+    const useShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd)
     return new Promise((resolve) => {
-      execFile(cmd, args, { cwd: this.root, env, timeout, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
-        if (err) resolve({ ok: false, detail: String(stderr || err.message || stdout || '') })
-        else resolve({ ok: true, detail: String(stdout || '') })
-      })
+      execFile(
+        cmd,
+        args,
+        { cwd: this.root, env, timeout, maxBuffer: 32 * 1024 * 1024, ...(useShell ? { shell: true } : {}) },
+        (err, stdout, stderr) => {
+          if (err) resolve({ ok: false, detail: String(stderr || err.message || stdout || '') })
+          else resolve({ ok: true, detail: String(stdout || '') })
+        }
+      )
     })
   }
 }

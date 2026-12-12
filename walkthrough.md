@@ -1,27 +1,39 @@
 # Security Summary
 
-During this backend audit and refactoring pass, several security and reliability gaps were identified and closed across the local mobile call gateway, outbound voice/sidecar/messaging requests, database persistence, and backend lifecycle teardown:
+This walkthrough covers the security and sandbox re-audit performed across Codexa's workspaces, agent runtime, tool execution layer, and desktop renderer.
 
-- **Mobile Call Gateway Hardening (`CallGatewayServer.ts`)**: Removed wildcard cross-origin access (`Access-Control-Allow-Origin: *`) from the LAN-facing HTTP server so untrusted browser pages on the local network cannot silently probe or hit gateway endpoints; added `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`; added per-IP rate limiting (10 attempts per minute, HTTP 429) and automatic pruning of expired codes on `POST /v1/devices/pair`; added header-based WebSocket authentication (`Authorization: Bearer` and `x-codexa-device`) while keeping query-param fallback for older mobile clients; clamped `/v1/me/sessions?limit=` to `[1, 200]` so negative values cannot pass through; and unsubscribed the orchestrator state listener and disposed the pairing rate limiter on `stop()`.
-- **Authenticated Outbound Request Hardening (`SafeFetch.ts`, `ChatterboxCloudPlugin.ts`, `SpeechToText.ts`, `LightRagBackend.ts`, `TelegramBridge.ts`)**: Added shared URL validation (`validateConfiguredEndpoint`) blocking non-HTTP(S) schemes, embedded credentials in URLs, and link-local / cloud metadata addresses (`169.254.169.254`, `fe80::/10`, `::ffff:169.254.169.254`, `metadata.google.internal`); disabled automatic redirect following (`redirect: 'error'`) on all Bearer-token, API-key, and Telegram bot-token fetches so credentials cannot be forwarded to redirect targets; and enforced streaming byte caps (`readResponseCapped`) to prevent memory exhaustion from oversized responses.
-- **Transactional Call Persistence (`CallRepository.ts`, `CallOrchestrator.ts`)**: Wrapped call creation + initial event logging and status updates + lifecycle event logging in atomic SQLite transactions so a crash or write failure cannot leave call state out of sync with its event history.
-- **Lifecycle & Supply-Chain Cleanup (`createBackend.ts`, `package.json`)**: Registered `SecurityGateway.dispose()` on the backend container so its rate-limiter cleanup timer is released on shutdown, removed 8 unused runtime packages from `package.json`, removed ~11.5 MB of committed scratch/tool-output artifacts, and added `.codexa-tool-outputs/` to `.gitignore`.
+### Key Protections Verified
+- **Per-workspace filesystem confinement**: File read/write tools are restricted to the active workspace's working directory and agent data directories in ask-mode, blocking directory traversal, percent-encoded escapes, symlink escapes outside approved roots, system directories (`/etc`, `/proc`, `/sys`), and sensitive credential files (`.env*`, SSH private keys, TLS keys, `credentials.json`, `codexa.db`, `mcp-servers.json`).
+- **OS command isolation & environment scrubbing**: Shell execution strips secret-bearing environment variables before spawning processes, rejects unsafe shell escape chains in jailed mode, and wraps commands inside a read-only-root OS sandbox (`bubblewrap`) when installed on the host.
+- **External channel isolation (WhatsApp)**: Third-party WhatsApp contact turns run in a strict boundary with no shell tool, no unapproved file writes, no browser or desktop control, no cross-workspace agent relays, and no access to other chats or owner-private memory. Outbound messaging from the owner-only Master console is enforced through chat workers at the dispatch gate rather than direct sends.
+- **Trusted runtime channel integrity**: Before executing any tool call, the orchestrator strips all model-supplied `__`-prefixed arguments so prompt-injected payloads cannot forge workspace identity, conversation ownership, or owner-privilege flags.
+- **Outbound network protection & secret redaction**: Outbound HTTP fetches block loopback, private LAN, IPv6-mapped private, link-local, and cloud metadata IP addresses. Secret-shaped tokens are redacted from tool outputs, UI stream events, logs, and persisted settings diagnostics.
+- **Aligned workspace system instructions**: Removed an outdated prompt line claiming Codexa did not run in a sandbox and replaced it with accurate per-workspace environment sandbox rules across Assistant, Code, Telegram, WhatsApp, WhatsApp Master, Live Voice (main + background workers), and Team Subagents.
+
+### Remaining Release Hardening Item
+- **Transitive dev/packaging dependency lockfile refresh**: `bun audit` reported stale transitive advisories in `bun.lock` (`tar`, `tinypool`, `undici`, `vitest`, `minimatch`). Refreshing `bun.lock` before packaging production installers will align the lockfile with the updated overrides in `package.json`.
+
+---
 
 ## PoC Verification
 
-All remediations were verified with automated tests in `src/__tests__/backend-audit-hardening.test.ts` and the existing regression suites:
+All security and isolation controls were verified directly against the live codebase using automated unit suites, static analysis, and headless browser checks:
 
-1. **Cross-Origin Isolation & Brute-Force Throttling on `CallGatewayServer`**:
-   - Started a live HTTP + WebSocket `CallGatewayServer` on loopback (`127.0.0.1:0`).
-   - Verified `GET /v1/health` and `OPTIONS /v1/health` omit `Access-Control-Allow-Origin` and include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-   - Verified sending >10 pairing attempts to `POST /v1/devices/pair` from the same IP is throttled with HTTP `429`.
-   - Verified `GET /v1/me/sessions?limit=-5` clamps safely to `50` instead of passing `-5`.
-   - Verified WebSocket `/v1/stream` authenticates cleanly using `Authorization: Bearer` + `x-codexa-device` headers without placing credentials in the URL.
-2. **Metadata Endpoint Blocking, Redirect Rejection & Streaming Size Cap**:
-   - Verified `validateConfiguredEndpoint` rejects `file:///etc/passwd`, `javascript:alert(1)`, `http://user:secret@example.com`, `http://169.254.169.254/latest/meta-data`, `http://[::ffff:169.254.169.254]`, `http://[fe80::1]:8080`, and `http://metadata.google.internal`, while still allowing valid local/LAN/tunnel endpoints (`http://127.0.0.1:9621`, `http://cloud-gpu.local:8000`, `https://gpu.trycloudflare.com`).
-   - Verified `ChatterboxCloudPlugin.initialize()` and `transcribeCloud()` reject `http://169.254.169.254` before calling `fetch`, and pass `redirect: 'error'` on legitimate requests.
-   - Verified `readResponseCapped()` cancels the stream and rejects responses exceeding the byte ceiling with `SafeFetchError('size')`.
-3. **Atomic Transaction Rollback in `CallRepository`**:
-   - Verified `insertCallWithEvent()` and `recordTransition()` commit both call and event rows atomically on an in-memory `better-sqlite3` database, and verified that a `NOT NULL` failure on the event write rolls back the parent `calls` insert completely (`getCall('call_tx_2') === null`).
-4. **Read-Only Git Merge Feasibility on Git 2.34.1**:
-   - Verified `GitService.checkMergeFeasibility()` and `parseLegacyMergeTreeConflicts()` pass all 10 previously failing tests across `agent-workspace-defect-regressions.test.ts`, `agent-workspace-isolation.test.ts`, `agent-workspace-regressions-round2.test.ts`, and `integration-pipeline.test.ts`.
+1. **Workspace System Instructions & Sandbox Boundaries (`src/__tests__/workspace-system-instructions.test.ts` + `system-prompt-layers.test.ts` + `system-prompt-budget.test.ts` + `whatsapp-item7-prompt-safety.test.ts`)**
+   - Verified all 4 typed workspaces (`assistant`, `code`, `telegram`, `whatsapp`), `wa-master`, Live Voice main + worker, and Team Subagents carry accurate environment sandbox rules and system principles while keeping full prompts under 22 KB and subagents under 13 KB.
+   - Verified WhatsApp contact turns never receive desktop control, browser control, shell commands, or agent-network relay instructions.
+
+2. **Filesystem Jail & Credential Protection (`src/__tests__/path-validator.test.ts`, 18 tests)**
+   - Verified traversal (`../`), percent-encoded traversal (`%2e%2e`, `%2f`), symlink loops (`ELOOP`), protected system paths (`/etc/passwd`, `/proc/.../environ`, `/sys/kernel`), and credential filenames (`.env`, `.env.production`, `id_rsa`, `server.pem`, `app.key`, `credentials.json`) are denied fail-closed.
+
+3. **Shell Jail, Network SSRF, Anti-Forging & Secret Redaction**
+   - `src/__tests__/shell-jail.test.ts`: Verified jailed shell command restrictions and env scrubbing.
+   - `src/__tests__/ssrf-ipv6-decoding.test.ts`: Verified loopback, private, and IPv6-mapped private targets are blocked.
+   - `src/__tests__/tool-authorization.test.ts` (12 tests): Verified workspace tool gating and `__`-key stripping in `Orchestrator.ts` prevent privilege escalation from model arguments.
+   - `src/__tests__/secret-redaction.test.ts` (16 tests) & `src/__tests__/safe-href.test.ts` (32 tests): Verified secret redaction in logs/outputs and safe link sanitization in the renderer.
+
+4. **Static Analysis, Test Gate & Live UI Verification**
+   - `npx tsc --noEmit`: 0 errors.
+   - `npm run lint -- --max-warnings 510`: 0 errors (463 warnings).
+   - 20 Vitest suites (396 passed) + `src/main/agent/tools/toolGroups.test.ts` (3/3 passed).
+   - Live headless Chromium verification at `1440x900` across Assistant and WhatsApp views: 0 console errors, 0 warnings, legible WCAG AA sidebar shortcut badges, clean non-duplicated accessibility tab names, aligned `Codexa / Assistant` breadcrumb, and single primary onboarding CTA on WhatsApp.

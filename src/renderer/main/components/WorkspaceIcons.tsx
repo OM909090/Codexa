@@ -23,6 +23,8 @@ import codePng from '../assets/brand/code.png'
 interface BrandIconProps {
   size?: number
   className?: string
+  /** Decorative by default because every tab/titlebar renders visible text next to the icon. */
+  decorative?: boolean
 }
 
 /** Shared image shell: fills the badge tile, crisp on retina. */
@@ -31,6 +33,7 @@ function Img({
   size = 14,
   className,
   label,
+  decorative = true,
 }: BrandIconProps & { src: string; label: string }) {
   return (
     <img
@@ -38,7 +41,8 @@ function Img({
       width={size}
       height={size}
       className={className}
-      alt={label}
+      alt={decorative ? '' : label}
+      aria-hidden={decorative ? true : undefined}
       draggable={false}
       style={{ display: 'block', objectFit: 'cover', borderRadius: 'inherit' }}
     />
@@ -49,38 +53,38 @@ function Img({
  * WhatsApp — genuine brand mark (green speech bubble + handset).
  * Source: official Wikimedia-hosted brand artwork, 128px PNG w/ alpha.
  */
-export function WhatsAppIcon({ size, className }: BrandIconProps) {
-  return <Img src={whatsappPng} size={size} className={className} label="WhatsApp" />
+export function WhatsAppIcon({ size, className, decorative }: BrandIconProps) {
+  return <Img src={whatsappPng} size={size} className={className} decorative={decorative} label="WhatsApp" />
 }
 
 /**
  * Telegram — genuine brand mark (blue circle + paper plane).
  * Source: official Wikimedia-hosted brand artwork, 128px PNG w/ alpha.
  */
-export function TelegramIcon({ size, className }: BrandIconProps) {
-  return <Img src={telegramPng} size={size} className={className} label="Telegram" />
+export function TelegramIcon({ size, className, decorative }: BrandIconProps) {
+  return <Img src={telegramPng} size={size} className={className} decorative={decorative} label="Telegram" />
 }
 
 /**
  * Codexa mark — violet gradient tile + white compass spark.
  * Original Codexa artwork in the same photographic tile language.
  */
-export function CodexaMark({ size, className }: BrandIconProps) {
-  return <Img src={codexaPng} size={size} className={className} label="Codexa" />
+export function CodexaMark({ size, className, decorative }: BrandIconProps) {
+  return <Img src={codexaPng} size={size} className={className} decorative={decorative} label="Codexa" />
 }
 
 /**
  * Assistant — sky-blue gradient tile + white presence orb.
  * Original Codexa artwork in the same photographic tile language.
  */
-export function AssistantIcon({ size, className }: BrandIconProps) {
-  return <Img src={assistantPng} size={size} className={className} label="Assistant" />
+export function AssistantIcon({ size, className, decorative }: BrandIconProps) {
+  return <Img src={assistantPng} size={size} className={className} decorative={decorative} label="Assistant" />
 }
 
 /**
  * Code — amber gradient tile + bold white chevrons.
  * Original Codexa artwork in the same photographic tile language.
  */
-export function CodeIcon({ size, className }: BrandIconProps) {
-  return <Img src={codePng} size={size} className={className} label="Code" />
+export function CodeIcon({ size, className, decorative }: BrandIconProps) {
+  return <Img src={codePng} size={size} className={className} decorative={decorative} label="Code" />
 }

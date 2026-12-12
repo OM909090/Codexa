@@ -259,6 +259,19 @@ function describeFailure(status: number, body: string): string {
   return `MCP registry returned HTTP ${status}${snippet ? `: ${snippet}` : ''}`
 }
 
+/** Parse a registry JSON response body with HTTP status, content-type, and body snippet diagnostics. */
+export function parseRegistryJson(body: string, status: number, contentType: string): unknown {
+  try {
+    return JSON.parse(body) as unknown
+  } catch (err) {
+    const snippet = body.slice(0, 120).replace(/\s+/g, ' ').trim()
+    const reason = err instanceof Error ? err.message : String(err)
+    throw new Error(
+      `invalid JSON from MCP registry (HTTP ${status}, content-type: ${contentType || 'unknown'}): ${reason}${snippet ? ` — "${snippet}"` : ''}`
+    )
+  }
+}
+
 export interface ListOptions {
   /** Registry-side page size. */
   limit?: number
@@ -288,7 +301,7 @@ export async function fetchRegistryPage(opts: ListOptions = {}): Promise<Registr
     if (res.status < 200 || res.status >= 300) {
       return { servers: [], error: describeFailure(res.status, res.body) }
     }
-    const payload: unknown = JSON.parse(res.body)
+    const payload: unknown = parseRegistryJson(res.body, res.status, res.contentType)
     const servers = parseRegistryServers(payload)
     const nextCursor = parseNextCursor(payload)
     return { servers, ...(nextCursor ? { nextCursor } : {}) }
@@ -358,7 +371,7 @@ export async function fetchRegistryServer(
       ...(opts.signal ? { signal: opts.signal } : {})
     })
     if (res.status < 200 || res.status >= 300) return { error: describeFailure(res.status, res.body) }
-    const payload: unknown = JSON.parse(res.body)
+    const payload: unknown = parseRegistryJson(res.body, res.status, res.contentType)
     // The single-version endpoint returns one descriptor, not a list — wrap it so
     // ONE parser handles both shapes and they cannot drift.
     const [server] = parseRegistryServers({ servers: [payload] })

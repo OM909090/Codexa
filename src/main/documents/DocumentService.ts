@@ -5,7 +5,7 @@ import path from 'node:path'
 import { PDFParse } from 'pdf-parse'
 import * as mammoth from 'mammoth'
 import { createLogger } from '@shared/logger'
-import { isHardIsolatedWorkspace, type WorkspaceId, type OpenFile, type FileViewKind } from '@shared/types'
+import { isHardIsolatedWorkspace, type WorkspaceId, type OpenFile } from '@shared/types'
 import { isMasterConversation } from '@shared/waMaster'
 import type { PathValidator } from '../security/PathValidator'
 import { htmlDocument, markdownToHtml } from './markdown'
@@ -21,6 +21,14 @@ const log = createLogger('documents')
 const MAX_DOC_WRITE_BYTES = 25 * 1024 * 1024
 const MAX_DOC_READ_BYTES = 30 * 1024 * 1024
 const MAX_BATCH = 20
+
+/** Format a byte count into a concise human-readable unit (B / KB / MB). PURE. */
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${Math.round(bytes)} B`
+}
 
 const WHITEBOARD_FILE = 'whiteboard.tldr'
 const BATCH_CONCURRENCY = 4
@@ -131,7 +139,8 @@ export class DocumentService {
               let mtime = 0
               try {
                 mtime = statSync(p).mtimeMs
-              } catch {
+              } catch (err) {
+                void err
                 mtime = 0
               }
               return { name, p, mtime }
@@ -145,8 +154,8 @@ export class DocumentService {
               path.join(s.p, 'agents', 'main', baseName)
             )
           }
-        } catch {
-          // ignore
+        } catch (err) {
+          log.debug('findInWorkspaceFolders sessions scan failed', err)
         }
       }
     }
@@ -164,8 +173,8 @@ export class DocumentService {
               path.join(waRoot, sub, 'shared', cleanRel)
             )
           }
-        } catch {
-          // ignore
+        } catch (err) {
+          log.debug('findInWorkspaceFolders whatsapp scan failed', err)
         }
       }
     }
@@ -175,8 +184,8 @@ export class DocumentService {
         if (existsSync(cand) && statSync(cand).isFile()) {
           return cand
         }
-      } catch {
-        // ignore
+      } catch (err) {
+        void err
       }
     }
     return null
@@ -246,7 +255,7 @@ export class DocumentService {
   /** Write raw bytes to a jailed path (creates parent dirs). Binary by design. */
   async writeBinary(rel: string, buf: Buffer, full = false, ws?: WorkspaceId, conversationId?: string): Promise<WrittenDoc> {
     if (buf.length > MAX_DOC_WRITE_BYTES) {
-      throw new Error(`document too large (${buf.length} bytes, max ${MAX_DOC_WRITE_BYTES}).`)
+      throw new Error(`document too large (${formatByteSize(buf.length)}, max ${formatByteSize(MAX_DOC_WRITE_BYTES)}).`)
     }
     const target = this.resolveJailed(rel, full, ws, conversationId, 'write')
     await fs.mkdir(path.dirname(target), { recursive: true })
@@ -278,7 +287,7 @@ export class DocumentService {
 
   async embedImages(md: string, opts?: { full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<string> {
     const text = String(md ?? '')
-    const srcs = [...new Set([...text.matchAll(IMAGE_MD_RE)].map((m) => m[2]!))]
+    const srcs = [...new Set([...text.matchAll(IMAGE_MD_RE)].map((m) => m[2]).filter((s): s is string => typeof s === 'string' && s.length > 0))]
     if (srcs.length === 0) return text
     const resolved = new Map<string, string>()
     await Promise.all(
@@ -343,7 +352,8 @@ export class DocumentService {
       const buf = await fs.readFile(target)
       if (buf.length > MAX_DOC_READ_BYTES) return null
       return buf.toString('utf8')
-    } catch {
+    } catch (err) {
+      swallow(err, 'documents.whiteboard_read_failed')
       return null
     }
   }
@@ -357,7 +367,7 @@ export class DocumentService {
     const info = await fs.stat(target)
     if (!info.isFile()) throw new Error(`"${rel}" is not a file.`)
     if (info.size > MAX_DOC_READ_BYTES) {
-      throw new Error(`document "${rel}" is too large (${info.size} bytes, max ${MAX_DOC_READ_BYTES}).`)
+      throw new Error(`document "${rel}" is too large (${formatByteSize(info.size)}, max ${formatByteSize(MAX_DOC_READ_BYTES)}).`)
     }
     const kind = documentKind(target)
     const data = await fs.readFile(target)
@@ -366,16 +376,24 @@ export class DocumentService {
       try {
         const result = await parser.getText()
         return result?.text ?? ''
+      } catch (err) {
+        log.warn('pdf-parse extraction failed', { rel, err })
+        throw new Error(`PDF parse failed (pdf-parse): ${err instanceof Error ? err.message : String(err)}`)
       } finally {
-        await parser.destroy?.().catch(() => undefined)
+        await parser.destroy?.().catch((err) => swallow(err, 'documents.pdf_destroy_failed', { rel }))
       }
     }
     if (kind === 'docx') {
-      const result = await mammoth.extractRawText({ buffer: data })
-      return result?.value ?? ''
+      try {
+        const result = await mammoth.extractRawText({ buffer: data })
+        return result?.value ?? ''
+      } catch (err) {
+        log.warn('mammoth docx extraction failed', { rel, err })
+        throw new Error(`DOCX parse failed (mammoth): ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
     if (kind === 'image' || kind === 'other') {
-      return `[${kind} file "${path.basename(target)}" — ${info.size} bytes; not text-extractable. Use open_file to view it.]`
+      return `[${kind} file "${path.basename(target)}" — ${formatByteSize(info.size)}; not text-extractable. Use open_file to view it.]`
     }
     return data.toString('utf8')
   }
@@ -416,7 +434,7 @@ export class DocumentService {
   async buildViewPayload(rel: string, full = false, ws?: WorkspaceId, conversationId?: string): Promise<Omit<OpenFile, 'workspace'>> {
     const target = this.resolveJailed(rel, full, ws, conversationId)
     const info = await fs.stat(target)
-    const kind = documentKind(target) as FileViewKind
+    const kind = documentKind(target)
     const base = { path: target, name: path.basename(target), kind, bytes: info.size }
     if (kind === 'pdf' || kind === 'image' || kind === 'html' || kind === 'audio' || kind === 'video') {
       const du = await this.readAsDataUrl(target, true, ws, conversationId)

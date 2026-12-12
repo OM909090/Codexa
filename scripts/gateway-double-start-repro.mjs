@@ -22,7 +22,7 @@ process.on('unhandledRejection', (reason) => {
 })
 
 const PORT = 45991
-const HOST = '0.0.0.0'
+const HOST = process.argv.includes('--lan') ? '0.0.0.0' : (process.env.HOST?.trim() || '127.0.0.1')
 
 function makeGateway() {
   const http = createServer((_req, res) => {

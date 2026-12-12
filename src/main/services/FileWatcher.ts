@@ -1,4 +1,4 @@
-import { readdirSync, watch, type FSWatcher } from 'node:fs'
+import { readdirSync, statSync, watch, type FSWatcher } from 'node:fs'
 import { join, relative } from 'node:path'
 import { EXPLORER_SKIP_DIRS as IGNORED_SEGMENTS } from '@shared/fileTree'
 import { createLogger } from '@shared/logger'
@@ -9,11 +9,12 @@ const log = createLogger('services:filewatch')
 /** Coalesce bursty writes/builds so one save burst emits one event per path. */
 const CHANGE_DEBOUNCE_MS = 80
 /** Upper bound on per-directory Linux inotify watches per root (excludes ignored dirs). */
-const MAX_LINUX_SUBDIR_WATCHERS = 512
+export const MAX_LINUX_SUBDIR_WATCHERS = 512
 
 interface RootHandle {
-  watchers: FSWatcher[]
+  watchers: Map<string, FSWatcher>
   pending: Map<string, ReturnType<typeof setTimeout>>
+  capWarned: boolean
 }
 
 /**
@@ -24,8 +25,8 @@ interface RootHandle {
  * (including `node_modules`, `.git`, `dist`, `.venv`) and attaches kernel
  * inotify watches before our JS filter ever runs — burning CPU and exhausting
  * inotify descriptors. Instead, Linux walks only non-ignored subdirectories up
- * to a bounded cap, while macOS/Windows keep their zero-fd native recursive
- * watchers. All platforms coalesce bursty events per path over a short window.
+ * to a bounded cap (and dynamically attaches new subdirectories on creation),
+ * while macOS/Windows keep their zero-fd native recursive watchers.
  */
 export class FileWatcher {
   private readonly roots = new Map<string, RootHandle>()
@@ -39,24 +40,24 @@ export class FileWatcher {
       this.refCounts.set(root, (this.refCounts.get(root) ?? 1) + 1)
       return
     }
-    const handle: RootHandle = { watchers: [], pending: new Map() }
+    const handle: RootHandle = { watchers: new Map(), pending: new Map(), capWarned: false }
     if (process.platform === 'linux') {
-      this.attachLinuxTree(root, handle)
+      this.attachLinuxTree(root, handle, root)
     } else {
       try {
         const watcher = this.createWatcher(root, root, true, handle)
-        if (watcher) handle.watchers.push(watcher)
+        if (watcher) handle.watchers.set(root, watcher)
       } catch (err) {
         log.warn('recursive watch unavailable, falling back to root-level watch:', root, err)
         try {
           const watcher = this.createWatcher(root, root, false, handle)
-          if (watcher) handle.watchers.push(watcher)
+          if (watcher) handle.watchers.set(root, watcher)
         } catch (err2) {
           log.warn('could not watch root:', root, err2)
         }
       }
     }
-    if (handle.watchers.length === 0) return
+    if (handle.watchers.size === 0) return
     this.roots.set(root, handle)
     this.refCounts.set(root, 1)
   }
@@ -87,14 +88,14 @@ export class FileWatcher {
   private closeHandle(root: string, handle: RootHandle): void {
     for (const timer of handle.pending.values()) clearTimeout(timer)
     handle.pending.clear()
-    for (const watcher of handle.watchers) {
+    for (const watcher of handle.watchers.values()) {
       try {
         watcher.close()
       } catch (err) {
         log.warn('could not close watcher for', root, err)
       }
     }
-    handle.watchers.length = 0
+    handle.watchers.clear()
   }
 
   private scheduleEmit(handle: RootHandle, fullPath: string): void {
@@ -108,31 +109,49 @@ export class FileWatcher {
     handle.pending.set(fullPath, timer)
   }
 
-  private attachLinuxTree(root: string, handle: RootHandle): void {
-    const queue: string[] = [root]
-    while (queue.length > 0 && handle.watchers.length < MAX_LINUX_SUBDIR_WATCHERS) {
-      const dir = queue.shift()!
-      try {
-        const w = this.createWatcher(root, dir, false, handle)
-        if (w) handle.watchers.push(w)
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code
-        if (code !== 'EACCES' && code !== 'EPERM' && code !== 'ENOENT') {
-          log.warn('could not watch dir:', dir, err)
+  private attachLinuxTree(root: string, handle: RootHandle, startDir: string): void {
+    const queue: string[] = [startDir]
+    while (queue.length > 0) {
+      if (handle.watchers.size >= MAX_LINUX_SUBDIR_WATCHERS) {
+        if (!handle.capWarned) {
+          handle.capWarned = true
+          log.warn(`Linux file watcher reached ${MAX_LINUX_SUBDIR_WATCHERS}-directory cap for`, root)
         }
-        continue
+        break
+      }
+      const dir = queue.shift()
+      if (!dir) break
+      if (!handle.watchers.has(dir)) {
+        try {
+          const w = this.createWatcher(root, dir, false, handle)
+          if (w) handle.watchers.set(dir, w)
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code
+          if (code !== 'EACCES' && code !== 'EPERM' && code !== 'ENOENT') {
+            log.warn('could not watch dir:', dir, err)
+          }
+          continue
+        }
       }
       let entries
       try {
         entries = readdirSync(dir, { withFileTypes: true })
-      } catch {
+      } catch (err) {
+        log.debug('could not read dir while attaching watchers:', dir, err)
         continue
       }
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.isSymbolicLink()) continue
         if (IGNORED_SEGMENTS.has(entry.name)) continue
-        if (handle.watchers.length + queue.length >= MAX_LINUX_SUBDIR_WATCHERS) break
-        queue.push(join(dir, entry.name))
+        if (handle.watchers.size + queue.length >= MAX_LINUX_SUBDIR_WATCHERS) {
+          if (!handle.capWarned) {
+            handle.capWarned = true
+            log.warn(`Linux file watcher reached ${MAX_LINUX_SUBDIR_WATCHERS}-directory cap for`, root)
+          }
+          break
+        }
+        const sub = join(dir, entry.name)
+        if (!handle.watchers.has(sub)) queue.push(sub)
       }
     }
   }
@@ -143,11 +162,27 @@ export class FileWatcher {
       const fullPath = join(dir, filename.toString())
       const rel = relative(root, fullPath)
       if (!rel || isIgnoredPath(rel)) return
+      if (process.platform === 'linux' && !recursive && !handle.watchers.has(fullPath)) {
+        try {
+          if (statSync(fullPath).isDirectory()) {
+            this.attachLinuxTree(root, handle, fullPath)
+          }
+        } catch (err) {
+          // Entry may have been deleted or may not be a directory; ignore.
+          void err
+        }
+      }
       this.scheduleEmit(handle, fullPath)
     })
     watcher.on('error', (err) => {
+      handle.watchers.delete(dir)
+      try {
+        watcher.close()
+      } catch (closeErr) {
+        void closeErr
+      }
       const code = (err as NodeJS.ErrnoException)?.code
-      if (code === 'EACCES' || code === 'EPERM') return
+      if (code === 'EACCES' || code === 'EPERM' || code === 'ENOENT') return
       log.warn('watch error for', dir, err)
     })
     return watcher

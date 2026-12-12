@@ -109,6 +109,11 @@ MAX_TOTAL_CHARS = int(os.environ.get("CHATTERBOX_MAX_TOTAL_CHARS", "6000"))
 MAX_SEGMENTS = int(os.environ.get("CHATTERBOX_MAX_SEGMENTS", "24"))
 MAX_CONCURRENCY = int(os.environ.get("CHATTERBOX_MAX_CONCURRENCY", "4"))
 RATE_LIMIT_PER_MIN = int(os.environ.get("CHATTERBOX_RATE_PER_MIN", "480"))
+MAX_VOICE_B64_CHARS = 28_000_000
+MAX_TRANSCRIBE_B64_CHARS = 42_000_000
+BIND_HOST = os.environ.get("CHATTERBOX_HOST", "127.0.0.1").strip() or "127.0.0.1"
+SSL_CERTFILE = os.environ.get("CHATTERBOX_SSL_CERTFILE", "").strip() or None
+SSL_KEYFILE = os.environ.get("CHATTERBOX_SSL_KEYFILE", "").strip() or None
 DO_WARMUP = os.environ.get("CHATTERBOX_WARMUP", "1") != "0"
 #: Default Opus bitrate. 32 kbps is transparent for speech and ~12x smaller than
 #: PCM16 WAV; raise for studio-quality renders where bytes don't matter.
@@ -553,15 +558,19 @@ class VoiceRegistry:
                     self.voices[vid] = Voice(vid, wav, f"Reference clip {wav.name}", src)
 
     def add(self, voice_id: str, audio: bytes, suffix: str = ".wav") -> Voice:
+        if suffix not in (".wav", ".mp3"):
+            raise ValueError("suffix must be .wav or .mp3")
         vid = re.sub(r"[^A-Za-z0-9_-]", "", voice_id)[:48]
-        if not vid:
-            raise ValueError("voice id must contain at least one alphanumeric character")
-        path = VOICE_DIR / f"{vid}{suffix}"
+        if not vid or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", vid):
+            raise ValueError("voice id must contain only letters, digits, underscores, or hyphens")
+        voice_root = VOICE_DIR.resolve()
+        path = (voice_root / f"{vid}{suffix}").resolve()
+        if not path.is_relative_to(voice_root):
+            raise ValueError("voice path escapes voice directory")
         path.write_bytes(audio)
         voice = Voice(vid, path, f"Reference clip {path.name}", "uploaded")
-        self.voices[vid] = voice
-        # A replaced clip must invalidate every model's cached conditionals for it.
         with self._lock:
+            self.voices[vid] = voice
             for key in [k for k in self._conds if k[1] == vid]:
                 self._conds.pop(key, None)
         return voice
@@ -720,6 +729,20 @@ class Engine:
         return np.asarray(wav.squeeze(0).detach().cpu().numpy(), dtype=np.float32).reshape(-1)
 
 
+_state_lock = threading.RLock()
+_device_locks_guard = threading.Lock()
+_device_locks: dict[str, threading.Lock] = {}
+
+
+def _get_device_lock(device: str) -> threading.Lock:
+    with _device_locks_guard:
+        lock = _device_locks.get(device)
+        if lock is None:
+            lock = threading.Lock()
+            _device_locks[device] = lock
+        return lock
+
+
 ENGINES: dict[str, Engine] = {}
 STATE: dict[str, object] = {"ready": False, "loading": True, "detail": "starting"}
 DEFAULTS: dict[str, object] = {
@@ -744,8 +767,9 @@ def build_engines() -> None:
     for index, model_id in enumerate(wanted):
         spec = MODEL_SPECS[model_id]
         engine = Engine(spec=spec, plan=plan_device(index))
-        ENGINES[model_id] = engine
-        STATE["detail"] = f"loading {model_id}"
+        with _state_lock:
+            ENGINES[model_id] = engine
+            STATE["detail"] = f"loading {model_id}"
         try:
             engine.load()
         except Exception as err:  # noqa: BLE001 — surface, never crash the server
@@ -753,20 +777,25 @@ def build_engines() -> None:
             log.exception("could not load %s", model_id)
 
     if DO_WARMUP:
-        for engine in ENGINES.values():
+        with _state_lock:
+            engines_snapshot = list(ENGINES.values())
+        for engine in engines_snapshot:
             if engine.ready:
-                STATE["detail"] = f"warming {engine.spec.id}"
+                with _state_lock:
+                    STATE["detail"] = f"warming {engine.spec.id}"
                 engine.warmup()
 
-    live = [k for k, e in ENGINES.items() if e.ready]
-    if live and DEFAULTS["model"] not in live:
-        DEFAULTS["model"] = live[0]
-    STATE.update(
-        loading=False,
-        ready=bool(live),
-        detail=("ready: " + ", ".join(live)) if live else "no model loaded successfully",
-    )
-    log.info("startup complete — %s", STATE["detail"])
+    with _state_lock:
+        live = [k for k, e in ENGINES.items() if e.ready]
+        if live and DEFAULTS["model"] not in live:
+            DEFAULTS["model"] = live[0]
+        STATE.update(
+            loading=False,
+            ready=bool(live),
+            detail=("ready: " + ", ".join(live)) if live else "no model loaded successfully",
+        )
+        detail_snapshot = STATE["detail"]
+    log.info("startup complete — %s", detail_snapshot)
     if live:
         log.info("VRAM: %s", vram_summary())
 
@@ -781,22 +810,27 @@ def build_engines() -> None:
 def load_model(model_id: str) -> Engine:
     """Load a model on demand (POST /models/{id}/load) without a restart."""
     spec = MODEL_SPECS[model_id]
-    engine = ENGINES.get(model_id)
-    if engine is None:
-        engine = Engine(spec=spec, plan=plan_device(len(ENGINES)))
-        ENGINES[model_id] = engine
-    if engine.ready:
-        return engine
-    engine.error = None
-    try:
-        engine.load()
-        if DO_WARMUP:
-            engine.warmup()
-    except Exception as err:  # noqa: BLE001
-        engine.error = f"{type(err).__name__}: {err}"
-        log.exception("on-demand load of %s failed", model_id)
-        raise
-    STATE.update(ready=True, detail="ready: " + ", ".join(k for k, e in ENGINES.items() if e.ready))
+    with _state_lock:
+        engine = ENGINES.get(model_id)
+        if engine is None:
+            engine = Engine(spec=spec, plan=plan_device(len(ENGINES)))
+            ENGINES[model_id] = engine
+        if engine.ready:
+            return engine
+        engine.error = None
+    with engine.lock:
+        if engine.ready:
+            return engine
+        try:
+            engine.load()
+            if DO_WARMUP:
+                engine.warmup()
+        except Exception as err:  # noqa: BLE001
+            engine.error = f"{type(err).__name__}: {err}"
+            log.exception("on-demand load of %s failed", model_id)
+            raise
+    with _state_lock:
+        STATE.update(ready=True, detail="ready: " + ", ".join(k for k, e in ENGINES.items() if e.ready))
     return engine
 
 
@@ -1135,27 +1169,34 @@ def do_load_model(model_id: str) -> dict[str, object]:
     try:
         engine = load_model(model_id)
     except Exception as err:  # noqa: BLE001
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(err)) from err
+        log.exception("failed to load model %s", model_id)
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "failed to load model") from err
     return {"ok": True, "model": model_id, "load_ms": engine.load_ms, "models": models_payload()}
 
 
 @app.post("/models/{model_id}/unload", dependencies=[Depends(require_token)])
 def do_unload_model(model_id: str) -> dict[str, object]:
-    engine = ENGINES.get(model_id)
-    if engine is None or not engine.ready:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"{model_id!r} is not loaded")
-    engine.unload()
-    live = [k for k, e in ENGINES.items() if e.ready]
-    if live and DEFAULTS["model"] == model_id:
-        DEFAULTS["model"] = live[0]
-    STATE.update(ready=bool(live),
-                 detail=("ready: " + ", ".join(live)) if live else "no model loaded")
+    with _state_lock:
+        engine = ENGINES.get(model_id)
+        if engine is None or not engine.ready:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"{model_id!r} is not loaded")
+        with engine.lock:
+            engine.unload()
+        live = [k for k, e in ENGINES.items() if e.ready]
+        if live and DEFAULTS["model"] == model_id:
+            DEFAULTS["model"] = live[0]
+        STATE.update(
+            ready=bool(live),
+            detail=("ready: " + ", ".join(live)) if live else "no model loaded",
+        )
     return {"ok": True, "models": models_payload()}
 
 
 @app.get("/config", dependencies=[Depends(require_token)])
 def get_config() -> dict[str, object]:
-    return {"defaults": DEFAULTS, "models": models_payload(), "voices": VOICES.describe()}
+    with _state_lock:
+        defaults_copy = dict(DEFAULTS)
+    return {"defaults": defaults_copy, "models": models_payload(), "voices": VOICES.describe()}
 
 
 @app.post("/config", dependencies=[Depends(require_token)])
@@ -1171,38 +1212,45 @@ def set_config(req: ConfigRequest) -> dict[str, object]:
     if req.model is not None:
         if req.model not in MODEL_SPECS:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, f"unknown model {req.model!r}")
-        engine = ENGINES.get(req.model)
+        with _state_lock:
+            engine = ENGINES.get(req.model)
         if engine is None or not engine.ready:
             load_model(req.model)  # switching implies loading
-        DEFAULTS["model"] = req.model
-    if req.voice is not None:
-        if req.voice not in VOICES.voices:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"unknown voice {req.voice!r}")
-        DEFAULTS["voice"] = req.voice
-    if req.language is not None:
-        code = req.language.strip().lower()
-        if code not in LANGUAGES:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"unknown language {req.language!r}")
-        DEFAULTS["language"] = code
-    for key in ("exaggeration", "cfg_weight", "temperature", "gap_ms"):
-        value = getattr(req, key)
-        if value is not None:
-            DEFAULTS[key] = value
-    if req.fmt is not None:
-        DEFAULTS["format"] = req.fmt
-    log.info("defaults updated: %s", DEFAULTS)
-    return {"ok": True, "defaults": DEFAULTS}
+    with _state_lock:
+        if req.model is not None:
+            DEFAULTS["model"] = req.model
+        if req.voice is not None:
+            if req.voice not in VOICES.voices:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, f"unknown voice {req.voice!r}")
+            DEFAULTS["voice"] = req.voice
+        if req.language is not None:
+            code = req.language.strip().lower()
+            if code not in LANGUAGES:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, f"unknown language {req.language!r}")
+            DEFAULTS["language"] = code
+        for key in ("exaggeration", "cfg_weight", "temperature", "gap_ms"):
+            value = getattr(req, key)
+            if value is not None:
+                DEFAULTS[key] = value
+        if req.fmt is not None:
+            DEFAULTS["format"] = req.fmt
+        defaults_copy = dict(DEFAULTS)
+    log.info("defaults updated: %s", defaults_copy)
+    return {"ok": True, "defaults": defaults_copy}
 
 
 @app.get("/voices", dependencies=[Depends(require_token)])
 def list_voices() -> dict[str, object]:
     VOICES.rescan()
-    return {"voices": VOICES.describe(), "default": DEFAULTS["voice"],
-            "languages": LANGUAGES}
+    with _state_lock:
+        default_voice = DEFAULTS["voice"]
+    return {"voices": VOICES.describe(), "default": default_voice, "languages": LANGUAGES}
 
 
 @app.post("/voices", dependencies=[Depends(require_token)])
 def add_voice(req: VoiceUpload) -> dict[str, object]:
+    if len(req.audio_base64) > MAX_VOICE_B64_CHARS:
+        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "reference clip payload too large")
     try:
         audio = base64.b64decode(req.audio_base64, validate=True)
     except Exception as err:  # noqa: BLE001
@@ -1220,8 +1268,9 @@ def add_voice(req: VoiceUpload) -> dict[str, object]:
 def delete_voice(voice_id: str) -> dict[str, object]:
     if not VOICES.remove(voice_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"no removable voice {voice_id!r}")
-    if DEFAULTS["voice"] == voice_id:
-        DEFAULTS["voice"] = "default"
+    with _state_lock:
+        if DEFAULTS["voice"] == voice_id:
+            DEFAULTS["voice"] = "default"
     return {"ok": True, "voices": VOICES.describe()}
 
 
@@ -1278,19 +1327,21 @@ def synth(req: SynthRequest) -> Response:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "server busy")
 
     started = time.perf_counter()
+    device_lock = _get_device_lock(engine.plan.device)
     try:
-        if req.seed is not None:
-            torch.manual_seed(req.seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(req.seed)
-        pieces = [engine.generate(seg, language=language, voice_id=voice_id) for seg in segments]
+        with device_lock:
+            if req.seed is not None:
+                torch.manual_seed(req.seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(req.seed)
+            pieces = [engine.generate(seg, language=language, voice_id=voice_id) for seg in segments]
     except torch.cuda.OutOfMemoryError as err:  # type: ignore[attr-defined]
         torch.cuda.empty_cache()
-        raise HTTPException(status.HTTP_507_INSUFFICIENT_STORAGE, f"CUDA OOM: {err}") from err
+        log.exception("CUDA OOM during synthesis")
+        raise HTTPException(status.HTTP_507_INSUFFICIENT_STORAGE, "CUDA out of memory") from err
     except Exception as err:  # noqa: BLE001
         log.exception("synthesis failed")
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR,
-                            f"{type(err).__name__}: {err}") from err
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "synthesis failed") from err
     finally:
         _slots.release()
 
@@ -1320,9 +1371,6 @@ def synth(req: SynthRequest) -> Response:
         "X-Bytes": str(len(payload)),
         "X-Stripped-Tags": ",".join(stripped),
         "Cache-Control": "no-store",
-        # Reusing one connection across a reply's sentences avoids paying a TLS
-        # handshake per clip, which is pure dead time in a live voice turn.
-        "Connection": "keep-alive",
     }
 
     log.info("%s/%s %s %dseg %dch → %dms audio in %dms synth + %dms enc "
@@ -1398,6 +1446,8 @@ def transcribe(req: TranscribeRequest) -> dict[str, object]:
         detail = STT.error if (STT and STT.error) else str(STT_STATE.get("detail", "STT not loaded"))
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"STT unavailable — {detail}")
 
+    if len(req.audio_base64) > MAX_TRANSCRIBE_B64_CHARS:
+        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "audio payload too large")
     try:
         audio = base64.b64decode(req.audio_base64, validate=True)
     except Exception as err:  # noqa: BLE001
@@ -1419,7 +1469,7 @@ def transcribe(req: TranscribeRequest) -> dict[str, object]:
         result = STT.transcribe(io.BytesIO(audio), language=language, want_segments=req.segments)
     except Exception as err:  # noqa: BLE001
         log.exception("transcription failed")
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, f"{type(err).__name__}: {err}") from err
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "transcription failed") from err
     finally:
         _slots.release()
 
@@ -1434,7 +1484,7 @@ def transcribe(req: TranscribeRequest) -> dict[str, object]:
 # ─────────────────────────────────────────────────────────────────────────────
 # Launcher
 # ─────────────────────────────────────────────────────────────────────────────
-def serve(port: int = 8000, load_in_background: bool = True) -> threading.Thread:
+def serve(port: int = 8000, load_in_background: bool = True, host: str = BIND_HOST) -> threading.Thread:
     """
     Start uvicorn on a daemon thread and begin loading models.
 
@@ -1452,8 +1502,10 @@ def serve(port: int = 8000, load_in_background: bool = True) -> threading.Thread
         build_engines()
 
     config = uvicorn.Config(
-        app, host="0.0.0.0", port=port, log_level="warning", access_log=False,
+        app, host=host, port=port, log_level="warning", access_log=False,
         timeout_keep_alive=75,  # hold connections open across a reply's sentences
+        ssl_certfile=SSL_CERTFILE,
+        ssl_keyfile=SSL_KEYFILE,
     )
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, name="uvicorn", daemon=True)
@@ -1462,6 +1514,7 @@ def serve(port: int = 8000, load_in_background: bool = True) -> threading.Thread
 
 
 if __name__ == "__main__":
-    log.info("bearer token: %s", AUTH_TOKEN)
+    token_source = "CHATTERBOX_TOKEN env" if os.environ.get("CHATTERBOX_TOKEN", "").strip() else "ephemeral random"
+    log.info("bearer auth active (%s, fingerprint=%s...)", token_source, AUTH_TOKEN[:4])
     serve(port=int(os.environ.get("PORT", "8000")), load_in_background=False)
     threading.Event().wait()

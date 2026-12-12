@@ -46,7 +46,7 @@ function tokens(n: number): string {
 
 type SubagentContextBarState = Pick<
   ContextState,
-  'contextTokens' | 'contextWindow' | 'usableContext' | 'compactionThreshold' | 'model'
+  'contextTokens' | 'contextWindow' | 'usableContext' | 'compactionThreshold' | 'model' | 'compactions'
 >
 
 /** The member's live context fill, from the same ledger the parent meter uses. */
@@ -63,13 +63,14 @@ function SessionContextBar({ sessionId }: { sessionId: string }) {
       .catch(() => undefined)
     const unsub = codexa.onAgentEvent((e) => {
       if (e.type === 'context_state' && e.sessionId === sessionId) {
-        setState({
+        setState((prev) => ({
           contextTokens: e.contextTokens,
           contextWindow: e.contextWindow,
           usableContext: e.usableContext,
           compactionThreshold: e.compactionThreshold,
-          model: e.model
-        })
+          model: e.model,
+          compactions: prev?.compactions ?? 0
+        }))
       }
     })
     return () => {

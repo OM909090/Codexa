@@ -94,7 +94,10 @@ describe('preservation 3.1 — verified gates stay green with identical scope', 
     expect(pkg.scripts.build).toContain('electron-vite build')
     expect(src('../../vitest.config.ts')).toContain('src/__tests__')
     expect(src('../../tsconfig.json')).toContain('"strict": true')
-    expect(src('../../eslint.config.js').length).toBeGreaterThan(0)
+    const eslintCfg = existsSync(fileURLToPath(new URL('../../eslint.config.mjs', import.meta.url)))
+      ? src('../../eslint.config.mjs')
+      : src('../../eslint.config.js')
+    expect(eslintCfg.length).toBeGreaterThan(0)
   })
 
   it('healthy baseline suites exist (the green floor F’ must keep green)', () => {

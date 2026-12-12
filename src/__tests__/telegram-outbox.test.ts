@@ -86,7 +86,7 @@ describe('Telegram durable outbox', () => {
   it('queues persist to the store and are restored on start() before any send', async () => {
     const store = new FakeStore()
     const bridge = makeBridge(store)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     // Simulate a chunk stranded by a mid-outage restart: sits in the store.
     store.outbox.set(String(CHAT_ID), ['stranded reply 1', 'stranded reply 2'])
@@ -100,7 +100,7 @@ describe('Telegram durable outbox', () => {
   it('a queued chunk is written through to the store with FIFO position', () => {
     const store = new FakeStore()
     const bridge = makeBridge(store)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     b.queueOutbound(CHAT_ID, 'hello')
     b.queueOutbound(CHAT_ID, 'world')
@@ -110,7 +110,7 @@ describe('Telegram durable outbox', () => {
   it('restoreOutbox does not clobber chunks already queued in this process', () => {
     const store = new FakeStore()
     const bridge = makeBridge(store)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     b.outbox.set(CHAT_ID, ['already queued this run'])
     store.outbox.set(String(CHAT_ID), ['stale from store'])
@@ -121,7 +121,7 @@ describe('Telegram durable outbox', () => {
   it('undeliverable chunks leave the store (empty rows can persist as deletion)', () => {
     const store = new FakeStore()
     const bridge = makeBridge(store)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     b.persistOutboxChat(CHAT_ID)
     expect(store.outbox.has(String(CHAT_ID))).toBe(false)
@@ -129,7 +129,7 @@ describe('Telegram durable outbox', () => {
 
   it('no store wired: restoreOutbox is a no-op and queueing stays in-memory', () => {
     const bridge = makeBridge(null)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     b.queueOutbound(CHAT_ID, 'in memory only')
     expect(b.outbox.get(CHAT_ID)).toEqual(['in memory only'])

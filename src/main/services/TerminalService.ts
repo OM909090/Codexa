@@ -1,16 +1,45 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { swallow } from '@shared/swallow'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { createLogger } from '@shared/logger'
 import { IPC } from '@shared/ipc'
 import type { IEventBus, ITerminalService } from '../contracts'
 
 const log = createLogger('services:terminal')
 
-function pickShell(): string {
-  return existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh'
+/** Pick a default interactive shell across Windows, macOS, and Linux. */
+export function pickShell(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
+  if (platform === 'win32') {
+    return env.COMSPEC?.trim() || 'powershell.exe'
+  }
+  const preferred = env.SHELL?.trim()
+  if (preferred && existsSync(preferred)) return preferred
+  if (platform === 'darwin' && existsSync('/bin/zsh')) return '/bin/zsh'
+  if (existsSync('/bin/bash')) return '/bin/bash'
+  return '/bin/sh'
+}
+
+/** Build fallback PTY/shell spawn command + args across Linux, macOS BSD `script`, and Windows. */
+export function buildFallbackTerminalCommand(
+  shell: string,
+  platform: NodeJS.Platform = process.platform,
+  hasScript: boolean = HAS_SCRIPT
+): { cmd: string; args: string[]; detached: boolean; label: string } {
+  if (platform === 'win32') {
+    return { cmd: shell, args: [], detached: false, label: 'piped-win32' }
+  }
+  if (hasScript) {
+    if (platform === 'darwin') {
+      // BSD `script` on macOS: `script -q /dev/null <command>` (no GNU -c flag).
+      return { cmd: 'script', args: ['-q', '/dev/null', shell], detached: true, label: 'pty(bsd-script)' }
+    }
+    // util-linux `script` on Linux: `script -qfc <shell> /dev/null`.
+    return { cmd: 'script', args: ['-qfc', shell, '/dev/null'], detached: true, label: 'pty(script)' }
+  }
+  return { cmd: shell, args: ['-i'], detached: true, label: 'piped' }
 }
 
 /** Upper bound on concurrent PTYs, so a renderer bug (or a loop that keeps
@@ -30,30 +59,32 @@ const IDLE_TIMEOUT_MS = 30 * 60_000 // 30 minutes
 const MAX_INPUT_RATE = 100
 const INPUT_RATE_WINDOW_MS = 1_000
 
-/** Resolve a requested cwd to an existing directory, falling back to $HOME so a
- *  bad/absent path never crashes the spawn. */
-function safeCwd(cwd: string | undefined): string {
-  const home = process.env.HOME ?? process.cwd()
+/** Resolve a requested cwd to an existing DIRECTORY, falling back to os.homedir()
+ *  so a file path or absent path never causes ENOTDIR/ENOENT spawn failures. */
+export function safeCwd(cwd: string | undefined): string {
+  const home = homedir() || process.cwd()
   if (!cwd || typeof cwd !== 'string') return home
   try {
-    return existsSync(cwd) ? cwd : home
-  } catch {
+    return statSync(cwd).isDirectory() ? cwd : home
+  } catch (err) {
+    log.debug('safeCwd fallback to home', { cwd, err: err instanceof Error ? err.message : String(err) })
     return home
   }
 }
 
-const HAS_SCRIPT = existsSync('/usr/bin/script')
+const HAS_SCRIPT = process.platform !== 'win32' && (existsSync('/usr/bin/script') || existsSync('/bin/script'))
 
 /**
  * Optional node-pty. When installed it gives a real, resizable PTY (proper
  * reflow for vim/htop/less). It's a native module that may be absent, so we
- * load it defensively and fall back to util-linux `script`.
+ * load it defensively and fall back to OS-appropriate `script` or piped shell.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let nodePty: any = null
 try {
   nodePty = createRequire(__filename)('node-pty')
-} catch {
+} catch (err) {
+  log.debug('node-pty optional module unavailable; using fallback PTY', err instanceof Error ? err.message : String(err))
   nodePty = null
 }
 
@@ -211,8 +242,10 @@ export class TerminalService implements ITerminalService {
         })
         pty.onData((data: string) => emit(data))
         pty.onExit(({ exitCode, signal }: { exitCode: number; signal?: number }) => {
-          this.procs.delete(id)
+          // Emit BEFORE deleting from `this.procs` so `ownerOf(id)` resolves the
+          // owning window and delivers the exit banner instead of dropping it.
           emit(`\r\n[process exited: ${exitCode ?? signal ?? 0}]\r\n`)
+          this.procs.delete(id)
         })
         const term: Term = {
           write: (d) => pty.write(d),
@@ -241,13 +274,16 @@ export class TerminalService implements ITerminalService {
       }
     }
 
-    // `detached` makes the shell a process-group leader so kill() can signal
-    // the WHOLE tree (grandchildren like a running build), not just the leader.
-    const proc = (
-      HAS_SCRIPT
-        ? spawn('script', ['-qfc', shell, '/dev/null'], { cwd: dir, env, detached: true })
-        : spawn(shell, ['-i'], { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true })
-    ) as ChildProcessWithoutNullStreams
+    // `detached` makes the POSIX shell a process-group leader so kill() can
+    // signal the WHOLE tree (grandchildren like a running build), not just the leader.
+    const fb = buildFallbackTerminalCommand(shell)
+    const proc = spawn(fb.cmd, fb.args, {
+      cwd: dir,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: fb.detached,
+      ...(process.platform === 'win32' ? { windowsHide: true } : {})
+    })
 
     proc.stdout.setEncoding('utf8')
     proc.stderr.setEncoding('utf8')
@@ -257,10 +293,12 @@ export class TerminalService implements ITerminalService {
     proc.on('error', (err) => {
       log.error('terminal process error', id, err)
       emit(`\r\n[terminal error: ${err.message}]\r\n`)
+      this.procs.delete(id)
     })
     proc.on('exit', (code, signal) => {
-      this.procs.delete(id)
+      // Emit BEFORE deleting so `ownerOf(id)` can route the exit banner.
       emit(`\r\n[process exited: ${code ?? signal ?? 0}]\r\n`)
+      this.procs.delete(id)
     })
 
     const term: Term = {

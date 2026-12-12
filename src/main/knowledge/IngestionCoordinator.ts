@@ -216,7 +216,8 @@ export class IngestionCoordinator implements IIngestionCoordinator {
   getAsset(assetId: string): Record<string, unknown> | undefined {
     try {
       return this.repo.asset(assetId)
-    } catch {
+    } catch (err) {
+      log.debug('getAsset failed:', err)
       return undefined
     }
   }
@@ -224,7 +225,8 @@ export class IngestionCoordinator implements IIngestionCoordinator {
   getAssetByMessageId(messageId: string): Record<string, unknown> | undefined {
     try {
       return this.repo.assetByMessageId(messageId)
-    } catch {
+    } catch (err) {
+      log.debug('getAssetByMessageId failed:', err)
       return undefined
     }
   }
@@ -239,7 +241,8 @@ export class IngestionCoordinator implements IIngestionCoordinator {
   getAssetByStorageRef(storageRef: string): Record<string, unknown> | undefined {
     try {
       return this.repo.assetByStorageRef(storageRef)
-    } catch {
+    } catch (err) {
+      log.debug('getAssetByStorageRef failed:', err)
       return undefined
     }
   }
@@ -247,7 +250,8 @@ export class IngestionCoordinator implements IIngestionCoordinator {
   listAssetsForScope(jid: string, limit = 25): Array<Record<string, unknown>> {
     try {
       return this.repo.listAssetsForScope(jid, limit)
-    } catch {
+    } catch (err) {
+      log.debug('listAssetsForScope failed:', err)
       return []
     }
   }

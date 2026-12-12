@@ -147,7 +147,7 @@ export interface AgentDirective {
  */
 export function parseAgentDirective(text: string, tag: string, nativeMention = false): AgentDirective {
   const body = (text ?? '').trim()
-  const cleanTag = (tag ?? '').trim().replace(/^@+/, '')
+  const cleanTag = (tag ?? '').trim().replace(/^@+/, '').slice(0, 64)
   if (!cleanTag) return { mentioned: nativeMention, hold: false, resume: false, cleaned: body }
   const core = escapeRegExp(cleanTag)
 

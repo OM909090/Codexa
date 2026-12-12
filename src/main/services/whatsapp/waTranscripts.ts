@@ -98,7 +98,7 @@ export class WaTranscriptWriter {
     if (existing) clearTimeout(existing)
     const t = setTimeout(() => {
       this.timers.delete(jid)
-      void this.write(jid)
+      this.write(jid).catch((err) => log.warn('debounced transcript write failed', jid, err))
     }, DEBOUNCE_MS)
     t.unref?.()
     this.timers.set(jid, t)

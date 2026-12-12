@@ -255,11 +255,11 @@ function longHistory(): ChatMessage[] {
   ]
 }
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
+ 
 function newOrchestrator(provider: unknown, memory: unknown, bus: unknown): Orchestrator {
   return new Orchestrator(provider as any, toolsStub as any, bus as any, undefined, memory as any)
 }
-/* eslint-enable @typescript-eslint/no-explicit-any */
+ 
 
 describe('Orchestrator per-step windowing on WhatsApp runs', () => {
   it('WhatsApp (non-privileged): step 1+ keeps the FULL history, verbatim', async () => {

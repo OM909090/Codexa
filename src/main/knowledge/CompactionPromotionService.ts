@@ -154,7 +154,7 @@ export class CompactionPromotionService {
     this.pending.delete(input.memKey)
     // Bound the idempotency map (one entry per live conversation).
     if (this.promoted.size > 256) {
-      const oldest = this.promoted.keys().next().value as string | undefined
+      const oldest = this.promoted.keys().next().value
       if (oldest) this.promoted.delete(oldest)
     }
     return { archived: true, archiveId, decisionsPromoted: decisions, preferencesPromoted: preferences, notesReset, pending: false }

@@ -77,14 +77,14 @@ function goodApi(): FakeApi {
 }
 
 function probe(bridge: TelegramBotService, api: FakeApi): Promise<{ status: ChannelHealth['status']; detail?: string; reachable: boolean }> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   return (bridge as any).verifyReceivable(api)
 }
 
 /** Prime the private runtime state healthTick reads (bot.api + runner), without
  *  starting the network runner. */
 function prime(bridge: TelegramBotService, api: FakeApi, runnerRunning = true): void {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   const b = bridge as any
   b.bot = { api }
   b.activeEnabled = true
@@ -92,7 +92,7 @@ function prime(bridge: TelegramBotService, api: FakeApi, runnerRunning = true): 
 }
 
 function tick(bridge: TelegramBotService): Promise<void> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   return (bridge as any).healthTick()
 }
 
@@ -211,12 +211,12 @@ describe('TelegramBridge.healthTick (liveness monitor)', () => {
     expect(appErrors.filter((e) => e.code === 'telegram.unreachable')).toHaveLength(1)
 
     // Recover.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     ;(bridge as any).bot = { api: goodApi() }
     await tick(bridge)
 
     // New outage.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     ;(bridge as any).bot = { api: down }
     await tick(bridge); await tick(bridge); await tick(bridge)
     expect(appErrors.filter((e) => e.code === 'telegram.unreachable')).toHaveLength(2)
@@ -226,13 +226,13 @@ describe('TelegramBridge.healthTick (liveness monitor)', () => {
     const { bridge } = makeBridge()
     const api = goodApi()
     prime(bridge, api, true)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     ;(bridge as any).restartTimer = setTimeout(() => {}, 100_000)
 
     await tick(bridge)
 
     expect(api.getMe).not.toHaveBeenCalled()
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     clearTimeout((bridge as any).restartTimer)
   })
 

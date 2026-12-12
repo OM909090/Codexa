@@ -265,8 +265,8 @@ export class CallRepository {
         } catch (err) {
           try {
             raw.exec('ROLLBACK')
-          } catch {
-            /* ignore rollback failure */
+          } catch (rollbackErr) {
+            void rollbackErr /* ignore rollback failure */
           }
           throw err
         }

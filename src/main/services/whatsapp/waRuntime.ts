@@ -1,12 +1,14 @@
 import { spawn, execFile, type ChildProcess } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:net'
 import { existsSync } from 'node:fs'
 import { mkdir, cp, readFile, writeFile, rm } from 'node:fs/promises'
-import { join, sep } from 'node:path'
+import { delimiter, join, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { createInterface } from 'node:readline'
 import { createLogger, logEvent } from '@shared/logger'
 import { dataSubdir, augmentedPath } from '../../core/paths'
+import { scrubSecretEnv } from '../../security/EnvScrubber'
 import { normalizeJid } from '../waJid'
 
 const log = createLogger('whatsapp:runtime')
@@ -15,7 +17,7 @@ const log = createLogger('whatsapp:runtime')
  * Bumped whenever the vendored Go/Python source changes so the runtime re-copies
  * the sources into the writable data dir and rebuilds the Go bridge binary.
  */
-const RUNTIME_VERSION = '2026.11-whatsmeow-current-8-heartbeat-connection-events'
+const RUNTIME_VERSION = '2026.12-whatsmeow-current-9-auth-hardened'
 
 /** The stdout sentinel the patched Go bridge prefixes every structured event with. */
 const EVENT_PREFIX = '@@WA_EVT@@ '
@@ -148,10 +150,15 @@ function findFreePort(): Promise<number> {
 function whichCmd(cmd: string): Promise<string | null> {
   return new Promise((resolve) => {
     const finder = process.platform === 'win32' ? 'where' : 'which'
-    execFile(finder, [cmd], { timeout: 5_000, env: { ...process.env, PATH: goAugmentedPath() } }, (err, stdout) => {
-      const first = String(stdout || '').trim().split(/\r?\n/)[0]?.trim()
-      resolve(!err && first ? first : null)
-    })
+    execFile(
+      finder,
+      [cmd],
+      { timeout: 5_000, env: { ...scrubSecretEnv(process.env), PATH: goAugmentedPath() } },
+      (err, stdout) => {
+        const first = String(stdout || '').trim().split(/\r?\n/)[0]?.trim()
+        resolve(!err && first ? first : null)
+      }
+    )
   })
 }
 
@@ -280,9 +287,13 @@ export class WhatsAppMcpRuntime {
   private lastHandlerBusyMs = 0
   private watchdogTimer: ReturnType<typeof setInterval> | null = null
   private readonly root = dataSubdir('whatsapp-mcp')
+  private readonly bridgeToken = randomBytes(32).toString('hex')
 
   constructor(private readonly onEvent: (e: WaRuntimeEvent) => void) {}
 
+  get authToken(): string {
+    return this.bridgeToken
+  }
   get serverDir(): string {
     return join(this.root, 'whatsapp-mcp-server')
   }
@@ -336,7 +347,8 @@ export class WhatsAppMcpRuntime {
         try {
           const prev = (await readFile(marker, 'utf8')).trim()
           fresh = prev === RUNTIME_VERSION && existsSync(this.binPath)
-        } catch {
+        } catch (err) {
+          log.debug('whatsapp runtime version marker not readable, rebuilding:', err)
           fresh = false
         }
         if (!fresh) {
@@ -383,7 +395,7 @@ export class WhatsAppMcpRuntime {
       execFile(
         goBin,
         ['build', '-o', this.binPath, '.'],
-        { cwd: this.bridgeDir, timeout: 8 * 60_000, env: { ...process.env, PATH: goAugmentedPath() } },
+        { cwd: this.bridgeDir, timeout: 8 * 60_000, env: { ...scrubSecretEnv(process.env), PATH: goAugmentedPath() } },
         (err, _stdout, stderr) => {
           if (err) {
             log.error('go build failed', stderr || err.message)
@@ -451,8 +463,8 @@ export class WhatsAppMcpRuntime {
     this.disconnectedSince = 0
     try {
       proc.kill('SIGKILL')
-    } catch {
-      /* the exit handler schedules the restart */
+    } catch (err) {
+      log.debug('watchdog SIGKILL failed (process may have already exited):', err)
     }
     return reason
   }
@@ -475,9 +487,20 @@ export class WhatsAppMcpRuntime {
     this.disconnectedSince = 0
     this.lastHandlerBusyMs = 0
     this.ensureWatchdog()
+    const allowedMediaDirs = [
+      join(this.bridgeDir, 'store'),
+      dataSubdir('whatsapp'),
+      join(homedir(), '.codexa', 'workspaces', 'whatsapp')
+    ].join(delimiter)
     const proc = spawn(this.binPath, [], {
       cwd: this.bridgeDir,
-      env: { ...process.env, WA_REST_PORT: String(this.port) },
+      env: {
+        ...scrubSecretEnv(process.env),
+        WA_REST_PORT: String(this.port),
+        WA_BRIDGE_TOKEN: this.bridgeToken,
+        WA_STORE_DIR: join(this.bridgeDir, 'store'),
+        WA_ALLOWED_MEDIA_DIRS: allowedMediaDirs
+      },
       stdio: ['ignore', 'pipe', 'pipe']
     })
     this.proc = proc
@@ -506,12 +529,18 @@ export class WhatsAppMcpRuntime {
   private onStdoutLine(line: string): void {
     if (!line.startsWith(EVENT_PREFIX)) return
     const json = line.slice(EVENT_PREFIX.length)
-    let obj: Record<string, unknown>
+    let raw: unknown
     try {
-      obj = JSON.parse(json) as Record<string, unknown>
-    } catch {
+      raw = JSON.parse(json)
+    } catch (err) {
+      log.warn('malformed JSON event from whatsapp bridge stdout:', err)
       return
     }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      log.warn('unexpected non-object event from whatsapp bridge stdout')
+      return
+    }
+    const obj = raw as Record<string, unknown>
     const type = typeof obj.type === 'string' ? obj.type : ''
     switch (type) {
       case 'qr':
@@ -640,8 +669,8 @@ export class WhatsAppMcpRuntime {
     if (proc) {
       try {
         proc.kill('SIGTERM')
-      } catch {
-        /* best-effort */
+      } catch (err) {
+        log.debug('whatsapp bridge SIGTERM failed:', err)
       }
     }
   }
@@ -664,7 +693,10 @@ export class WhatsAppMcpRuntime {
     try {
       const res = await fetch(`${this.apiBaseUrl}/send`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${this.bridgeToken}`
+        },
         body: JSON.stringify({
           recipient: opts.recipient,
           message: opts.message ?? '',
@@ -680,7 +712,7 @@ export class WhatsAppMcpRuntime {
         // before the upload, so they get more headroom than a text send.
         signal: AbortSignal.timeout(opts.mediaPath ? 110_000 : 45_000)
       })
-      const data = (await res.json().catch(() => ({}))) as { success?: boolean; id?: string; message?: string }
+      const data = await parseBridgeJson<{ success?: boolean; id?: string; message?: string }>(res, 'send')
       return {
         ok: Boolean(data?.success),
         id: typeof data?.id === 'string' && data.id ? data.id : undefined,
@@ -697,11 +729,14 @@ export class WhatsAppMcpRuntime {
     try {
       const res = await fetch(`${this.apiBaseUrl}/${path}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${this.bridgeToken}`
+        },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs)
       })
-      const data = (await res.json().catch(() => ({}))) as { success?: boolean; id?: string; message?: string }
+      const data = await parseBridgeJson<{ success?: boolean; id?: string; message?: string }>(res, path)
       return {
         ok: Boolean(data?.success),
         id: typeof data?.id === 'string' && data.id ? data.id : undefined,
@@ -889,7 +924,8 @@ export class WhatsAppMcpRuntime {
     if (pending) {
       try {
         return await pending
-      } catch {
+      } catch (err) {
+        log.debug('shared inflight media download rejected:', err)
         return null
       }
     }
@@ -907,30 +943,28 @@ export class WhatsAppMcpRuntime {
   private static readonly DOWNLOAD_RETRY_DELAYS_MS = [1_000, 3_000]
 
   private async downloadOnce(messageId: string, chatJid: string): Promise<string | null | undefined> {
-    try {
-      const res = await fetch(`${this.apiBaseUrl}/download`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ message_id: messageId, chat_jid: chatJid }),
-        signal: AbortSignal.timeout(60_000)
-      })
-      const data = (await res.json().catch(() => ({}))) as { success?: boolean; path?: string; message?: string }
-      if (data?.success && typeof data.path === 'string') return data.path
-      // Bridge said no. Definitive ONLY when the decline matches a stale-media
-      // signature; otherwise it is a transient failure (short TTL, retryable).
-      const msg = data?.message ?? (res.ok ? 'unknown' : `HTTP ${res.status}`)
-      const definitive = isStaleMediaDecline(msg)
-      this.markMediaFailed(chatJid, messageId, msg, !definitive)
-      if (definitive) {
-        log.debug('media download declined by bridge (stale/expired)', { chatJid, messageId, message: msg })
-      } else {
-        log.warn('media download declined by bridge (transient — retryable)', { chatJid, messageId, message: msg })
-      }
-      return undefined
-    } catch (err) {
-      // Transport failure (fetch failed / timeout / abort): retryable.
-      throw err
+    const res = await fetch(`${this.apiBaseUrl}/download`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${this.bridgeToken}`
+      },
+      body: JSON.stringify({ message_id: messageId, chat_jid: chatJid }),
+      signal: AbortSignal.timeout(60_000)
+    })
+    const data = await parseBridgeJson<{ success?: boolean; path?: string; message?: string }>(res, 'download')
+    if (data?.success && typeof data.path === 'string') return data.path
+    // Bridge said no. Definitive ONLY when the decline matches a stale-media
+    // signature; otherwise it is a transient failure (short TTL, retryable).
+    const msg = data?.message ?? (res.ok ? 'unknown' : `HTTP ${res.status}`)
+    const definitive = isStaleMediaDecline(msg)
+    this.markMediaFailed(chatJid, messageId, msg, !definitive)
+    if (definitive) {
+      log.debug('media download declined by bridge (stale/expired)', { chatJid, messageId, message: msg })
+    } else {
+      log.warn('media download declined by bridge (transient — retryable)', { chatJid, messageId, message: msg })
     }
+    return undefined
   }
 
   private async downloadWithRetry(messageId: string, chatJid: string): Promise<string | null> {
@@ -962,15 +996,16 @@ export class WhatsAppMcpRuntime {
     if (!this.isRunning()) return null
     try {
       const res = await fetch(`${this.apiBaseUrl}/group?jid=${encodeURIComponent(jid)}`, {
+        headers: { authorization: `Bearer ${this.bridgeToken}` },
         signal: AbortSignal.timeout(15_000)
       })
-      const data = (await res.json().catch(() => ({}))) as {
+      const data = await parseBridgeJson<{
         success?: boolean
         jid?: string
         subject?: string
         count?: number
         participants?: Array<{ jid?: string; user?: string; name?: string; is_admin?: boolean }>
-      }
+      }>(res, 'group')
       if (!data?.success) return null
       return {
         jid: String(data.jid ?? jid),
@@ -987,5 +1022,19 @@ export class WhatsAppMcpRuntime {
       log.warn('group info fetch failed', err)
       return null
     }
+  }
+}
+
+async function parseBridgeJson<T extends Record<string, unknown>>(res: Response, endpoint: string): Promise<T> {
+  try {
+    const parsed: unknown = await res.json()
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as T
+    }
+    log.warn(`whatsapp bridge /${endpoint} returned non-object JSON payload`)
+    return {} as T
+  } catch (err) {
+    log.debug(`whatsapp bridge /${endpoint} JSON parse failed (HTTP ${res.status}):`, err)
+    return {} as T
   }
 }

@@ -242,14 +242,28 @@ function parseEventTime(t: RawEvent['start'] | RawEvent['end']): number | null {
   return Number.isFinite(ms) ? ms : null
 }
 
+/** Validate an external calendar/meeting link — only https: URLs are allowed. */
+export function sanitizeCalendarLink(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'https:' ? parsed.toString() : undefined
+  } catch (err) {
+    void err
+    return undefined
+  }
+}
+
 /** Refresh the short-lived access_token and list today's events. Never throws;
  *  returns null when credentials/token refresh fail, or `synced: false` if the
  *  Calendar API request fails so callers never report a false sync. */
 export async function fetchTodayEvents(opts?: FetchTodayEventsOptions): Promise<TodaySnapshot | null> {
   const now = new Date()
-  const weekday = now.toLocaleDateString('en-US', { weekday: 'long' })
-  const monthDay = now.toLocaleDateString('en-US', { month: 'long', day: 'numeric' })
-  const nowTime = now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+  const weekday = now.toLocaleDateString(undefined, { weekday: 'long' })
+  const monthDay = now.toLocaleDateString(undefined, { month: 'long', day: 'numeric' })
+  const nowTime = now.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
   const dateKey = toLocalDateKey(now)
   const timeoutMs = opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : CALENDAR_FETCH_TIMEOUT_MS
 
@@ -303,7 +317,7 @@ export async function fetchTodayEvents(opts?: FetchTodayEventsOptions): Promise<
           start: start ?? 0,
           end: end ?? 0,
           summary: e.summary?.trim() || 'Untitled',
-          link: e.hangoutLink ?? e.htmlLink
+          link: sanitizeCalendarLink(e.hangoutLink) ?? sanitizeCalendarLink(e.htmlLink)
         }
       })
       .filter((e) => e.summary && Number.isFinite(e.start))
@@ -319,12 +333,14 @@ export async function fetchTodayEvents(opts?: FetchTodayEventsOptions): Promise<
 /** Format an event start time like "9:30 AM" — kept here so callers don't reinvent it. */
 export function formatEventTime(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return ''
-  return new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+  return new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
 }
 
-/** Is an event currently in progress (started, not yet ended)? */
+/** Is an event currently in progress (started, not yet ended)? Missing end times default to 1 hour. */
 export function isEventOngoing(e: CalendarEvent, nowMs = Date.now()): boolean {
-  return e.start <= nowMs && (e.end === 0 || e.end > nowMs)
+  if (!Number.isFinite(e.start) || e.start <= 0) return false
+  const effectiveEnd = e.end > e.start ? e.end : e.start + 60 * 60_000
+  return e.start <= nowMs && effectiveEnd > nowMs
 }
 
 /** Is an event coming up in the next N minutes? */

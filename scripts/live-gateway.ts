@@ -8,7 +8,7 @@
  *   npx tsx scripts/live-gateway.ts [--port 8788]
  */
 import { DatabaseSync } from 'node:sqlite'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
@@ -26,7 +26,9 @@ import { createLogger } from '../src/shared/logger'
 const log = createLogger('live-gateway')
 
 const port = Number(process.argv.find((a) => a.startsWith('--port='))?.slice(7) ?? 8788)
+const host = process.argv.includes('--lan') ? '0.0.0.0' : (process.env.HOST?.trim() || '127.0.0.1')
 const dir = mkdtempSync(join(tmpdir(), 'codexa-live-gw-'))
+chmodSync(dir, 0o700)
 
 const raw = new DatabaseSync(join(dir, 'calls.db'))
 for (const table of ['call_devices', 'calls', 'call_events', 'call_transcripts']) {
@@ -81,7 +83,7 @@ const gateway = new CallGatewayServer({
   repo,
   directory: createAgentDirectory(),
   bus: { emit: () => {} },
-  host: '0.0.0.0',
+  host,
   port,
   // Sessions are read live from the owner's REAL desktop database, so the
   // phone lists conversations that actually exist rather than a fixture. The
@@ -127,7 +129,7 @@ deliveryTarget.gw = gateway
 // nobody to press that button, and a 60-second code routinely expires between
 // two tool calls. Codes stay single-use and still expire server-side — this
 // only removes the race, it does not weaken the check.
-const CODE_FILE = '/tmp/codexa-pair-code.txt'
+const CODE_FILE = process.env.CODEXA_PAIR_CODE_FILE?.trim() || join(dir, 'pair-code.txt')
 /** The owner's real desktop DB — sessions are read from it, read-only. */
 const SESSIONS_DB = join(
   process.env.CODEXA_DATA_DIR ?? join(process.env.HOME ?? '.', '.config/codexa'),
@@ -135,15 +137,15 @@ const SESSIONS_DB = join(
 )
 const mint = (): void => {
   const { code } = gateway.createPairingCode('emulator')
-  writeFileSync(CODE_FILE, code)
-  console.log(`[live-gateway] PAIRING CODE: ${code}`)
+  writeFileSync(CODE_FILE, code, { mode: 0o600 })
+  console.log(`[live-gateway] PAIRING CODE: ${code} (written to ${CODE_FILE})`)
 }
 mint()
 setInterval(mint, 20_000).unref()
 
 async function main(): Promise<void> {
   const started = await gateway.start()
-  console.log(`[live-gateway] listening on 0.0.0.0:${started.port}`)
+  console.log(`[live-gateway] listening on ${host}:${started.port}`)
   for (const url of gateway.address().urls) {
     console.log(`[live-gateway] phone should dial: ${url}`)
   }

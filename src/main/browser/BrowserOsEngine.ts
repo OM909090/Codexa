@@ -1,13 +1,14 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { chromium, type Browser, type Page, type CDPSession } from 'playwright-core'
 import { createLogger } from '@shared/logger'
 import { swallow } from '@shared/swallow'
 import { BROWSER_WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 import { BrowserSettings } from '@shared/settings'
+import { dataSubdir } from '../core/paths'
 import { scrubSecretEnv } from '../security/EnvScrubber'
+import { cancelResponseBody, isLoopbackHostname } from '../security/SafeFetch'
 import type { IEventBus, IConfigService, IMcpService } from '../contracts'
 import { cdpUrlCandidates, readBrowserOsPorts } from './browserOsPorts'
 
@@ -39,14 +40,18 @@ export const BROWSEROS_MCP_ID = 'browseros'
 
 /** Managed install paths (the AppImage is pre-extracted: some Linux boxes ship
  *  FUSE3 only, and AppImages need FUSE2 to self-mount). */
-const managedHome = (): string => join(homedir(), '.config', 'codexa', 'browseros')
+const managedHome = (): string => dataSubdir('browseros')
 const managedAppRun = (): string => join(managedHome(), 'squashfs-root', 'AppRun')
 const managedProfile = (): string => join(managedHome(), 'profile')
 
-/** `http://127.0.0.1:9200/mcp` → `http://127.0.0.1:9200/system/health`. */
-function healthUrlFrom(mcpUrl: string): string {
+/** `http://127.0.0.1:9200/mcp` → `http://127.0.0.1:9200/system/health` (loopback-only). */
+function healthUrlFrom(mcpUrl: string): string | null {
   try {
     const u = new URL(mcpUrl)
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !isLoopbackHostname(u.hostname)) {
+      log.warn('refusing non-loopback BrowserOS MCP health URL', { host: u.hostname })
+      return null
+    }
     u.pathname = '/system/health'
     u.search = ''
     return u.toString()
@@ -101,13 +106,14 @@ export class BrowserOsEngine {
   /** Active agents registered as using the browser (reference counted). */
   private readonly activeUsers = new Map<string, { id: string; name: string; serial: number; startedAt: number }>()
   private userSerialCounter = 0
+  private unsubAgentEvent: (() => void) | null = null
 
   constructor(
     private readonly bus: IEventBus,
     private readonly config: IConfigService,
     private readonly mcp: IMcpService
   ) {
-    this.bus.on('agent:event', (ev: unknown) => {
+    this.unsubAgentEvent = this.bus.on('agent:event', (ev: unknown) => {
       const e = ev as { type?: string; taskId?: string }
       if (e?.type === 'done' && typeof e?.taskId === 'string') {
         this.unregisterUser(e.taskId)
@@ -158,8 +164,10 @@ export class BrowserOsEngine {
   /** Whether BrowserOS's MCP server already answers (someone else started it). */
   private async healthy(): Promise<boolean> {
     const url = healthUrlFrom(this.config.get().browser.browserOsMcpUrl)
+    if (!url) return false
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(2_500) })
+      const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(2_500) })
+      await cancelResponseBody(res, 'browseros.health')
       return res.ok
     } catch (err) {
       // Expected while BrowserOS is still cold-starting (or simply not running).
@@ -442,7 +450,10 @@ export class BrowserOsEngine {
     if (!browser) return
     await this.retarget()
     if (!this.retargetTimer) {
-      this.retargetTimer = setInterval(() => void this.retarget(), RETARGET_INTERVAL_MS)
+      this.retargetTimer = setInterval(() => {
+        this.retarget().catch((err) => swallow(err, 'browseros.retarget_failed'))
+      }, RETARGET_INTERVAL_MS)
+      this.retargetTimer.unref?.()
     }
   }
 
@@ -596,6 +607,8 @@ export class BrowserOsEngine {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.unsubAgentEvent?.()
+    this.unsubAgentEvent = null
     await this.shutdown().catch((err) => swallow(err, 'browseros.dispose_failed'))
   }
 }

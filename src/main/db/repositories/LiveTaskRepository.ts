@@ -167,7 +167,7 @@ export class LiveTaskRepository implements LiveTaskPersistence {
         corruptRow('live_task_events.payload', new Error(`seq ${r.seq}`), null)
         continue
       }
-      out.push({ ...body, seq: r.seq, taskId: r.task_id, conversationKey: r.conversation_key, at: r.at } as LiveTaskEvent)
+      out.push({ ...body, seq: r.seq, taskId: r.task_id, conversationKey: r.conversation_key, at: r.at })
     }
     return out
   }

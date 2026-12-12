@@ -56,7 +56,7 @@ export class LongTermProfileService implements IProfileService {
       return
     }
     // Auto-capture the owner's frequently-run commands off the ReAct loop.
-    this.unsub = bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
+    this.unsub = bus.on('agent:event', (ev) => this.onAgentEvent(ev))
   }
 
   dispose(): void {

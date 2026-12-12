@@ -55,7 +55,8 @@ export function listPiperVoices(): VoiceOption[] {
     )
     const installed = PIPER_VOICES.filter((v) => present.has(v.id))
     return installed.length > 0 ? installed : PIPER_VOICES
-  } catch {
+  } catch (err) {
+    void err
     return PIPER_VOICES
   }
 }

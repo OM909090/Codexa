@@ -18,7 +18,7 @@
  *  - createBackend.ts: constructs this service and wires it.
  */
 
-import { mkdirSync, existsSync } from 'node:fs'
+import { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
@@ -26,6 +26,8 @@ import { createLogger } from '@shared/logger'
 import { workspacesRoot } from '../agent/tools/workspaceRoots'
 import type { GitService } from './GitService'
 import type { FileOwnership } from '@shared/fileOwnership'
+import type { AgentWorkspaceStage, AgentWorkspaceView } from '@shared/agentWorkspace'
+import type { Database as BetterSqliteDatabase } from 'better-sqlite3'
 import type { IDatabaseService } from '../contracts'
 
 const log = createLogger('agent:workspace-manager')
@@ -188,7 +190,7 @@ export class AgentWorkspaceManager {
       this.poolRoot ?? path.join(workspacesRoot(homedir()), 'code', 'worktree-pool'),
       sanitizeSlug(path.basename(opts.repositoryRoot))
     )
-    mkdirSync(poolDir, { recursive: true })
+    await fsp.mkdir(poolDir, { recursive: true })
     // Grant the pool so the jailed tools may write inside the worktree.
     try {
       this.grantRoot?.(poolDir)
@@ -251,7 +253,10 @@ export class AgentWorkspaceManager {
    * than trusting a cached field) is what closes that.
    */
   async refreshHead(rec: TaskWorkspaceRecord): Promise<string> {
-    const head = await this.git.currentCommit(rec.worktreePath).catch(() => rec.headCommit)
+    const head = await this.git.currentCommit(rec.worktreePath).catch((err) => {
+      log.debug('refreshHead failed, keeping previous headCommit', { taskId: rec.taskId, err })
+      return rec.headCommit
+    })
     if (head && head !== rec.headCommit) {
       rec.headCommit = head
       rec.lastActivityAt = new Date().toISOString()
@@ -343,7 +348,7 @@ export class AgentWorkspaceManager {
   ): Promise<{ ok: boolean; reason?: string }> {
     const rec = this.load(taskId)
     if (!rec) return { ok: false, reason: 'no allocation found for this task' }
-    if (!existsSync(rec.worktreePath)) {
+    if (!(await pathExists(rec.worktreePath))) {
       // Already gone — clean up the DB record.
       rec.status = 'cancelled'
       this.persist(rec)
@@ -438,7 +443,7 @@ export class AgentWorkspaceManager {
       // Skip already-terminal states — nothing to reconcile.
       if (rec.status === 'integrated' || rec.status === 'cancelled') continue
 
-      if (!existsSync(rec.worktreePath)) {
+      if (!(await pathExists(rec.worktreePath))) {
         log.warn('worktree directory missing on startup', { taskId: rec.taskId, worktreePath: rec.worktreePath })
         if (rec.status === 'active' || rec.status === 'pending') {
           rec.status = 'failed'
@@ -449,7 +454,10 @@ export class AgentWorkspaceManager {
         missing.push(rec)
       } else {
         // Worktree still present — update the head commit.
-        const head = await this.git.currentCommit(rec.worktreePath).catch(() => rec.headCommit)
+        const head = await this.git.currentCommit(rec.worktreePath).catch((err) => {
+          log.debug('startup reconcile currentCommit failed', { taskId: rec.taskId, err })
+          return rec.headCommit
+        })
         if (head && head !== rec.headCommit) {
           rec.headCommit = head
           this.persist(rec)
@@ -464,7 +472,11 @@ export class AgentWorkspaceManager {
     for (const r of roots) {
       // A prune failure is not worth reporting: the reconciliation itself
       // already recorded the state it found.
-      if (existsSync(r)) await this.git.pruneWorktrees(r).catch(() => undefined)
+      if (await pathExists(r)) {
+        await this.git.pruneWorktrees(r).catch((err) => {
+          log.debug('startup reconcile pruneWorktrees failed', { root: r, err })
+        })
+      }
     }
 
     return { missing, restored, staleCleaned: missing.length }
@@ -484,18 +496,18 @@ export class AgentWorkspaceManager {
    * an injection could exfiltrate. The branch NAME is enough for the owner to
    * recognise and verify the change.
    */
-  listViews(): import('@shared/agentWorkspace').AgentWorkspaceView[] {
+  listViews(): AgentWorkspaceView[] {
     return this.listAll(200).map((r) => this.toView(r))
   }
 
   /** One workspace, as the renderer view. */
-  viewFor(taskId: string): import('@shared/agentWorkspace').AgentWorkspaceView | null {
+  viewFor(taskId: string): AgentWorkspaceView | null {
     const rec = this.load(taskId)
     return rec ? this.toView(rec) : null
   }
 
   /** The renderer projection of a record. */
-  private toView(rec: TaskWorkspaceRecord): import('@shared/agentWorkspace').AgentWorkspaceView {
+  private toView(rec: TaskWorkspaceRecord): AgentWorkspaceView {
     return {
       taskId: rec.taskId,
       agentId: rec.agentId,
@@ -552,10 +564,11 @@ export class AgentWorkspaceManager {
       )
     }
     try {
-      const stmt = (this.db as unknown as { raw: import('better-sqlite3').Database }).raw
+      const stmt = (this.db as unknown as { raw: BetterSqliteDatabase }).raw
         .prepare(`SELECT * FROM task_workspaces WHERE status IN ('pending','active','integration_pending','blocked')`)
-      return (stmt.all() as unknown[]).map(rowToRecord)
-    } catch {
+      return (stmt.all()).map(rowToRecord)
+    } catch (err) {
+      log.debug('listActive query failed', err)
       return []
     }
   }
@@ -565,10 +578,11 @@ export class AgentWorkspaceManager {
       return [...this.memory.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit)
     }
     try {
-      const stmt = (this.db as unknown as { raw: import('better-sqlite3').Database }).raw
+      const stmt = (this.db as unknown as { raw: BetterSqliteDatabase }).raw
         .prepare(`SELECT * FROM task_workspaces ORDER BY created_at DESC LIMIT ?`)
-      return (stmt.all(limit) as unknown[]).map(rowToRecord)
-    } catch {
+      return (stmt.all(limit)).map(rowToRecord)
+    } catch (err) {
+      log.debug('listAll query failed', err)
       return []
     }
   }
@@ -581,7 +595,7 @@ export class AgentWorkspaceManager {
     this.memory.set(rec.id, { ...rec })
     if (!this.db) return
     try {
-      ;(this.db as unknown as { raw: import('better-sqlite3').Database }).raw
+      ;(this.db as unknown as { raw: BetterSqliteDatabase }).raw
         .prepare(
           `INSERT INTO task_workspaces
             (id, task_id, agent_id, repository_root, worktree_path, branch_name,
@@ -615,11 +629,12 @@ export class AgentWorkspaceManager {
       return found
     }
     try {
-      const row = (this.db as unknown as { raw: import('better-sqlite3').Database }).raw
+      const row = (this.db as unknown as { raw: BetterSqliteDatabase }).raw
         .prepare(`SELECT * FROM task_workspaces WHERE task_id = ? ORDER BY created_at DESC LIMIT 1`)
         .get(taskId)
       return row ? rowToRecord(row) : null
-    } catch {
+    } catch (err) {
+      log.debug('load task_workspaces query failed', { taskId, err })
       return null
     }
   }
@@ -634,11 +649,12 @@ export class AgentWorkspaceManager {
       return found
     }
     try {
-      const row = (this.db as unknown as { raw: import('better-sqlite3').Database }).raw
+      const row = (this.db as unknown as { raw: BetterSqliteDatabase }).raw
         .prepare(`SELECT * FROM task_workspaces WHERE agent_id = ? ORDER BY created_at DESC LIMIT 1`)
         .get(agentId)
       return row ? rowToRecord(row) : null
-    } catch {
+    } catch (err) {
+      log.debug('loadByAgentId query failed', { agentId, err })
       return null
     }
   }
@@ -654,13 +670,14 @@ export class AgentWorkspaceManager {
       return found
     }
     try {
-      const row = (this.db as unknown as { raw: import('better-sqlite3').Database }).raw
+      const row = (this.db as unknown as { raw: BetterSqliteDatabase }).raw
         .prepare(
           `SELECT * FROM task_workspaces WHERE task_id = ? AND status IN ('pending','active') ORDER BY created_at DESC LIMIT 1`
         )
         .get(taskId)
       return row ? rowToRecord(row) : null
-    } catch {
+    } catch (err) {
+      log.debug('findActive query failed', { taskId, err })
       return null
     }
   }
@@ -668,13 +685,24 @@ export class AgentWorkspaceManager {
   private loadAll(): TaskWorkspaceRecord[] {
     if (!this.db) return [...this.memory.values()]
     try {
-      const rows = (this.db as unknown as { raw: import('better-sqlite3').Database }).raw
+      const rows = (this.db as unknown as { raw: BetterSqliteDatabase }).raw
         .prepare(`SELECT * FROM task_workspaces`)
         .all()
-      return (rows as unknown[]).map(rowToRecord)
-    } catch {
+      return (rows).map(rowToRecord)
+    } catch (err) {
+      log.debug('loadAll query failed', err)
       return []
     }
+  }
+}
+
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await fsp.access(p)
+    return true
+  } catch (err) {
+    void err
+    return false
   }
 }
 
@@ -688,7 +716,7 @@ export class AgentWorkspaceManager {
  * "changes ready", and one that is `blocked` may be blocked for a reason the
  * panel should show.
  */
-function stageFor(status: TaskWorkspaceStatus): import('@shared/agentWorkspace').AgentWorkspaceStage {
+function stageFor(status: TaskWorkspaceStatus): AgentWorkspaceStage {
   switch (status) {
     case 'pending':
       return 'preparing'

@@ -172,7 +172,7 @@ export class TaskSupervisor implements ILiveRunHooks {
 
   constructor(private readonly deps: TaskSupervisorDeps) {
     this.now = deps.now ?? Date.now
-    this.unsub = deps.bus.on('agent:event', (raw) => this.onAgentEvent(raw as AgentEvent))
+    this.unsub = deps.bus.on('agent:event', (raw) => this.onAgentEvent(raw))
   }
 
   /** Boot: tasks that were running when the process died are marked interrupted. */

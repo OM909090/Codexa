@@ -139,7 +139,8 @@ function readShebang(file: string): string | undefined {
     } finally {
       closeSync(fd)
     }
-  } catch {
+  } catch (err) {
+    void err
     return undefined
   }
 }
@@ -180,7 +181,9 @@ export function normalizeLaunchCommand(
     // `env X y` form: `#!/usr/bin/env NODE_OPTIONS=… python3` — rare; take the first
     // bare token that is an allow-listed launcher.
     for (let i = 1; i < tokens.length; i++) {
-      const t = tokens[i]!.split('=').pop() ?? ''
+      const tok = tokens[i]
+      if (!tok) continue
+      const t = tok.split('=').pop() ?? ''
       const bare = t.split('/').pop() ?? t
       if (allowed.has(bare)) return { command: bare, args: [cmd, ...(args ?? [])] }
     }
@@ -223,17 +226,21 @@ function toEntry(raw: unknown, index: number, errors: string[]): McpConfigFileEn
     launch = { command: normalized.command, args: normalized.args }
   }
   const enabled = asBool(obj.enabled) ?? true
+  const env = asStringRecord(obj.env, MAX_ENV_KEYS)
+  const headers = asStringRecord(obj.headers, 16)
+  const description = asString(obj.description)
+  const cwd = asString(obj.cwd)
   const entry: McpConfigFileEntry = {
     rawId,
     id: normalizeConfigServerId(rawId),
     name: asString(obj.name) ?? rawId,
-    ...(asString(obj.description) ? { description: asString(obj.description) } : {}),
+    ...(description ? { description } : {}),
     enabled,
     ...(launch ? { command: launch.command, args: launch.args } : {}),
-    ...(asStringRecord(obj.env, MAX_ENV_KEYS) ? { env: asStringRecord(obj.env, MAX_ENV_KEYS)! } : {}),
-    ...(asString(obj.cwd) ? { cwd: asString(obj.cwd) } : {}),
+    ...(env ? { env } : {}),
+    ...(cwd ? { cwd } : {}),
     ...(url ? { url } : {}),
-    ...(asStringRecord(obj.headers, 16) ? { headers: asStringRecord(obj.headers, 16)! } : {})
+    ...(headers ? { headers } : {})
   }
   const workspaces = asWorkspaces(obj.workspaces)
   if (workspaces) entry.workspaces = workspaces
@@ -371,11 +378,10 @@ export function aliasLaunchSignature(spec: Pick<McpInstallSpec, 'command' | 'arg
  */
 export function mergeConfigSpec(current: McpInstallSpec | undefined, entry: McpConfigFileEntry): McpInstallSpec {
   const prev = current ?? {}
-  const remote = Boolean(entry.url)
-  const spec: McpInstallSpec = remote
-    ? { url: entry.url!, ...(entry.headers ?? prev.headers ? { headers: { ...(prev.headers ?? {}), ...(entry.headers ?? {}) } } : {}) }
+  const spec: McpInstallSpec = entry.url
+    ? { url: entry.url, ...(entry.headers ?? prev.headers ? { headers: { ...(prev.headers ?? {}), ...(entry.headers ?? {}) } } : {}) }
     : {
-        command: entry.command!,
+        ...(entry.command ? { command: entry.command } : prev.command ? { command: prev.command } : {}),
         ...(entry.args ? { args: [...entry.args] } : prev.args ? { args: [...prev.args] } : {}),
         ...(entry.env ?? prev.env ? { env: { ...(prev.env ?? {}), ...(entry.env ?? {}) } } : {}),
         ...(entry.cwd ?? prev.cwd ? { cwd: entry.cwd ?? prev.cwd } : {})

@@ -65,8 +65,19 @@ interface QueuedFrame {
 export class CallAudioBridge {
   private readonly queues = new Map<string, QueuedFrame[]>()
   private readonly owners = new Map<string, string>() // callId -> deviceId
+  private static readonly MAX_DROPPED_ENTRIES = 256
   /** Frames refused or discarded for a call, so a transport can report honestly. */
   private readonly dropped = new Map<string, string>()
+
+  private recordDropped(callId: string, reason: string): void {
+    this.dropped.delete(callId)
+    this.dropped.set(callId, reason)
+    while (this.dropped.size > CallAudioBridge.MAX_DROPPED_ENTRIES) {
+      const oldest = this.dropped.keys().next().value
+      if (oldest === undefined) break
+      this.dropped.delete(oldest)
+    }
+  }
 
   constructor(
     private readonly onMicFrame: (callId: string, pcm: Buffer) => void | Promise<void>,
@@ -103,7 +114,9 @@ export class CallAudioBridge {
       return false
     }
     try {
-      void this.onMicFrame(callId, frame)
+      Promise.resolve(this.onMicFrame(callId, frame)).catch((err) => {
+        log.warn('mic consumer rejected:', (err as Error).message)
+      })
     } catch (err) {
       // A failing consumer must not take the socket down; the call reports its
       // own failure with a reason.
@@ -144,7 +157,7 @@ export class CallAudioBridge {
       log.warn(
         `speech queue for ${callId} overflowed (${q.length + frames.length} frames) — failing the call`
       )
-      this.dropped.set(callId, 'audio_backpressure')
+      this.recordDropped(callId, 'audio_backpressure')
       this.onFailure(callId, 'audio_backpressure')
       return false
     }
@@ -189,8 +202,9 @@ export class CallAudioBridge {
   }
 
   static decode(frame: Buffer): { op: number; payload: Buffer } | null {
-    if (frame.length < 1) return null
-    return { op: frame[0]!, payload: frame.subarray(1) }
+    const op = frame[0]
+    if (op === undefined) return null
+    return { op, payload: frame.subarray(1) }
   }
 
   /** Release everything for a call — called on hangup and on revoke. */

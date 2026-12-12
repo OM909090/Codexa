@@ -338,7 +338,7 @@ export class SchedulerService implements IScheduler {
         })
       }
       try {
-        const res = this.deps.fire(w) as unknown
+        const res = this.deps.fire(w)
         // The fire callback may report the chat task id + session (sync return
         // or promise); record the run either way so the ledger never misses a
         // fire. Task → session binding resolves lazily at IPC read time too, so

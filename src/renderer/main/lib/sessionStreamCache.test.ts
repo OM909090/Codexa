@@ -22,11 +22,11 @@ moduleInternals._load = function (request: string, parent: unknown, isMain: bool
   return origLoad.call(this, request, parent, isMain)
 }
 
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const { describeTool } = require('./format') as typeof FormatMod
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const { buildRestored } = require('./restoreTimeline') as typeof RestoreMod
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const {
   SessionStreamCache,
   WA_MASTER_CACHE_KEY,

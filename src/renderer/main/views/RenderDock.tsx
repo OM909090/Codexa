@@ -140,11 +140,13 @@ export function RenderDock({
   const first = tabs[0]
   const current: TabId | null = first ? (activeTab && ids.includes(activeTab) ? activeTab : first.id) : null
   const currentTab = current ? tabs.find((t) => t.id === current) ?? null : null
+  const currentTabId = currentTab?.id ?? null
+  const currentTabLabel = currentTab?.label ?? null
 
   useEffect(() => {
     if (!onActiveTabChange) return
-    onActiveTabChange(currentTab ? { id: currentTab.id, label: currentTab.label } : null)
-  }, [onActiveTabChange, currentTab?.id, currentTab?.label])
+    onActiveTabChange(currentTabId !== null && currentTabLabel !== null ? { id: currentTabId, label: currentTabLabel } : null)
+  }, [onActiveTabChange, currentTabId, currentTabLabel])
 
   if (!first || !current) return null
 

@@ -20,6 +20,10 @@ function webPreviewCspPlugin(): Plugin {
   }
 }
 
+const devHost =
+  process.env.VITE_HOST?.trim() ||
+  (process.env.K_SERVICE || process.env.CLOUD_RUN_TIMEOUT_SECONDS ? '0.0.0.0' : '127.0.0.1')
+
 /**
  * Web preview dev server configuration (port 3000).
  * Desktop Electron builds continue to use `electron.vite.config.ts`.
@@ -33,14 +37,14 @@ export default defineConfig({
   },
   plugins: [webPreviewCspPlugin(), react()],
   server: {
-    host: '0.0.0.0',
+    host: devHost,
     port: 3000,
     strictPort: true,
     allowedHosts: true,
     hmr: false
   },
   preview: {
-    host: '0.0.0.0',
+    host: devHost,
     port: 3000,
     strictPort: true,
     allowedHosts: true

@@ -36,6 +36,8 @@ export interface ComputedHunks {
 }
 const MAX_LINES = 20000
 const MAX_BYTES = 256 * 1024
+/** Cap on LCS DP matrix cells (n * m) so large diffs fall back to oneHunk instead of OOM/stalling. */
+const MAX_LCS_CELLS = 4_000_000
 /**
  * Compute review hunks from two texts. Returns [] when identical.
  * `fileWhole` is set only when the file exceeded the safety guard — in that
@@ -48,7 +50,7 @@ export function computeHunks(before: string, after: string): ComputedHunks {
   }
   const a = before.split('\n')
   const b = after.split('\n')
-  if (a.length > MAX_LINES || b.length > MAX_LINES) {
+  if (a.length > MAX_LINES || b.length > MAX_LINES || a.length * b.length > MAX_LCS_CELLS) {
     return oneHunk(before, after)
   }
   const lcs = lcsRows(a, b)
@@ -107,7 +109,12 @@ export function computeHunks(before: string, after: string): ComputedHunks {
       newLines: newCount,
       lines: final.map((o) => ({
         marker: o.kind === 'ctx' ? ' ' : o.kind === '-' ? '-' : '+',
-        text: o.kind === 'ctx' ? a[o.a!] ?? '' : o.kind === '-' ? a[o.a!] ?? '' : b[o.b!] ?? ''
+        text:
+          o.kind === 'ctx'
+            ? (o.a !== undefined ? a[o.a] ?? '' : '')
+            : o.kind === '-'
+              ? (o.a !== undefined ? a[o.a] ?? '' : '')
+              : (o.b !== undefined ? b[o.b] ?? '' : '')
       })),
       added: fAdded,
       removed: fRemoved
@@ -138,10 +145,12 @@ function oneHunk(before: string, after: string): ComputedHunks {
   const max = Math.max(a.length, b.length)
   let added = 0, removed = 0
   for (let i = 0; i < max; i++) {
-    if (i < a.length && i < b.length && a[i] === b[i]) lines.push({ marker: ' ', text: a[i]! })
+    const lineA = a[i]
+    const lineB = b[i]
+    if (lineA !== undefined && lineB !== undefined && lineA === lineB) lines.push({ marker: ' ', text: lineA })
     else {
-      if (i < a.length) { lines.push({ marker: '-', text: a[i]! }); removed++ }
-      if (i < b.length) { lines.push({ marker: '+', text: b[i]! }); added++ }
+      if (lineA !== undefined) { lines.push({ marker: '-', text: lineA }); removed++ }
+      if (lineB !== undefined) { lines.push({ marker: '+', text: lineB }); added++ }
     }
   }
   return {
@@ -155,8 +164,11 @@ function lcsRows(a: string[], b: string[]): number[][] {
   const n = a.length, m = b.length
   const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0))
   for (let i = 1; i <= n; i++) {
+    const row = dp[i]
+    const prev = dp[i - 1]
+    if (!row || !prev) continue
     for (let j = 1; j <= m; j++) {
-      dp[i]![j] = a[i - 1] === b[j - 1] ? dp[i - 1]![j - 1]! + 1 : Math.max(dp[i - 1]![j] ?? 0, dp[i]![j - 1] ?? 0)
+      row[j] = a[i - 1] === b[j - 1] ? (prev[j - 1] ?? 0) + 1 : Math.max(prev[j] ?? 0, row[j - 1] ?? 0)
     }
   }
   return dp

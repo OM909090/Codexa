@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createLogger } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 import { isHardIsolatedWorkspace, isOwnerWorkspace, type WorkspaceId } from '@shared/types'
 import type {
   FabricIngestStatus,
@@ -116,7 +117,8 @@ function describe(err: unknown): string {
   if (typeof err === 'string') return err
   try {
     return JSON.stringify(err) ?? String(err)
-  } catch {
+  } catch (stringifyErr) {
+    void stringifyErr
     return String(err)
   }
 }
@@ -163,8 +165,11 @@ export class KnowledgeFabricIngestor implements IKnowledgeFabricIngestor {
   /** Begin periodic backfill + a boot catch-up. Idempotent. */
   start(): void {
     if (this.timer) return
-    this.bootTimer = setTimeout(() => void this.runPass(), BOOT_DELAY_MS)
-    this.timer = setInterval(() => void this.runPass(), PERIODIC_MS)
+    const trigger = (): void => {
+      this.runPass().catch((err) => swallow(err, 'kg.fabric.ingest_pass_failed'))
+    }
+    this.bootTimer = setTimeout(trigger, BOOT_DELAY_MS)
+    this.timer = setInterval(trigger, PERIODIC_MS)
     this.timer.unref?.()
     this.bootTimer.unref?.()
   }
@@ -183,8 +188,8 @@ export class KnowledgeFabricIngestor implements IKnowledgeFabricIngestor {
     try {
       vectorOn = this.isEnabled() && this.fabric.vectorIngestEnabled()
       graphOn = this.isEnabled() && this.fabric.graphIngestEnabled()
-    } catch {
-      /* report both off */
+    } catch (err) {
+      swallow(err, 'kg.fabric.status_probe_failed')
     }
     return {
       running: this.running,
@@ -243,7 +248,8 @@ export class KnowledgeFabricIngestor implements IKnowledgeFabricIngestor {
       if (!this.isEnabled() || !this.fabric.enabled()) return
       vectorOn = this.fabric.vectorIngestEnabled()
       graphOn = this.fabric.graphIngestEnabled()
-    } catch {
+    } catch (err) {
+      swallow(err, 'kg.fabric.enable_check_failed')
       return
     }
     if (!vectorOn && !graphOn) return
@@ -294,13 +300,14 @@ export class KnowledgeFabricIngestor implements IKnowledgeFabricIngestor {
         let advanced = false
 
         // ── vector leg ────────────────────────────────────────────────────
-        if (vMsgs.length > 0) {
+        const lastVMsg = vMsgs[vMsgs.length - 1]
+        if (lastVMsg) {
           const docs = vMsgs
             .filter((m) => (m.content || '').trim().length >= MIN_CHARS)
             .map((m) => messageDoc(session, title, owner, m))
           const out = docs.length > 0 ? await this.fabric.indexVectors(docs) : { status: 'indexed' as const, count: 0 }
           if (out.status === 'indexed') {
-            cur.v = vMsgs[vMsgs.length - 1]!.id
+            cur.v = lastVMsg.id
             this.counters.indexed += out.count
             advanced = true
             this.recovered('vector')
@@ -311,13 +318,15 @@ export class KnowledgeFabricIngestor implements IKnowledgeFabricIngestor {
         }
 
         // ── graph leg ─────────────────────────────────────────────────────
-        if (gMsgs.length > 0 && this.legs.graph.pausedUntil <= this.now()) {
-          const windowFrom = gMsgs[0]!.id
-          const windowTo = cur.gTo ?? gMsgs[gMsgs.length - 1]!.id
+        const firstGMsg = gMsgs[0]
+        const lastGMsg = gMsgs[gMsgs.length - 1]
+        if (firstGMsg && lastGMsg && this.legs.graph.pausedUntil <= this.now()) {
+          const windowFrom = firstGMsg.id
+          const windowTo = cur.gTo ?? lastGMsg.id
           const parts = gMsgs
             .filter((m) => (m.content || '').trim().length >= MIN_CHARS)
             .map((m) => `[${m.role}] ${(m.content || '').trim()}`)
-          const lastAt = gMsgs[gMsgs.length - 1]!.createdAt
+          const lastAt = lastGMsg.createdAt
           const chunks = chunkParts(parts, MAX_BATCH_CHARS)
           let complete = true
           for (const [i, chunk] of chunks.entries()) {

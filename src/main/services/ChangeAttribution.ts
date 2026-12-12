@@ -36,7 +36,7 @@ export class ChangeAttribution {
     private readonly labelFor: (taskId: string, workspace: string) => string,
     private readonly fallbackRoot: (workspace: string) => string | undefined
   ) {
-    this.unsub = bus.on('agent:event', (ev) => this.onEvent(ev as AgentEvent))
+    this.unsub = bus.on('agent:event', (ev) => this.onEvent(ev))
   }
 
   dispose(): void {

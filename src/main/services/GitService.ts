@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, promises as fsp } from 'node:fs'
 import path from 'node:path'
 import { createLogger } from '@shared/logger'
 import type { PathValidator } from '../security/PathValidator'
@@ -60,8 +60,8 @@ export class GitService {
       try {
         const { stdout: b } = await execFileAsync('git', ['branch', '--show-current'], { cwd: safeRoot, timeout: 5000 })
         branch = b.trim() || 'HEAD'
-      } catch {
-        // detached HEAD
+      } catch (err) {
+        log.debug('git branch --show-current failed (detached HEAD):', err)
       }
 
       const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain', '-uall'], {
@@ -76,7 +76,7 @@ export class GitService {
         const y = line[1]
         let filePath = line.slice(3).trim()
         if (filePath.includes(' -> ')) {
-          filePath = filePath.split(' -> ').pop()!.trim()
+          filePath = (filePath.split(' -> ').pop() ?? filePath).trim()
         }
         filePath = filePath.replace(/^"|"$/g, '')
 
@@ -149,7 +149,8 @@ export class GitService {
       const safeRoot = this.validate(root)
       const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: safeRoot, timeout: 5000 })
       return stdout.trim()
-    } catch {
+    } catch (err) {
+      log.debug('git currentCommit failed:', err)
       return ''
     }
   }
@@ -166,7 +167,8 @@ export class GitService {
         timeout: 5000
       })
       return stdout.trim() || null
-    } catch {
+    } catch (err) {
+      log.debug('git repoRoot failed:', err)
       return null
     }
   }
@@ -316,9 +318,9 @@ export class GitService {
       })
       // Any non-empty output means dirty state.
       return stdout.trim().length > 0
-    } catch {
+    } catch (err) {
       // If we can't read its status, assume dirty as the safe direction.
-      log.warn('could not check worktree status, assuming dirty', { root, worktreePath })
+      log.warn('could not check worktree status, assuming dirty', { root, worktreePath, err })
       return true
     }
   }
@@ -387,8 +389,9 @@ export class GitService {
           const abs = path.join(worktreePath, rel)
           let size = 0
           try {
-            size = statSync(abs).size
-          } catch {
+            size = (await fsp.stat(abs)).size
+          } catch (err) {
+            log.debug('could not stat untracked file:', abs, err)
             size = 0
           }
           if (size > MAX_UNTRACKED_FILE_BYTES) {
@@ -406,7 +409,20 @@ export class GitService {
             continue
           }
           if (budget <= 0) break
-          const content = readFileSync(abs, 'utf8')
+          const rawBuf = await fsp.readFile(abs)
+          if (rawBuf.byteLength > MAX_UNTRACKED_FILE_BYTES || rawBuf.includes(0)) {
+            parts.push(
+              [
+                `diff --git a/${rel} b/${rel}`,
+                'new file mode 100644',
+                '--- /dev/null',
+                `+++ b/${rel}`,
+                `Binary files /dev/null and b/${rel} differ`
+              ].join('\n')
+            )
+            continue
+          }
+          const content = rawBuf.toString('utf8')
           budget -= content.length
           const lines = content.split('\n')
           if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
@@ -420,7 +436,8 @@ export class GitService {
               ...lines.map((l) => `+${l}`)
             ].join('\n')
           )
-        } catch {
+        } catch (err) {
+          log.debug('untracked file read failed, treating as binary:', rel, err)
           // A binary or unreadable untracked file — report it as a binary
           // addition so it is still VISIBLE in the change set.
           parts.push(
@@ -679,7 +696,8 @@ export class GitService {
         timeout: 10000
       })
       return stdout.trim()
-    } catch {
+    } catch (err) {
+      log.debug('git currentBranch failed:', err)
       return ''
     }
   }
@@ -760,7 +778,8 @@ export class GitService {
           ['merge-base', '--is-ancestor', targetBranch, sourceBranch],
           { cwd: safeRoot, timeout: 15000 }
         )
-      } catch {
+      } catch (err) {
+        log.debug('git merge-base --is-ancestor failed:', err)
         return {
           ok: false,
           reason:
@@ -995,9 +1014,9 @@ export function parseLegacyMergeTreeConflicts(stdout: string): string[] {
 
     const entry = /^\s+(base|our|their|result)\s+\d+\s+([0-9a-f]+)\s+(.+)$/.exec(line)
     if (entry) {
-      const role = entry[1]!
-      const sha = entry[2]!
-      const filePath = entry[3]!
+      const role = entry[1] ?? ''
+      const sha = entry[2] ?? ''
+      const filePath = entry[3] ?? ''
       if (!currentPath) currentPath = filePath
       if (role === 'base') {
         hasBase = true

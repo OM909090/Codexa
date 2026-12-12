@@ -8,6 +8,7 @@ import { createLogger } from '@shared/logger'
 import { python, voiceEnv } from '../plugins/pythonRuntime'
 import { PARENT_WATCHDOG } from '../plugins/workerPrelude'
 import { readErrorTextCapped, readResponseCapped, validateSecureEndpoint } from '../../security/SafeFetch'
+import { redactSecretsInText } from '../../security/EnvScrubber'
 
 const log = createLogger('voice:stt')
 
@@ -380,8 +381,9 @@ export async function transcribeCloud(
     }
     const text = extractTranscript(body)
     if (text === null) {
+      const rawPreview = typeof body === 'string' ? body.slice(0, 160) : JSON.stringify(body).slice(0, 160)
       log.warn('cloud STT returned unrecognized response body', {
-        body: typeof body === 'string' ? body.slice(0, 160) : JSON.stringify(body).slice(0, 160)
+        body: redactSecretsInText(rawPreview)
       })
       return null
     }
@@ -781,7 +783,7 @@ class WhisperWorker {
         })
         return
       }
-      msg = parsed as typeof msg
+      msg = parsed
     } catch (err) {
       swallow(err, 'voice.stt_worker_stdout_parse_failed', { preview: line.slice(0, 120) })
       return

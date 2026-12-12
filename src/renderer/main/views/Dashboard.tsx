@@ -531,7 +531,9 @@ export function Dashboard({ onSessionActivity, sessionMeta: sessionMetaProp = {}
                 <CodexaSparkle size={36} />
                 <div className="cdx-welcome__greeting-wrap">
                   <h1 className="cdx-welcome__title">{welcome?.greeting ?? 'Welcome back'}</h1>
-                  {welcome?.subtext && <p className="cdx-welcome__sub">{welcome.subtext}</p>}
+                  <p className="cdx-welcome__sub">
+                    {welcome?.subtext || 'Ask anything, work with files, or press Ctrl+K to jump anywhere.'}
+                  </p>
                 </div>
                 {welcome?.events && welcome.events.length > 0 && (
                   <ul className="cdx-welcome__events" aria-label="Today on Google Calendar">

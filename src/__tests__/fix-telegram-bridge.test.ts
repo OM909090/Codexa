@@ -74,13 +74,13 @@ function makeBridge(allowAll = false, allowedChatIds: number[] = []): {
   const appErrors: AppError[] = []
   bus.on('app:error', (e) => appErrors.push(e as AppError))
   const bridge = new TelegramBotService(makeConfig(allowAll, allowedChatIds), new FakeChat(), bus)
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   bus.on('agent:event', (ev) => (bridge as any).onAgentEvent(ev))
   return { bridge, bus, appErrors }
 }
 
 function bindTask(bridge: TelegramBotService, taskId = TASK, chatId = CHAT_ID): void {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   const b = bridge as any
   b.taskChat.set(taskId, chatId)
   b.taskBuf.set(taskId, '')
@@ -93,7 +93,7 @@ afterEach(() => {
 describe('Telegram bridge hardening fixes', () => {
   it('allowAll authorizes but is never silently wide-open — logs a SECURITY warning', () => {
     const { bridge } = makeBridge(true)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const authorized = (bridge as any).authorize(CHAT_ID) as boolean
     expect(authorized).toBe(true)
     expect(warnSpy).toHaveBeenCalledTimes(1)
@@ -104,7 +104,7 @@ describe('Telegram bridge hardening fixes', () => {
 
   it('throttles the allowAll warning so an open bot does not flood the log', () => {
     const { bridge } = makeBridge(true)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     b.authorize(CHAT_ID)
     b.authorize(CHAT_ID)
@@ -122,7 +122,7 @@ describe('Telegram bridge hardening fixes', () => {
     // `/pair <code>`, where the code is generated in-process and printed to the log
     // — possessing it proves local access to the machine.
     const { bridge } = makeBridge(false)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     expect(b.authorize(CHAT_ID)).toBe(false)
     expect(b.authorize(CHAT_ID)).toBe(false) // still not paired by repeating
@@ -133,7 +133,7 @@ describe('Telegram bridge hardening fixes', () => {
 
   it('/pair with the issued code pairs the chat; a wrong code does not', () => {
     const { bridge } = makeBridge(false)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     b.ensurePairingCode()
     const code = b.pairingCode as string
@@ -156,7 +156,7 @@ describe('Telegram bridge hardening fixes', () => {
 
   it('issues no pairing code once a chat is already authorised', () => {
     const { bridge } = makeBridge(false, [CHAT_ID])
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     b.ensurePairingCode()
     expect(b.pairingCode).toBeNull()
@@ -166,16 +166,16 @@ describe('Telegram bridge hardening fixes', () => {
   it('bounds per-task reply buffer growth and marks the reply truncated', () => {
     const { bridge, bus } = makeBridge()
     bindTask(bridge)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const cap = (TelegramBotService as any).MAX_TASK_BUF_CHARS as number
     const chunk = 'x'.repeat(10_000)
     // Stream far beyond the cap.
     for (let i = 0; i < 20; i++) {
       bus.emit('agent:event', { type: 'text_delta', taskId: TASK, workspace: 'telegram', text: chunk })
     }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const buf = (bridge as any).taskBuf.get(TASK) as string
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const marker = (TelegramBotService as any).TRUNCATION_MARKER as string
     expect(buf.length).toBeLessThanOrEqual(cap + marker.length)
     expect(buf.endsWith(marker)).toBe(true)
@@ -184,13 +184,13 @@ describe('Telegram bridge hardening fixes', () => {
   it('does not append the truncation marker more than once', () => {
     const { bridge, bus } = makeBridge()
     bindTask(bridge)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const marker = (TelegramBotService as any).TRUNCATION_MARKER as string
     const chunk = 'y'.repeat(10_000)
     for (let i = 0; i < 30; i++) {
       bus.emit('agent:event', { type: 'text_delta', taskId: TASK, workspace: 'telegram', text: chunk })
     }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const buf = (bridge as any).taskBuf.get(TASK) as string
     const occurrences = buf.split(marker).length - 1
     expect(occurrences).toBe(1)
@@ -199,7 +199,7 @@ describe('Telegram bridge hardening fixes', () => {
   it('done handler: a send failure never surfaces as an unhandled rejection', async () => {
     const { bridge, bus, appErrors } = makeBridge()
     bindTask(bridge)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     b.taskBuf.set(TASK, 'here is your answer')
     // Fake bot whose sendMessage always rejects → exercises the retry loop +
@@ -210,7 +210,7 @@ describe('Telegram bridge hardening fixes', () => {
     // Skip the retry backoff so the test is fast.
     const timeoutSpy = vi
       .spyOn(global, 'setTimeout')
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       .mockImplementation(((fn: () => void) => {
         fn()
         return 0 as unknown as ReturnType<typeof setTimeout>

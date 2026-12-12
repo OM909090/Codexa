@@ -10,20 +10,30 @@
  * key in the composition root, and depend only on other domains' interfaces.
  */
 import type { ToolExecutionContext } from './agent/toolDispatchHelpers'
-import {
+import type {
   ActivitySnapshot,
   AgentEvent,
   IslandState,
   IslandMode,
   VoiceState,
-  type WorkspaceId,
   ChatMessage,
   ChatMediaItem,
   CompactionReport,
   ContextState,
   AgentCommRecord,
   AgentCommStatus,
-  TodoItem
+  TodoItem,
+  WorkspaceId,
+  VoiceActivity,
+  VoiceOption,
+  VoiceEngineInfo,
+  CloudTtsProbe,
+  CloudServerConfigPatch,
+  WhatsAppState,
+  WhatsAppContact,
+  WhatsAppMessage,
+  WhatsAppMediaBlob,
+  WhatsAppDeadLetter
 } from '@shared/types'
 import type { Settings, DeepPartialSettings, ReasoningEffort, SettingsChange } from '@shared/settings'
 import type { BusEvents } from '@shared/events'
@@ -62,8 +72,13 @@ import type {
   SkillInstallSpec,
   AddMcpInput,
   ClawSkillPage,
-  DirListing
+  DirListing,
+  SkillRepoCandidate,
+  InstalledSkill,
+  SkillUpdate,
+  WhatsAppTurnProbe
 } from '@shared/ipc'
+import type { CodeExecMode } from '@shared/team'
 import type { MediaKind } from '@shared/fileKind'
 
 // ── Container keys (typed registry of every service) ────────────────────────
@@ -711,7 +726,7 @@ export interface RunOptions {
   /** True when this turn was relayed from an owner workspace (assistant/code/telegram). */
   ownerRelay?: boolean
   /** Execution mode for the Code workspace ('default' | 'collaborative'). */
-  mode?: import('@shared/team').CodeExecMode
+  mode?: CodeExecMode
   /**
    * Per-run Code Mode override. When true (and the workspace is `code`), MCP
    * tools are never blanket-loaded: the run gets the compact MCP tool index
@@ -1205,7 +1220,7 @@ export interface IMarketplaceService {
    * Discover the most-starred public skill repositories on GitHub for a query.
    * A pure read (no clone/install) — hand a returned `ref` to `installSkillRepo`.
    */
-  discoverSkillRepos(query: string, limit?: number): Promise<import('@shared/ipc').SkillRepoCandidate[]>
+  discoverSkillRepos(query: string, limit?: number): Promise<SkillRepoCandidate[]>
   /** Register skills already on disk in the conventional directories. */
   syncLocalSkills(roots?: string[]): Promise<number>
   /**
@@ -1223,9 +1238,9 @@ export interface IMarketplaceService {
    * Distinct from the agent-facing tiers: the manager needs bodies to display and
    * edit, whereas the agent loads them one at a time on demand.
    */
-  listInstalledSkills(): import('@shared/ipc').InstalledSkill[]
+  listInstalledSkills(): InstalledSkill[]
   /** Apply an edit to one installed skill. Returns the updated record. */
-  updateSkill(id: string, patch: import('@shared/ipc').SkillUpdate): import('@shared/ipc').InstalledSkill
+  updateSkill(id: string, patch: SkillUpdate): InstalledSkill
   /** Delete one installed skill. Returns true when a record was removed. */
   deleteSkill(id: string): boolean
   /** Boot hook: connect enabled MCP servers (non-blocking, off the loop). */
@@ -1721,7 +1736,7 @@ export interface ChatStartOptions {
    *  (e.g. `team-update`): a turn the owner did not type. */
   source?: string
   /** Execution mode for the Code workspace ('default' | 'collaborative'). */
-  mode?: import('@shared/team').CodeExecMode
+  mode?: CodeExecMode
 }
 
 /** What `IChatService.start` hands back: the run, and the conversation it joined. */
@@ -2217,7 +2232,7 @@ export interface IVoiceEngine {
    * Arrives before the utterance is transcribed, so a reply can be held rather
    * than spoken over them, and the assistant's own voice stops when they cut in.
    */
-  activity(event: import('@shared/types').VoiceActivity): void
+  activity(event: VoiceActivity): void
   /**
    * The app switched to the island. Auto-greet (a real spoken agent turn) and
    * then enter wake-word listening. By default, ambient non-wake utterances are
@@ -2233,15 +2248,15 @@ export interface IVoiceEngine {
   onPlaybackIdle(): void
   state(): VoiceState
   /** Selectable TTS voices for the active engine (for Settings). */
-  listVoices(): import('@shared/types').VoiceOption[]
+  listVoices(): VoiceOption[]
   /** Runtime discovery of installed engines + their voices (drives Settings). */
-  catalog(): Promise<import('@shared/types').VoiceEngineInfo[]>
+  catalog(): Promise<VoiceEngineInfo[]>
   /** Synthesize a demo line for a voice → data-URL, or null if unavailable. */
   preview(voice: string): Promise<string | null>
   /** Probe the remote cloud TTS server (models/voices/defaults) for Settings. */
-  probeCloud(): Promise<import('@shared/types').CloudTtsProbe>
+  probeCloud(): Promise<CloudTtsProbe>
   /** Apply a runtime change (e.g. switch the active model) to the remote server. */
-  applyCloud(patch: import('@shared/types').CloudServerConfigPatch): Promise<import('@shared/types').CloudTtsProbe>
+  applyCloud(patch: CloudServerConfigPatch): Promise<CloudTtsProbe>
 }
 
 /** Telegram bot bridge lifecycle. */
@@ -2265,10 +2280,10 @@ export interface IWhatsAppService {
   connect(): Promise<void>
   /** Unlink and clear stored credentials. */
   disconnect(): Promise<void>
-  state(): import('@shared/types').WhatsAppState
-  contacts(): import('@shared/types').WhatsAppContact[]
+  state(): WhatsAppState
+  contacts(): WhatsAppContact[]
   /** Persisted message history for a single thread (oldest → newest). */
-  messages(jid: string): import('@shared/types').WhatsAppMessage[] | Promise<import('@shared/types').WhatsAppMessage[]>
+  messages(jid: string): WhatsAppMessage[] | Promise<WhatsAppMessage[]>
   /**
    * Full re-sync (contacts + history + transcripts) from the on-disk synced
    * store. Works connected AND offline, so the UI refresh button and agents
@@ -2277,7 +2292,7 @@ export interface IWhatsAppService {
   syncNow(): Promise<{ contacts: number; freshMessages: number; transcripts: number }>
   /** Decrypt + download one message's media for inline viewing in the workspace;
    *  null when unavailable (not connected, too large, or no such media). */
-  downloadMedia(jid: string, waId: string): Promise<import('@shared/types').WhatsAppMediaBlob | null>
+  downloadMedia(jid: string, waId: string): Promise<WhatsAppMediaBlob | null>
   setPaused(jid: string, paused: boolean): void
   setAutoReply(on: boolean): void
   /**
@@ -2286,7 +2301,7 @@ export interface IWhatsAppService {
    * external gate the turn ran under. Never message bodies / tool arguments /
    * result text. Empty probe when no turn has run yet.
    */
-  getProbe(jid: string): import('@shared/ipc').WhatsAppTurnProbe
+  getProbe(jid: string): WhatsAppTurnProbe
   /**
    * Is this chat's media message saved in Codexa (`ukg_assets`)? Backs the
    * renderer's 'Saved in Codexa' badge (`whatsapp:media-saved`, Item 4 (b)).
@@ -2316,12 +2331,12 @@ export interface TelegramPersistence {
  * decoupled from concrete repository classes. Null = in-memory only.
  */
 export interface WhatsAppPersistence {
-  upsertContact(c: import('@shared/types').WhatsAppContact): void
-  listContacts(): import('@shared/types').WhatsAppContact[]
+  upsertContact(c: WhatsAppContact): void
+  listContacts(): WhatsAppContact[]
   /** Insert a message; returns true when a NEW row was written. `waId` (the
    *  WhatsApp message id) dedups inbound + offline/history-synced messages so a
    *  re-sync never duplicates the log or re-triggers a reply. */
-  insertMessage(m: import('@shared/types').WhatsAppMessage, waId?: string | null): boolean
+  insertMessage(m: WhatsAppMessage, waId?: string | null): boolean
   /**
    * Record one sender's CURRENT reaction to a message in this chat (upsert by
    * (message_id, sender)). Optional; absent ⇒ reactions live in memory only
@@ -2338,8 +2353,8 @@ export interface WhatsAppPersistence {
    * written before quotes gains the quote the synced store holds). Returns
    * true when a row was actually updated. Optional — see above.
    */
-  updateMessageQuote?(jid: string, waId: string, quoted: NonNullable<import('@shared/types').WhatsAppMessage['quoted']>): boolean
-  listMessages(jid: string): import('@shared/types').WhatsAppMessage[]
+  updateMessageQuote?(jid: string, waId: string, quoted: NonNullable<WhatsAppMessage['quoted']>): boolean
+  listMessages(jid: string): WhatsAppMessage[]
   /**
    * Per-thread anchors (oldest stored message id + thread depth), newest-active
    * thread first, for WhatsApp's ON-DEMAND history sync. WhatsApp pushes its
@@ -2368,7 +2383,7 @@ export interface WhatsAppPersistence {
    */
   insertDeadLetter(entry: { jid: string; text: string; reason: string; attempts: number }): void
   /** All dead-lettered inbound turns (oldest → newest) for inspection/retry. */
-  listDeadLetters(): import('@shared/types').WhatsAppDeadLetter[]
+  listDeadLetters(): WhatsAppDeadLetter[]
   /** Remove all persisted contacts + messages (called when the user unlinks). */
   clearAll(): void
 }
@@ -2381,10 +2396,10 @@ export interface WhatsAppPersistence {
  */
 export interface AgentCommPersistence {
   /** Insert-or-update one relay record, keyed by its correlation id. */
-  record(rec: import('@shared/types').AgentCommRecord): void
+  record(rec: AgentCommRecord): void
   /** Most recent relay records, NEWEST FIRST — used to seed the in-memory ring
    *  on startup so the network log survives a restart. */
-  recent(limit: number): import('@shared/types').AgentCommRecord[]
+  recent(limit: number): AgentCommRecord[]
 }
 
 // ── Knowledge graph ─────────────────────────────────────────────────────────

@@ -126,6 +126,8 @@ const DECISION_PATTERNS: RegExp[] = [
   /\bthe approach (?:is|will be)\b([^.!?\n]{8,160})/i
 ]
 
+const DECISION_PATTERNS_GLOBAL: RegExp[] = DECISION_PATTERNS.map((re) => new RegExp(re.source, `${re.flags}g`))
+
 /** A detected agent decision statement (label + provenance quote). */
 export interface DecisionSignal {
   /** Short label for the node name, e.g. "decided to use HS256". */
@@ -144,9 +146,9 @@ export function detectDecisions(text: string): DecisionSignal[] {
   if (clean.length < 12 || clean.length > 4000) return []
   const out: DecisionSignal[] = []
   const seen = new Set<string>()
-  for (const re of DECISION_PATTERNS) {
+  for (const g of DECISION_PATTERNS_GLOBAL) {
     // Global scan per pattern: several decisions can live in one message.
-    const g = new RegExp(re.source, `${re.flags}g`)
+    g.lastIndex = 0
     let m: RegExpExecArray | null
     while ((m = g.exec(clean)) !== null) {
       const object = (m[1] ?? '').replace(/[.,;:!?]+$/, '').trim()

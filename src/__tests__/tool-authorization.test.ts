@@ -158,7 +158,7 @@ describe('the __workspace channel cannot be forged from model output', () => {
     // workspace and re-open the hole, so it is pinned here next to the check
     // that depends on it.
     const src = readFileSync(join(__dirname, '../main/agent/Orchestrator.ts'), 'utf8')
-    expect(src).toContain("if (!k.startsWith('__')) modelInput[k] = v")
+    expect(src).toMatch(/if \(!k\.startsWith\('__'\)\) (?:modelInput|out)\[k\] = v/)
     // …and the injected value comes from the run's own workspace variable.
     expect(src).toContain('__workspace: workspace')
   })

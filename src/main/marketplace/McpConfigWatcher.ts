@@ -58,8 +58,8 @@ export class McpConfigWatcher {
       logEvent('mcp', 'config_file_changed', { file: this.file })
       try {
         const res = this.onChange()
-        if (res && typeof (res as Promise<void>).catch === 'function') {
-          void (res as Promise<void>).catch((err) => swallowChange(err))
+        if (res && typeof (res).catch === 'function') {
+          void (res).catch((err) => swallowChange(err))
         }
       } catch (err) {
         swallowChange(err)

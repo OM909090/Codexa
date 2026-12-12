@@ -1,6 +1,6 @@
 import { createLogger } from '@shared/logger'
 import { KEYS } from '../contracts'
-import { Container } from '../di/Container'
+import type { Container } from '../di/Container'
 
 const log = createLogger('backend')
 

@@ -38,8 +38,8 @@ export async function python(): Promise<string | null> {
       pythonCmd = cmd
       log.info('using python for voice:', cmd)
       return cmd
-    } catch {
-      /* try next */
+    } catch (err) {
+      log.debug('python candidate unavailable:', cmd, err)
     }
   }
   pythonCmd = null

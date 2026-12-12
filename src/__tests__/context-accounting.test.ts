@@ -121,7 +121,7 @@ function harness(opts: ProviderOpts) {
   bus.on('agent:event', (e: unknown) => events.push(e as AgentEvent))
   const memory = new MemoryService(null, new Digests(), () => 5_000)
   const cap: Captured = { requests: [], summaries: 0 }
-  /* eslint-disable @typescript-eslint/no-explicit-any */
+   
   const orch = new Orchestrator(
     provider(opts, cap) as any,
     registry(),
@@ -136,7 +136,7 @@ function harness(opts: ProviderOpts) {
     undefined,
     () => ({ maxSteps: 60, llmCompaction: true, autoResumeMax: 2 }) as any
   )
-  /* eslint-enable @typescript-eslint/no-explicit-any */
+   
   return { orch, memory, events, cap }
 }
 

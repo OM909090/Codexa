@@ -1,4 +1,4 @@
-import { Bot, Context, GrammyError, HttpError } from 'grammy'
+import { Bot, GrammyError, HttpError, type Context } from 'grammy'
 import { run, type RunnerHandle } from '@grammyjs/runner'
 import { fetch as undiciFetch, FormData as UndiciFormData } from 'undici'
 import { readFile } from 'node:fs/promises'
@@ -27,6 +27,7 @@ import { summarizeToolCall, buildStreamStatus } from './messaging/stepStream'
 import { isNoReply } from './whatsapp/waContext'
 import { ReconnectPolicy, raceWithTimeout } from './messaging/lifecycle'
 import { swallow } from '@shared/swallow'
+import { redactSecretsInText } from '../security/EnvScrubber'
 
 const log = createLogger('telegram')
 
@@ -146,6 +147,24 @@ function isForwardableDocument(mime: string, name: string): boolean {
  * is why an upload failure was reported as the diagnostically useless
  * "upload failed: fetch failed". PURE, so it is directly unit-testable.
  */
+/** Redact any Telegram Bot API token embedded in a URL or error string. PURE. */
+export function redactTelegramToken(text: string): string {
+  return redactSecretsInText(text)
+    .replace(/\/bot[^/\s]+\//gi, '/bot[REDACTED]/')
+    .replace(/\bbot\d+:[A-Za-z0-9_-]{10,}\b/g, 'bot[REDACTED]')
+}
+
+/** Validate Telegram `getFile().file_path` against path traversal and URL injection. PURE. */
+export function sanitizeTelegramFilePath(filePath: string): string | null {
+  const trimmed = (filePath ?? '').trim()
+  if (!trimmed || trimmed.length > 512) return null
+  if (trimmed.startsWith('/') || trimmed.includes('\\') || trimmed.includes('?') || trimmed.includes('#')) return null
+  if (!/^[A-Za-z0-9_./-]+$/.test(trimmed)) return null
+  const segments = trimmed.split('/')
+  if (segments.some((s) => s === '' || s === '.' || s === '..')) return null
+  return trimmed
+}
+
 export function describeFetchFailure(err: unknown): string {
   const parts: string[] = []
   const seen = new Set<unknown>()
@@ -161,9 +180,9 @@ export function describeFetchFailure(err: unknown): string {
   }
   if (parts.length === 0) {
     const s = String(err).trim()
-    return s || 'unknown error'
+    return redactTelegramToken(s || 'unknown error')
   }
-  return parts.join(' <- ')
+  return redactTelegramToken(parts.join(' <- '))
 }
 
 /** Transport-failure signatures that indicate a TRANSIENT blip worth retrying. */
@@ -570,38 +589,31 @@ export class TelegramBotService implements ITelegramService {
     bot.command(['reset', 'new'], (ctx) => {
       if (!this.authorize(ctx.chat.id)) {
         log.warn('ignoring /reset from unauthorized chat', ctx.chat.id)
-        return ctx.reply('This assistant is private and not paired with this chat.').catch(() => undefined)
+        return ctx
+          .reply('This assistant is private and not paired with this chat.')
+          .catch((err) => swallow(err, 'telegram.reply_failed', { cmd: 'reset' }))
       }
       // Drop the bridge's own task bookkeeping FIRST so the abort that
       // resetConversation triggers can't surface as a spurious "(no response)"
       // reply for the superseded turn (its `done` event finds no chat mapping).
       this.clearAllTasks()
       try {
-        // `fresh: true` → reuse the ONE telegram session (no new session id),
-        // map the old transcript into the knowledge graph, then wipe it so the
-        // conversation restarts fully clean while durable learnings are kept.
-        // Scoped to THIS chat (matching the per-chat conversationId used by
-        // startTurn), so /reset clears only the chat that asked for it instead of
-        // every Telegram conversation the bot serves.
         this.chat.resetConversation('telegram', String(ctx.chat.id), { fresh: true })
         return ctx.reply('🔄 Started a fresh conversation. Previous context cleared.')
       } catch (err) {
         log.error('telegram /reset failed:', err)
-        return ctx.reply('Sorry — I could not reset the conversation.').catch(() => undefined)
+        return ctx
+          .reply('Sorry — I could not reset the conversation.')
+          .catch((replyErr) => swallow(replyErr, 'telegram.reply_failed', { cmd: 'reset_err' }))
       }
     })
 
-    // `/model` — see or switch the model WITHOUT leaving the chat. The desktop has
-    // a dropdown for this; over Telegram the owner had no way at all to tell which
-    // model was answering, let alone move to a stronger one mid-task.
-    //
-    // Handled entirely here, before any turn starts: it must NOT cost an agent turn
-    // (that would burn tokens on the model to change the model) and it must work
-    // even while a task is running.
     bot.command('model', async (ctx) => {
       if (!this.authorize(ctx.chat.id)) {
         log.warn('ignoring /model from unauthorized chat', ctx.chat.id)
-        await ctx.reply('This assistant is private and not paired with this chat.').catch(() => undefined)
+        await ctx
+          .reply('This assistant is private and not paired with this chat.')
+          .catch((err) => swallow(err, 'telegram.reply_failed', { cmd: 'model' }))
         return
       }
       const arg = stripCommand(ctx.message?.text ?? '')
@@ -618,13 +630,12 @@ export class TelegramBotService implements ITelegramService {
       }
     })
 
-    // `/context` — how full this chat's context window is, from the SAME numbers
-    // the agent budgets against (the `context_breakdown` event), so the report can
-    // never disagree with when compaction actually fires.
     bot.command('context', async (ctx) => {
       if (!this.authorize(ctx.chat.id)) {
         log.warn('ignoring /context from unauthorized chat', ctx.chat.id)
-        await ctx.reply('This assistant is private and not paired with this chat.').catch(() => undefined)
+        await ctx
+          .reply('This assistant is private and not paired with this chat.')
+          .catch((err) => swallow(err, 'telegram.reply_failed', { cmd: 'context' }))
         return
       }
       const model = this.config.get().provider.model.trim()
@@ -742,7 +753,7 @@ export class TelegramBotService implements ITelegramService {
       await onVoice(ctx, a.file_id, a.mime_type || 'audio/mpeg', a.file_name || 'telegram-audio', '[sent an audio clip]')
     })
 
-    this.unsubBus = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
+    this.unsubBus = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev))
 
     // Verify we can actually RECEIVE before claiming "connected". Launching the
     // grammy runner proves nothing about inbound flow — the #1 reason the bot
@@ -763,8 +774,8 @@ export class TelegramBotService implements ITelegramService {
       log.warn('telegram start superseded during verification; discarding this bot')
       try {
         await bot.stop()
-      } catch {
-        /* never started; nothing to stop */
+      } catch (err) {
+        swallow(err, 'telegram.superseded_bot_stop_failed')
       }
       return
     }
@@ -992,11 +1003,13 @@ export class TelegramBotService implements ITelegramService {
 
   private scheduleHealthTick(delayMs: number): void {
     this.healthTimer = setTimeout(() => {
-      void this.healthTick().finally(() => {
-        // Reschedule ONLY while still enabled (stop() nulls the bot + clears the
-        // timer), so the monitor never outlives the bridge.
-        if (this.bot && this.activeEnabled) this.scheduleHealthTick(HEALTH_MONITOR_INTERVAL_MS)
-      })
+      this.healthTick()
+        .catch((err) => swallow(err, 'telegram.health_tick_failed'))
+        .finally(() => {
+          // Reschedule ONLY while still enabled (stop() nulls the bot + clears the
+          // timer), so the monitor never outlives the bridge.
+          if (this.bot && this.activeEnabled) this.scheduleHealthTick(HEALTH_MONITOR_INTERVAL_MS)
+        })
     }, delayMs)
   }
 
@@ -1048,7 +1061,9 @@ export class TelegramBotService implements ITelegramService {
         this.unreachableReported = false
         // Telegram is answering again: deliver anything the outage stranded.
         // Without this, a queued reply waited only on its own retry timer.
-        if (this.outbox.size > 0) void this.flushOutbox()
+        if (this.outbox.size > 0) {
+          this.flushOutbox().catch((err) => swallow(err, 'telegram.outbox_flush_failed'))
+        }
       }
     } finally {
       this.healthTickInFlight = false
@@ -1071,7 +1086,7 @@ export class TelegramBotService implements ITelegramService {
     // already been returned) but COUNTED, so a probe that always fails just
     // after its deadline is no longer indistinguishable from a clean timeout.
     p.catch((err) => swallow(err, 'telegram.rejected_after_timeout', { label, ms }))
-    return Promise.race([p, timeout]).finally(() => { if (timer) clearTimeout(timer) }) as Promise<T>
+    return Promise.race([p, timeout]).finally(() => { if (timer) clearTimeout(timer) })
   }
 
   /**
@@ -1172,7 +1187,7 @@ export class TelegramBotService implements ITelegramService {
     log.info(`telegram: scheduling polling restart in ${delayMs}ms (${reason})`)
     const timer = setTimeout(() => {
       this.restartTimer = null
-      void this.restartPolling()
+      this.restartPolling().catch((err) => swallow(err, 'telegram.restart_polling_failed'))
     }, delayMs)
     // Never hold the event loop open just to retry a poll.
     timer.unref?.()
@@ -1233,7 +1248,7 @@ export class TelegramBotService implements ITelegramService {
       this.conflictReported = false
       this.setHealth('connected')
       // The poll is live again — deliver anything the outage stranded.
-      void this.flushOutbox()
+      this.flushOutbox().catch((err) => swallow(err, 'telegram.outbox_flush_failed'))
     }, POLL_CONFIRM_MS)
     timer.unref?.()
     this.confirmTimer = timer
@@ -1681,8 +1696,8 @@ export class TelegramBotService implements ITelegramService {
             extractionStatus: 'unsupported',
             embeddingStatus: 'pending',
           })
-        } catch {
-          // Swallowed by design.
+        } catch (err) {
+          swallow(err, 'telegram.asset_register_failed')
         }
       }
     }
@@ -1817,14 +1832,14 @@ export class TelegramBotService implements ITelegramService {
     for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
       try {
         const file = await bot.api.getFile(fileId)
-        const filePath = file.file_path
-        if (!filePath) return null // no downloadable path → permanent, don't retry
+        const safePath = sanitizeTelegramFilePath(file.file_path ?? '')
+        if (!safePath) return null // missing or invalid path → permanent, don't retry
         // Telegram advertises the size — an oversized file is a PERMANENT skip.
         if (file.file_size && file.file_size > MAX_INBOUND_IMAGE_BYTES) {
           log.warn('inbound telegram media skipped (oversize)', { fileSize: file.file_size, cap: MAX_INBOUND_IMAGE_BYTES })
           return null
         }
-        const url = `https://api.telegram.org/file/bot${token}/${filePath}`
+        const url = `https://api.telegram.org/file/bot${token}/${safePath}`
         const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(45_000) })
         if (!res.ok) throw new Error(`file fetch HTTP ${res.status}`)
         let buf: Buffer
@@ -1847,7 +1862,7 @@ export class TelegramBotService implements ITelegramService {
         if (attempt < ATTEMPTS) await new Promise((r) => setTimeout(r, 500 * attempt))
       }
     }
-    log.warn(`inbound telegram media download failed after ${ATTEMPTS} attempts`, lastErr)
+    log.warn(`inbound telegram media download failed after ${ATTEMPTS} attempts: ${redactTelegramToken(describeFetchFailure(lastErr))}`)
     return null
   }
 
@@ -2002,7 +2017,7 @@ export class TelegramBotService implements ITelegramService {
     if (!st.timer) {
       st.timer = setTimeout(() => {
         st.timer = null
-        void this.flushStatus(taskId)
+        this.flushStatus(taskId).catch((err) => swallow(err, 'telegram.flush_status_failed', { taskId }))
       }, TelegramBotService.STREAM_DEBOUNCE_MS)
     }
   }
@@ -2294,7 +2309,7 @@ export class TelegramBotService implements ITelegramService {
     try {
       const timer = setTimeout(() => {
         this.outboxTimer = null
-        void this.flushOutbox()
+        this.flushOutbox().catch((err) => swallow(err, 'telegram.outbox_flush_failed'))
       }, TelegramBotService.OUTBOX_RETRY_MS)
       this.outboxTimer = timer
       // Never hold the event loop open just to retry a reply.

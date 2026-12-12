@@ -246,11 +246,11 @@ export class LiveVoiceEngine implements IVoiceEngine {
     )
     // Only OUR turn's stream becomes speech: a background typed turn, a channel
     // reply or a background task is never spoken into the room.
-    this.unsubs.push(bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent)))
+    this.unsubs.push(bus.on('agent:event', (ev) => this.onAgentEvent(ev)))
     this.unsubs.push(bus.on('settings:changed', () => this.onSettingsChanged()))
     this.unsubs.push(
       bus.on('workspace:active-changed', (w) => {
-        if (typeof w === 'string') this.activeWorkspace = w as WorkspaceId
+        if (typeof w === 'string') this.activeWorkspace = w
       })
     )
     // Task status changes move the island's "N tasks working" count. Tool-by-tool

@@ -310,7 +310,7 @@ describe('BUG-017 — lockdown CSP header injection deduplicates case-insensitiv
       pathToFileURL('/opt/codexa/out/renderer/island.html').href
     ]
 
-    const appPage = prodEntries[0]
+    const appPage = prodEntries[0] ?? ''
     const appAsset = pathToFileURL('/opt/codexa/out/renderer/assets/main.js').href
     const evilFile = 'file:///tmp/evil/renderer/index.html'
     const oauthUrl = 'https://accounts.google.com/o/oauth2/v2/auth'

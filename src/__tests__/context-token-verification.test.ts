@@ -159,7 +159,7 @@ describe('Runtime verification — context window + token consumption per worksp
     const caps = svc.capabilitiesFor() // no arg → the default the assistant uses
     const window = svc.contextWindowFor()
 
-    // eslint-disable-next-line no-console
+     
     console.log(`\n[default-model] resolved=${caps.model} contextWindow=${window} (fallback would be ${DEFAULT_CONTEXT_WINDOW})`)
 
     expect(caps.model).toBe(EXPECTED_DEFAULT_MODEL)
@@ -227,7 +227,7 @@ describe('Runtime verification — context window + token consumption per worksp
       // conversation each round (quadratic growth) — the over-consumption case.
       const cumulativeUnbounded = rawConversation.reduce((a, b) => a + b, 0)
 
-      // eslint-disable-next-line no-console
+       
       console.log(
         `\n[${workspace}] window=${window} peakSent=${peak} lastSent=${last} rawConvAtEnd=${rawPeak}` +
           `\n  per-call sent (tokens): ${perCallInput.join(', ')}` +

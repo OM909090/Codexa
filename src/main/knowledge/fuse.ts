@@ -98,18 +98,37 @@ const clamp01 = (n: number): number => (Number.isFinite(n) ? Math.min(1, Math.ma
  * character after the final `+`. Boundaries are therefore applied conditionally,
  * per edge, based on whether that edge is a word character.
  */
-function matchesWord(haystack: string, token: string): boolean {
-  if (!haystack || !token) return false
+const MAX_WORD_REGEX_CACHE = 512
+const wordRegexCache = new Map<string, RegExp | null>()
+
+function wordRegexFor(token: string): RegExp | null {
+  const cached = wordRegexCache.get(token)
+  if (cached !== undefined) return cached
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const left = /^\w/.test(token) ? '\\b' : ''
   const right = /\w$/.test(token) ? '\\b' : ''
+  let compiled: RegExp | null
   try {
-    return new RegExp(`${left}${escaped}${right}`).test(haystack)
-  } catch {
-    // A pattern that still fails to compile falls back to the substring test
-    // rather than dropping the token entirely — degraded precision beats no match.
-    return haystack.includes(token)
+    compiled = new RegExp(`${left}${escaped}${right}`)
+  } catch (err) {
+    void err
+    compiled = null
   }
+  if (wordRegexCache.size >= MAX_WORD_REGEX_CACHE) {
+    const oldest = wordRegexCache.keys().next().value
+    if (oldest !== undefined) wordRegexCache.delete(oldest)
+  }
+  wordRegexCache.set(token, compiled)
+  return compiled
+}
+
+function matchesWord(haystack: string, token: string): boolean {
+  if (!haystack || !token) return false
+  const re = wordRegexFor(token)
+  if (re) return re.test(haystack)
+  // A pattern that failed to compile falls back to the substring test
+  // rather than dropping the token entirely — degraded precision beats no match.
+  return haystack.includes(token)
 }
 
 /**

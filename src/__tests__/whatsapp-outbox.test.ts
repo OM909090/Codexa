@@ -189,7 +189,7 @@ function inbound(jid: string, text: string, id: string): Record<string, unknown>
 
 /** Simulate one inbound message from `jid` and await its per-JID lane. */
 async function deliver(bridge: WhatsAppBridge, jid: string, text = 'hello', id = `m-${Math.random()}`): Promise<void> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   const b = bridge as any
   b.onInbound(inbound(jid, text, id))
   const lane = b.lanes.get(jid) as Promise<void> | undefined
@@ -254,7 +254,7 @@ describe('WhatsApp corrupted-session quarantine', () => {
     await deliver(bridge, JID_BAD)
     await deliver(bridge, JID_BAD)
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     expect((bridge as any).quarantined.has(JID_BAD)).toBe(true)
     expect(store.contacts.get(JID_BAD)?.quarantined).toBe(true)
     await bridge.stop()
@@ -264,7 +264,7 @@ describe('WhatsApp corrupted-session quarantine', () => {
     const chat2 = new FakeChat(bus2, () => 'error')
     const bridge2 = new WhatsAppBridge(makeConfig(), chat2 as unknown as IChatService, bus2, store)
     await bridge2.start()
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     expect((bridge2 as any).quarantined.has(JID_BAD)).toBe(true)
 
     // Auto-reply stays stopped for the quarantined JID after the restart.
@@ -284,12 +284,12 @@ describe('WhatsApp corrupted-session quarantine', () => {
     await deliver(bridge, JID_BAD)
     await deliver(bridge, JID_BAD)
     await deliver(bridge, JID_BAD)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     expect((bridge as any).quarantined.has(JID_BAD)).toBe(true)
 
     // Owner clears the hold via the existing pause control.
     bridge.setPaused(JID_BAD, false)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     expect((bridge as any).quarantined.has(JID_BAD)).toBe(false)
     expect(store.contacts.get(JID_BAD)?.quarantined).toBe(false)
 
@@ -309,7 +309,7 @@ describe('WhatsApp corrupted-session quarantine', () => {
     await deliver(bridge, JID_BAD)
     await deliver(bridge, JID_BAD)
     await deliver(bridge, JID_BAD)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     expect(b.quarantined.has(JID_BAD)).toBe(true)
 
@@ -397,7 +397,7 @@ describe('WhatsApp inbound dead-letter', () => {
     await bridge.start()
     vi.useFakeTimers()
     try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const b = bridge as any
       b.onInbound(inbound(JID_GOOD, 'slow one', 'm-timeout-1'))
       const lane = b.lanes.get(JID_GOOD) as Promise<void> | undefined
@@ -540,7 +540,7 @@ function interleave<T>(perKey: Map<string, T[]>, rng: () => number): T[] {
  *  enqueued back-to-back, exercising real per-lane interleaving), exactly as
  *  Baileys delivers a `messages.upsert` event. */
 function injectBatch(bridge: WhatsAppBridge, batch: Array<{ jid: string; text: string }>): void {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   const b = bridge as any
   // Each message is a separate bridge event (no Baileys-style batch), delivered
   // back-to-back so per-JID FIFO interleaving is still exercised.
@@ -551,7 +551,7 @@ function injectBatch(bridge: WhatsAppBridge, batch: Array<{ jid: string; text: s
  *  their tail resolves). The `setTimeout(0)` between passes lets FakeChat's
  *  terminal `agent:event` (scheduled on a macrotask) fire and release the lane. */
 async function drainLanes(bridge: WhatsAppBridge): Promise<void> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   const b = bridge as any
   for (let i = 0; i < 5000 && b.lanes.size > 0; i++) {
     await Promise.all([...(b.lanes.values() as Iterable<Promise<void>>)])
@@ -628,7 +628,7 @@ describe('WhatsApp Property 10 preservation — healthy JIDs & transport unchang
 
       // (a) No healthy JID is quarantined; no quarantine error is reported.
       for (const jid of jids) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+         
         expect((bridge as any).quarantined.has(jid), `iter ${iter}: ${jid} wrongly quarantined`).toBe(false)
       }
       expect(appErrors.filter((e) => e.code === 'whatsapp.quarantined')).toHaveLength(0)
@@ -679,7 +679,7 @@ describe('WhatsApp Property 10 preservation — healthy JIDs & transport unchang
 
       // The poisoned JID quarantines exactly once, resets its own conversation,
       // and reports it loudly — the buggy path (C(X)) still behaves per Property 9.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       expect((bridge as any).quarantined.has(poisoned), `iter ${iter}: poisoned not quarantined`).toBe(true)
       expect(appErrors.filter((e) => e.code === 'whatsapp.quarantined')).toHaveLength(1)
       expect(chat.resetCalls).toContainEqual({ workspace: 'whatsapp', conversationId: poisoned })
@@ -687,7 +687,7 @@ describe('WhatsApp Property 10 preservation — healthy JIDs & transport unchang
       // ISOLATION (Property 10): every healthy JID is untouched — never
       // quarantined, and all its turns ran in per-JID FIFO order.
       for (const jid of healthy) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+         
         expect((bridge as any).quarantined.has(jid), `iter ${iter}: healthy ${jid} wrongly quarantined`).toBe(false)
         expect(startTextsFor(chat, jid), `iter ${iter}: healthy ${jid} FIFO`).toEqual(healthyExpected.get(jid))
       }
@@ -753,7 +753,7 @@ describe('WhatsApp Property 10 preservation — healthy JIDs & transport unchang
     await deliver(bridge, JID_BAD, 'p1', 'b-1')
     await deliver(bridge, JID_BAD, 'p2', 'b-2')
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     expect((bridge as any).quarantined.has(JID_BAD)).toBe(true)
 
     const outbox = new Map(store.listOutbound().map((o) => [o.jid, o.texts]))
@@ -762,7 +762,7 @@ describe('WhatsApp Property 10 preservation — healthy JIDs & transport unchang
     // … while the healthy JID's outbox is completely untouched — the poisoned
     //     JID's failures + quarantine never bled into another lane (Property 10).
     expect(outbox.has(JID_GOOD)).toBe(false)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     expect((bridge as any).quarantined.has(JID_GOOD)).toBe(false)
 
     // The healthy JID still replies normally after the other JID is quarantined.

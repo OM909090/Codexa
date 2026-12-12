@@ -21,7 +21,9 @@ import { CallOrchestrator, DEFAULT_CALL_POLICY } from '../src/main/calls/CallOrc
 import { createAgentDirectory } from '../src/main/calls/defaults'
 import { EventBus } from '../src/main/core/EventBus'
 
-const argPort = Number(process.argv[process.argv.indexOf('--port') + 1] ?? 8787)
+const portFlagIdx = process.argv.indexOf('--port')
+const argPort = portFlagIdx >= 0 ? Number(process.argv[portFlagIdx + 1] ?? 8787) : 8787
+const host = process.argv.includes('--lan') ? '0.0.0.0' : (process.env.HOST?.trim() || '127.0.0.1')
 
 /** The shipped v34 call DDL, kept in step with DatabaseService.ts. */
 const DDL = `
@@ -105,7 +107,7 @@ const gateway = new CallGatewayServer({
   repo,
   directory: createAgentDirectory(),
   bus,
-  host: '0.0.0.0',
+  host,
   port: Number.isFinite(argPort) && argPort > 0 ? argPort : 8787
 })
 
@@ -115,7 +117,7 @@ async function main(): Promise<void> {
 
   console.log('')
   console.log('  Codexa Voice Gateway')
-  console.log(`  listening   http://0.0.0.0:${port}`)
+  console.log(`  listening   http://${host}:${port}`)
   console.log(`  health      http://127.0.0.1:${port}/v1/health`)
   console.log(`  pair code   ${code}`)
   console.log(`  expires in  ${Math.round((expiresAt - Date.now()) / 1000)}s (single use)`)

@@ -565,10 +565,11 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
     // Held in a ref (declared at hook scope) because the agent-event listener in
     // the effect above has to read it to reject another session's numbers.
     const shownSession = shownSessionId
+    const genRef = hydrateGen
     const unsubCreated = codexa.onSessionCreated((id) => {
       if (parseSessionWorkspace(id) !== workspace) return
       // Supersede any hydrate in flight — this is a brand-new empty window.
-      hydrateGen.current++
+      genRef.current++
       shownSession.current = id
       reset()
     })
@@ -592,7 +593,7 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
       })
     })
     return () => {
-      hydrateGen.current++
+      genRef.current++
       unsubCreated()
       unsubHistory()
     }

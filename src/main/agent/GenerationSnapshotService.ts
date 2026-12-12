@@ -425,7 +425,7 @@ export class GenerationSnapshotService {
       try {
         safePath = this.paths.validate(target.path)
       } catch (err) {
-        swallow('generation-snapshots', 'applyHunks:validatePath', err, { path: target.rel })
+        swallow(err, 'generation-snapshots:applyHunks:validatePath', { path: target.rel })
         return {
           applied: -1,
           conflicts: [{ path: target.rel, reason: 'is outside the workspace or blocked.' }],
@@ -626,7 +626,7 @@ export class GenerationSnapshotService {
         try {
           safePath = this.paths.validate(f.path)
         } catch (err) {
-          swallow('generation-snapshots', 'applyInner:validatePath', err, { path: f.rel })
+          swallow(err, 'generation-snapshots:applyInner:validatePath', { path: f.rel })
           refusals.push({ path: f.rel, reason: 'is outside the workspace or blocked, so it can\u2019t be safely restored.' })
           continue
         }

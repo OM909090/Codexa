@@ -250,7 +250,7 @@ export class KnowledgeFabricBridge implements IKnowledgeFabricBridge {
     // full reply shouldn't discard the answer LightRAG asked for.
     if (errored && !text) return sendJson(res, 502, { error: { message: errored } })
     const model =
-      this.provider.activeModelInfo?.()?.id ?? (typeof body.model === 'string' ? (body.model as string) : 'codexa')
+      this.provider.activeModelInfo?.()?.id ?? (typeof body.model === 'string' ? (body.model) : 'codexa')
     return sendJson(res, 200, {
       id: `chatcmpl-${Date.now()}`,
       object: 'chat.completion',
@@ -286,7 +286,7 @@ export class KnowledgeFabricBridge implements IKnowledgeFabricBridge {
     if (!vecs || vecs.length !== inputs.length) {
       return sendJson(res, 503, { error: { message: 'local embeddings unavailable' } })
     }
-    const model = typeof body.model === 'string' && body.model ? (body.model as string) : 'bge-small-en-v1.5'
+    const model = typeof body.model === 'string' && body.model ? (body.model) : 'bge-small-en-v1.5'
     return sendJson(res, 200, {
       object: 'list',
       data: vecs.map((v, i) => ({ object: 'embedding', index: i, embedding: Array.from(v) })),
@@ -362,7 +362,7 @@ function toChatMessage(m: unknown): ChatMessage {
 
 function coerceRole(r: unknown): ChatRole {
   const s = String(r ?? '').toLowerCase()
-  return (s === 'system' || s === 'assistant' || s === 'user' ? s : 'user') as ChatRole
+  return (s === 'system' || s === 'assistant' || s === 'user' ? s : 'user')
 }
 
 /** OpenAI content is a string OR an array of parts ({type:'text',text}). */

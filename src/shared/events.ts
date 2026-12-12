@@ -1,17 +1,34 @@
 import type {
   ActivitySnapshot,
+  AgentCommRecord,
+  AgentControl,
   AgentEvent,
   AppError,
+  BrowserFrame,
   ChannelHealth,
   IslandState,
+  OpenFile,
   ReportedIssue,
   ToolFailure,
+  VoiceNotice,
   VoiceState,
+  WhatsAppContact,
+  WhatsAppMessage,
+  WhatsAppState,
   WorkspaceId
 } from './types'
 import type { Settings } from './settings'
-import type { UpdateInfo } from './ipc'
+import type {
+  AskRequest,
+  BackgroundCommandView,
+  Episode,
+  SessionMessage,
+  ToolApprovalRequest,
+  UpdateInfo
+} from './ipc'
 import type { CallStatus } from './callModel'
+import type { GitChangedEvent } from './gitTypes'
+import type { TeamSummary } from './team'
 
 /**
  * The internal main-process event bus contract. Services emit these; the
@@ -20,7 +37,7 @@ import type { CallStatus } from './callModel'
  */
 export interface BusEvents {
   'agent:event': (event: AgentEvent) => void
-  'agent:control': (control: import('./types').AgentControl) => void
+  'agent:control': (control: AgentControl) => void
   'island:state': (state: IslandState) => void
   'voice:state': (state: VoiceState) => void
   /**
@@ -72,7 +89,7 @@ export interface BusEvents {
    * speak. Deliberately separate from `voice:transcript` so it isn't confused
    * with an ASR result.
    */
-  'voice:notice': (notice: import('./types').VoiceNotice) => void
+  'voice:notice': (notice: VoiceNotice) => void
   /**
    * The live voice runtime SPOKE a between-turn update (a background task's
    * news) in a conversation. It is also recorded in that conversation's
@@ -98,8 +115,8 @@ export interface BusEvents {
   'issue:reported': (issue: ReportedIssue) => void
   'workspace:active-changed': (workspace: WorkspaceId) => void
   'mcp:tools-changed': () => void
-  'browser:frame': (frame: import('./types').BrowserFrame) => void
-  'tool:approval-request': (req: import('./ipc').ToolApprovalRequest) => void
+  'browser:frame': (frame: BrowserFrame) => void
+  'tool:approval-request': (req: ToolApprovalRequest) => void
   /**
    * A pending approval was resolved WITHOUT a user response — its task was
    * cancelled, or a duplicate request for the same tool call superseded it.
@@ -113,7 +130,7 @@ export interface BusEvents {
    * RendererFanout forwards it so the UI shows a form; the owner's answers return
    * via the `ask:respond` IPC. See {@link import('./ipc').AskRequest}.
    */
-  'ask:request': (req: import('./ipc').AskRequest) => void
+  'ask:request': (req: AskRequest) => void
   /**
    * A pending ask was resolved WITHOUT a submitted answer — auto-picked to the
    * recommended options on timeout, or its task was cancelled. The renderer uses
@@ -144,7 +161,7 @@ export interface BusEvents {
    */
   'session:history': (
     sessionId: string,
-    messages: import('./ipc').SessionMessage[],
+    messages: SessionMessage[],
     reason?: 'revert'
   ) => void
   /**
@@ -156,9 +173,9 @@ export interface BusEvents {
    * exactly what silently broke the Telegram/WhatsApp bridges after a delete.
    */
   'session:deleted': (sessionId: string) => void
-  'whatsapp:state': (state: import('./types').WhatsAppState) => void
-  'whatsapp:contacts': (contacts: import('./types').WhatsAppContact[]) => void
-  'whatsapp:message': (message: import('./types').WhatsAppMessage) => void
+  'whatsapp:state': (state: WhatsAppState) => void
+  'whatsapp:contacts': (contacts: WhatsAppContact[]) => void
+  'whatsapp:message': (message: WhatsAppMessage) => void
   /** A gateway relay actually DELIVERED a message to a resolved contact JID —
    *  lets the agent-comm layer pin the recipient so their later reply can be
    *  reported back to the workspace agent that asked (the async round-trip). */
@@ -182,7 +199,7 @@ export interface BusEvents {
    * forwarded to the renderer) — the knowledge domain listens to enrich the
    * graph with task/error/outcome nodes off the ReAct loop.
    */
-  'episode:recorded': (episode: import('./ipc').Episode) => void
+  'episode:recorded': (episode: Episode) => void
   /** The marketplace changed (install/uninstall/enable/status) → renderer refresh. */
   'marketplace:changed': () => void
   /**
@@ -212,7 +229,7 @@ export interface BusEvents {
    * sees the traffic + gets a notification, and cached so a late-mounting view
    * can seed its list.
    */
-  'agent:comm': (record: import('./types').AgentCommRecord) => void
+  'agent:comm': (record: AgentCommRecord) => void
   /**
    * A schedule fired or a scheduled run settled — the Control Room re-pulls
    * the schedule ledger live. Payload is empty; the getters carry the data.
@@ -228,7 +245,7 @@ export interface BusEvents {
    * explicit open_file). Forwarded to the renderer, which reveals the right-side
    * 'files' surface and renders the payload (pdf/image/html/docx/markdown/text).
    */
-  'file:open': (file: import('./types').OpenFile) => void
+  'file:open': (file: OpenFile) => void
   /**
    * A path inside a WATCHED project root changed on disk — by the agent, by a
    * shell command, by another editor, or by the user. Forwarded to the renderer
@@ -241,13 +258,13 @@ export interface BusEvents {
    * operation, a fetch, or working-tree files (see GitWatcher). Forwarded so the
    * Git workspace refreshes exactly what moved instead of polling.
    */
-  'git:changed': (payload: import('./gitTypes').GitChangedEvent) => void
+  'git:changed': (payload: GitChangedEvent) => void
   /**
    * A subagent team changed (launched, a member moved stage, posted to the
    * board, changed a file, finished). Forwarded so the launch card, the
    * drill-in header and the Agent Territory page update live.
    */
-  'team:changed': (payload: import('./team').TeamSummary) => void
+  'team:changed': (payload: TeamSummary) => void
   /**
    * A subagent team was permanently deleted. Forwarded so every renderer window
    * removes it from its live team store without waiting for a manual refresh.
@@ -258,7 +275,7 @@ export interface BusEvents {
    * after its timeout, finished, or was terminated). The renderer keeps a
    * compact strip of them above the composer.
    */
-  'background:changed': (payload: { commands: import('./ipc').BackgroundCommandView[] }) => void
+  'background:changed': (payload: { commands: BackgroundCommandView[] }) => void
   /**
    * A workspace's `whiteboard.tldr` changed on disk (the agent drew via the
    * tldraw MCP server / file tools, or another writer touched it). Forwarded to

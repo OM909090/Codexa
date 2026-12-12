@@ -44,9 +44,12 @@ export function splitSentences(text: string): string[] {
   // Fold a stranded too-short FINAL fragment back into its predecessor (the
   // forward-merge above can't reach a trailing fragment) so we never ship a
   // lone "Ok." with an audible seam.
-  if (merged.length > 1 && merged[merged.length - 1]!.length < MIN_UNIT_CHARS) {
-    const tail = merged.pop()!
-    merged[merged.length - 1] = `${merged[merged.length - 1]} ${tail}`.trim()
+  const lastUnit = merged[merged.length - 1]
+  if (merged.length > 1 && lastUnit !== undefined && lastUnit.length < MIN_UNIT_CHARS) {
+    const tail = merged.pop()
+    if (tail !== undefined) {
+      merged[merged.length - 1] = `${merged[merged.length - 1]} ${tail}`.trim()
+    }
   }
 
   const out: string[] = []

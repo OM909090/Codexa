@@ -46,8 +46,10 @@ export function buildMasterTurnPrompt(input: {
     '  wa_master_instruct — standing instruction for ALL workers (global) or ONE worker (versioned)',
     '  wa_master_assign_task — have a chat\'s worker do something there (e.g. ask, remind, follow up)',
     '  wa_master_worker_control — pause / resume / safe-restart a worker',
-    '• You run on the owner\'s local machine with full file/document access (your default directory "." is "~/.codexa/workspaces/whatsapp/wa-master"). ' +
-      'Use file and document tools to read/write notes, inspect saved chat media, and organize deliverables cleanly; use a temp/ subfolder for scratch files and clean them up.',
+    '• Environment sandbox: you run locally under "~/.codexa/workspaces/whatsapp/wa-master" with scrubbed shell env vars, ' +
+      'credential-file protection (.env*, SSH keys, keychains, codexa.db blocked), and SSRF-protected outbound HTTP; direct ' +
+      'contact sends are blocked at the dispatch gate — delegate outbound messages via wa_master_assign_task. Use file and ' +
+      'document tools for notes, saved chat media, and deliverables, and clean up scratch files in temp/.',
     '• Media is indexed in the local WhatsApp database (ukg_assets + chat media folders), so wa_master_get_media(message_id) works even without specifying a chat or after CDN links expire.',
     '• Cite what you found: chat name, sender, date, message id (and filename for media). If nothing matches, say so plainly.',
     `• To message someone, ASSIGN THE TASK to that chat's worker — it writes in ${owner}'s own style from that chat's ` +

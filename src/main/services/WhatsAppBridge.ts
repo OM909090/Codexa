@@ -30,7 +30,7 @@ import {
   buildWhatsAppTurnPrompt,
   isNoReply,
   renderOwnerVoiceBlock,
-  selectContextLines,
+  type selectContextLines,
   type WaContextMessage,
   type WaTurnSender
 } from './whatsapp/waContext'
@@ -89,6 +89,13 @@ import {
   probeForWire,
   type TurnGateContext
 } from './whatsapp/turnProbe'
+import {
+  parseMediaStatePayload,
+  parsePendingMediaPayload,
+  parseMasterManifestPayload,
+  parseMasterSessionMessagesPayload,
+  selectBudgetedContextLines
+} from './whatsapp/waBridgeHelpers'
 import {
   MAX_INBOUND_MEDIA_BYTES,
   MAX_VIEW_MEDIA_BYTES,
@@ -614,7 +621,8 @@ export class WhatsAppBridge implements IWhatsAppService {
       const row = this.deps.ingestion?.getAssetByStorageRef?.(absPath)
       const hash = row?.content_hash
       return typeof hash === 'string' && hash ? hash : null
-    } catch {
+    } catch (err) {
+      swallow(err, 'whatsapp.lookup_asset_hash_failed')
       return null
     }
   }
@@ -651,7 +659,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         (typeof row.contactId === 'string' ? row.contactId : undefined) ??
         (typeof row.groupId === 'string' ? row.groupId : undefined)
       return owner !== undefined && normalizeJid(owner) === resolved
-    } catch {
+    } catch (err) {
+      swallow(err, 'whatsapp.is_media_saved_failed')
       return false
     }
   }
@@ -674,7 +683,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       })
     }
     this.transcripts?.resume()
-    if (!this.unsubBus) this.unsubBus = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
+    if (!this.unsubBus) this.unsubBus = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev))
     // BOOT CATCH-UP (works offline): the Go bridge keeps writing its synced
     // store even while the app is closed, so on every boot we re-sync contacts
     // + history + transcripts STRAIGHT FROM DISK — no socket needed. This is
@@ -789,7 +798,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.clearSyncTimer()
     this.cancelTrackedTasks()
     this.transcripts?.stop()
-    if (this.runtime) await this.runtime.stop().catch(() => undefined)
+    if (this.runtime) await this.runtime.stop().catch((err) => swallow(err, 'whatsapp.runtime_stop_failed'))
     // The channel is going down — surface the transition on the health spine.
     this.setStatus('disconnected')
   }
@@ -803,7 +812,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       await this.connect().catch((err) => log.error('whatsapp reconfigure connect failed', err))
     } else {
       this.clearSyncTimer()
-      if (this.runtime) await this.runtime.stop().catch(() => undefined)
+      if (this.runtime) await this.runtime.stop().catch((err) => swallow(err, 'whatsapp.reconfigure_stop_failed'))
       this.setStatus('disconnected')
     }
   }
@@ -846,7 +855,7 @@ export class WhatsAppBridge implements IWhatsAppService {
   async disconnect(): Promise<void> {
     this.activeEnabled = false
     this.clearSyncTimer()
-    if (this.runtime) await this.runtime.wipe().catch(() => undefined)
+    if (this.runtime) await this.runtime.wipe().catch((err) => swallow(err, 'whatsapp.runtime_wipe_failed'))
     this.me = undefined
     this.qr = undefined
     // The store file is being wiped; drop the reader so nothing reads a deleted db.
@@ -881,8 +890,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (this.mcp) {
       try {
         await this.mcp.disconnect('whatsapp')
-      } catch {
-        /* best-effort */
+      } catch (err) {
+        swallow(err, 'whatsapp.mcp_disconnect_failed')
       }
     }
     this.mcpRegistered = false
@@ -928,7 +937,8 @@ export class WhatsAppBridge implements IWhatsAppService {
       args: ['--directory', this.runtime.serverDir, 'run', 'main.py'],
       env: {
         WHATSAPP_API_BASE_URL: this.runtime.apiBaseUrl,
-        WHATSAPP_MESSAGES_DB: this.runtime.messagesDbPath
+        WHATSAPP_MESSAGES_DB: this.runtime.messagesDbPath,
+        WA_BRIDGE_TOKEN: this.runtime.authToken
       },
       workspaces: MCP_WORKSPACES,
       toolDeny: MCP_TOOL_DENY,
@@ -952,7 +962,8 @@ export class WhatsAppBridge implements IWhatsAppService {
             this.qr = url
             this.setStatus('qr')
           })
-          .catch(() => {
+          .catch((err) => {
+            swallow(err, 'whatsapp.qr_render_failed', {}, 'warn')
             this.qr = undefined
             this.setStatus('qr')
           })
@@ -967,7 +978,7 @@ export class WhatsAppBridge implements IWhatsAppService {
           this.setStatus('connected')
           log.info('whatsapp connected as', this.me.name)
         }
-        void this.onConnected()
+        void this.onConnected().catch((err) => swallow(err, 'whatsapp.on_connected_failed', {}, 'warn'))
         break
       case 'logged_out':
         this.me = undefined
@@ -1044,7 +1055,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       case 'history_synced':
         // One serialized pass (not three racing ones): contacts first so the
         // backfill + transcript labels resolve against fresh names.
-        void this.runStoreSync('history_synced')
+        void this.runStoreSync('history_synced').catch((err) => swallow(err, 'whatsapp.history_sync_failed', {}, 'warn'))
         break
       case 'message':
         // MEDIA FLOW proof (probe 3): an inbound message traversed the whole
@@ -1070,7 +1081,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.flushOutbound()
     await this.runStoreSync('connected')
     this.ensureWorkersForKnownChats()
-    void this.deepHistorySync()
+    void this.deepHistorySync().catch((err) => swallow(err, 'whatsapp.deep_history_sync_failed', {}, 'warn'))
     void this.sweepRecentMedia().catch((err) => log.warn('whatsapp media auto-download sweep failed', err))
   }
 
@@ -1109,7 +1120,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (!force && now - this.lastTranscriptSweep < TRANSCRIPT_SWEEP_COOLDOWN_MS) {
       // Coalesce: one more sweep once the cooldown passes.
       const wait = TRANSCRIPT_SWEEP_COOLDOWN_MS - (now - this.lastTranscriptSweep)
-      setTimeout(() => void this.sweepTranscripts(true), wait).unref?.()
+      setTimeout(() => void this.sweepTranscripts(true).catch((err) => swallow(err, 'whatsapp.transcript_sweep_failed', {}, 'warn')), wait).unref?.()
       return 0
     }
     this.lastTranscriptSweep = now
@@ -1177,7 +1188,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         .listChats({ withMessagesOnly: true })
         .map((c) => c.jid)
         .filter((j) => j && !isBroadcastJid(j))
-      let pending = all.filter((j) => !this.historyRequested.has(j as string))
+      let pending = all.filter((j) => !this.historyRequested.has(j))
       if (pending.length === 0 && all.length > 0) {
         // Rotation complete: start the next pass so older chats keep deepening
         // instead of stalling after the first 40.
@@ -1188,9 +1199,9 @@ export class WhatsAppBridge implements IWhatsAppService {
       const chats = pending.slice(0, DEEP_HISTORY_MAX_CHATS)
       for (const jid of chats) {
         if (!this.isConnected() || !this.runtime) break
-        this.historyRequested.add(jid as string)
-        const res = await this.runtime.requestHistory(jid as string, DEEP_HISTORY_BATCH)
-        if (!res.ok) logEvent('whatsapp', 'history.request_failed', { jid: redactJid(jid as string), reason: res.message }, 'debug')
+        this.historyRequested.add(jid)
+        const res = await this.runtime.requestHistory(jid, DEEP_HISTORY_BATCH)
+        if (!res.ok) logEvent('whatsapp', 'history.request_failed', { jid: redactJid(jid), reason: res.message }, 'debug')
         await new Promise((r) => setTimeout(r, DEEP_HISTORY_SPACING_MS))
       }
     } catch (err) {
@@ -1243,7 +1254,8 @@ export class WhatsAppBridge implements IWhatsAppService {
           let got: unknown = null
           try {
             got = await this.fetchMedia(jid, m.id, { kind: m.mediaType, filename: m.filename })
-          } catch {
+          } catch (err) {
+            swallow(err, 'whatsapp.sweep_fetch_media_failed')
             got = null
           }
           if (!got) {
@@ -1375,8 +1387,8 @@ export class WhatsAppBridge implements IWhatsAppService {
             // A live-written quote is never clobbered (see updateMessageQuote).
             try {
               this.store?.updateMessageQuote?.(jid, m.id, m.quoted)
-            } catch {
-              /* best-effort backfill */
+            } catch (err) {
+              swallow(err, 'whatsapp.quote_backfill_failed')
             }
           }
         }
@@ -1548,7 +1560,8 @@ export class WhatsAppBridge implements IWhatsAppService {
       const n = this.reader?.countMessages(jid) ?? 0
       if (n > 0) return n
       return this.store?.listMessages(jid).length ?? 0
-    } catch {
+    } catch (err) {
+      swallow(err, 'whatsapp.archive_count_failed')
       return 0
     }
   }
@@ -1658,7 +1671,9 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (dir.hold) {
         if (active) {
           this.setPaused(gjid, true)
-          void this.send(gjid, `Okay — holding here. Mention me with "@${tag || 'me'} _resume" to bring me back.`)
+          void this.send(gjid, `Okay — holding here. Mention me with "@${tag || 'me'} _resume" to bring me back.`).catch((err) =>
+            swallow(err, 'whatsapp.group_hold_send_failed', {}, 'warn')
+          )
         }
         return
       }
@@ -1670,7 +1685,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         (dir.resume
           ? '(they tagged you with _resume — you are active in this group again; acknowledge briefly)'
           : '(they tagged you without a message — greet briefly and ask what they need)')
-      void this.refreshGroupInfo(gjid)
+      void this.refreshGroupInfo(gjid).catch((err) => swallow(err, 'whatsapp.refresh_group_info_failed'))
       this.touchWorker(gjid, 'group', evt.chatName || this.contactMap.get(gjid)?.name)
       this.enqueueGroup(gjid, request, who, text || request, evt, 'mentioned')
       return
@@ -1694,7 +1709,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       logEvent('whatsapp', 'group.ignored', { jid: redactJid(gjid), reason: active ? 'not_addressed' : 'held' }, 'debug')
       return
     }
-    void this.refreshGroupInfo(gjid)
+    void this.refreshGroupInfo(gjid).catch((err) => swallow(err, 'whatsapp.refresh_group_info_failed'))
     this.touchWorker(gjid, 'group', evt.chatName || this.contactMap.get(gjid)?.name)
     this.enqueueGroup(gjid, text, who, text || `[${media ?? 'message'}]`, evt, decision === 'respond' ? 'mentioned' : 'ambient')
   }
@@ -1709,7 +1724,8 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (m) return authorOf(m) === 'agent'
       const local = this.store?.listMessages(chatJid) ?? []
       return local.some((r) => r.waId === id && (r.authorKind === 'agent' || r.byAgent === true))
-    } catch {
+    } catch (err) {
+      swallow(err, 'whatsapp.quotes_agent_lookup_failed')
       return false
     }
   }
@@ -1750,8 +1766,8 @@ export class WhatsAppBridge implements IWhatsAppService {
           sender = jid
         }
       }
-    } catch {
-      /* the store read is best-effort; the event's quotedText still stands */
+    } catch (err) {
+      swallow(err, 'whatsapp.resolve_quoted_failed')
     }
     return { id, ...(text ? { text } : {}), ...(senderName ? { senderName } : {}), ...(sender ? { sender } : {}) }
   }
@@ -1910,7 +1926,9 @@ export class WhatsAppBridge implements IWhatsAppService {
   private tryOwnerCommand(jid: string, text: string): boolean {
     const cmd = parseChatCommand(text)
     if (!cmd || !isChatCommand(cmd.name)) return false
-    void this.runOwnerCommand(jid, cmd.name, cmd.arg)
+    void this.runOwnerCommand(jid, cmd.name, cmd.arg).catch((err) =>
+      swallow(err, 'whatsapp.owner_command_failed', {}, 'warn')
+    )
     return true
   }
 
@@ -2199,7 +2217,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       this.lastSeen.set(jid, newest)
       // Durable: the cut line survives a restart (see hydrateMediaState), so
       // the next turn after a crash does not re-seed history it already saw.
-      void this.persistMediaState(jid)
+      void this.persistMediaState(jid).catch((err) => swallow(err, 'whatsapp.persist_media_state_failed'))
     }
     if (this.lastSeen.size > 4000) {
       const oldest = this.lastSeen.keys().next().value
@@ -2273,7 +2291,9 @@ export class WhatsAppBridge implements IWhatsAppService {
       )
       this.setPaused(groupJid, true)
       this.replyTimes.delete(groupJid)
-      void this.send(groupJid, "I'll step back for a moment — mention me again when you need me.")
+      void this.send(groupJid, "I'll step back for a moment — mention me again when you need me.").catch((err) =>
+        swallow(err, 'whatsapp.rate_cap_send_failed', {}, 'warn')
+      )
       return
     }
     recent.push(now)
@@ -2411,8 +2431,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         const t = m.text.trim()
         if (t) texts.add(t)
       }
-    } catch {
-      /* a read failure only weakens attribution of very old rows */
+    } catch (err) {
+      swallow(err, 'whatsapp.legacy_agent_texts_failed')
     }
     if (this.legacyAgentCache.size >= MAX_STYLE_CACHE) this.legacyAgentCache.clear()
     this.legacyAgentCache.set(jid, { at: Date.now(), texts })
@@ -2455,7 +2475,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (this.contactMap.has(phone)) return this.rememberGroupSender(s, phone)
     if (this.contactMap.has(lid)) return this.rememberGroupSender(s, lid)
     // Boot-time sighting map from the local table
-    if (this.liveSightings?.has(s)) return this.rememberGroupSender(s, this.liveSightings.get(s)!)
+    const sighting = this.liveSightings?.get(s)
+    if (sighting) return this.rememberGroupSender(s, sighting)
     const probed = this.runtime?.messagesDbPath ? this.probeSenderJid(s) : undefined
     if (probed) return this.rememberGroupSender(s, probed)
     // LAST RESORT, LOW CONFIDENCE: no contact-map entry, no live sighting and
@@ -2478,8 +2499,11 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (!reader) return undefined
       const hits = reader.lookupSenderJidsByUser(user)
       // A user part resolves to at most one host in practice; take the first.
-      return hits[0]?.split(':')[0] ? normalizeJid(hits[0]!.split(':')[0]) : hits[0]
-    } catch {
+      const first = hits[0]
+      const head = first?.split(':')[0]
+      return head ? normalizeJid(head) : first
+    } catch (err) {
+      swallow(err, 'whatsapp.probe_sender_jid_failed')
       return undefined
     }
   }
@@ -2532,7 +2556,8 @@ export class WhatsAppBridge implements IWhatsAppService {
           speaker: m.senderName || (speakerMatch ? (speakerMatch[1] ?? chatName) : chatName)
         }
       })
-    } catch {
+    } catch (err) {
+      swallow(err, 'whatsapp.local_context_rows_failed')
       return []
     }
   }
@@ -2562,7 +2587,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
         .slice(0, 3)
         .map((n) => `book ${(n.label ?? 'fact')}: ${(n.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 160)}`)
-    } catch {
+    } catch (err) {
+      swallow(err, 'whatsapp.known_about_memories_failed')
       bookBullets = []
     }
     const all = [...bits, ...bookBullets]
@@ -2596,7 +2622,8 @@ export class WhatsAppBridge implements IWhatsAppService {
           return (identitySvc.listMemories(memberScope) ?? []).filter(
             (m) => Boolean(m.scope && m.scope === memberScope)
           )
-        } catch {
+        } catch (err) {
+          swallow(err, 'whatsapp.member_cards_memories_failed')
           return []
         }
       })()
@@ -2688,21 +2715,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     rows: readonly WaContextMessage[],
     opts: { currentId?: string; lastSeen?: number; seedDepth: number; maxDelta: number }
   ): ReturnType<typeof selectContextLines> {
-    const base = selectContextLines(rows, opts)
-    if (base.lines.length === 0) return base
-    // ~150 tokens/line capped at the whole selection: walk newest-first, keep
-    // the front of the array (= newest, since spliced with slice(-N)).
-    const LINE_TOKENS = 150
-    const MAX_SEED_TOKENS = 6000
-    let used = 0
-    const kept: WaContextMessage[] = []
-    for (let i = base.lines.length - 1; i >= 0; i--) {
-      const cost = Math.min(LINE_TOKENS, Math.max(20, tokenService.countText(base.lines[i]!.content)))
-      if (used + cost > MAX_SEED_TOKENS) break
-      kept.unshift(base.lines[i]!)
-      used += cost
-    }
-    return { ...base, lines: kept, omitted: base.omitted + (base.lines.length - kept.length) }
+    return selectBudgetedContextLines(rows, opts, (text) => tokenService.countText(text))
   }
 
   /**
@@ -2725,7 +2738,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         .filter((m) => m.direction === 'inbound')
         .slice(-depth)
         .map((m) => m.text)
-    } catch {
+    } catch (err) {
+      swallow(err, 'whatsapp.inbound_style_samples_failed')
       return []
     }
   }
@@ -2769,8 +2783,8 @@ export class WhatsAppBridge implements IWhatsAppService {
           const target = join(dir, `${safeId}_${safeId}.ogg`)
           await copyFile(path, target)
           if (await stat(target).then((s) => s.size > 0, () => false)) savedPath = target
-        } catch {
-          /* best-effort backup only */
+        } catch (err) {
+          swallow(err, 'whatsapp.voice_backup_copy_failed')
         }
       }
       const text = await transcribe(buf.toString('base64'), DEFAULT_STT_MODEL)
@@ -2796,8 +2810,8 @@ export class WhatsAppBridge implements IWhatsAppService {
             embeddingStatus: 'pending',
             caption: trimmed.slice(0, 4000)
           })
-        } catch {
-          /* best-effort */
+        } catch (err) {
+          swallow(err, 'whatsapp.voice_asset_register_failed')
         }
       }
       return trimmed
@@ -2854,7 +2868,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     // here costs nothing when the prefetch already finished (fetchMedia then
     // serves the stored copy without re-downloading).
     const prefetch = this.mediaPrefetch.get(this.mediaPrefetchKey(chatJid, evt.id))
-    if (prefetch) await prefetch.catch(() => undefined)
+    if (prefetch) await prefetch.catch((err) => swallow(err, 'whatsapp.prefetch_join_failed'))
     const who = evt.fromMe ? this.ownerName() : 'they'
     const label = `${who} sent ${mediaArticle(kind)}${evt.filename && kind === 'document' ? ` "${evt.filename}"` : ''}`
     const fetchHint = `fetch it with whatsapp_get_media (message_id "${evt.id}") if you need it`
@@ -2912,7 +2926,10 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (kind === 'document' && got.size > 0 && got.size <= MAX_INBOUND_MEDIA_BYTES && got.path) {
         const mime = guessMime(got.name, false)
         if (isForwardableWhatsAppDoc(mime, got.name)) {
-          const buf = await readFile(got.path).catch(() => null)
+          const buf = await readFile(got.path).catch((err) => {
+            swallow(err, 'whatsapp.read_doc_attachment_failed')
+            return null
+          })
           if (buf) {
             const docAttachment: ChatAttachment = {
               name: got.name,
@@ -2974,7 +2991,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     name: string,
     kind: string
   ): Promise<{ preview?: string; previewMime?: string }> {
-    const st = await stat(filePath).catch(() => null)
+    const st = await stat(filePath).catch((err) => {
+      swallow(err, 'whatsapp.preview_stat_failed')
+      return null
+    })
     if (!st || st.size <= 0 || st.size > MAX_INBOUND_MEDIA_BYTES) return {}
     const cacheKey = `${filePath}|${st.size}|${st.mtimeMs}`
     const hit = this.previewCache.get(cacheKey)
@@ -2982,14 +3002,20 @@ export class WhatsAppBridge implements IWhatsAppService {
     let out: { preview?: string; previewMime?: string } = {}
     if (kind === 'image') {
       const mime = guessMime(name, true)
-      const buf = await readFile(filePath).catch(() => null)
+      const buf = await readFile(filePath).catch((err) => {
+        swallow(err, 'whatsapp.preview_read_image_failed')
+        return null
+      })
       if (buf) out = { preview: `data:${mime};base64,${buf.toString('base64')}`, previewMime: mime }
     } else if (kind === 'sticker' || kind === 'gif' || kind === 'video') {
       const still = await getCachedStillFrame(filePath)
       if (still) {
         out = { preview: `data:image/png;base64,${still.toString('base64')}`, previewMime: 'image/png' }
       } else if (kind === 'sticker') {
-        const buf = await readFile(filePath).catch(() => null)
+        const buf = await readFile(filePath).catch((err) => {
+          swallow(err, 'whatsapp.preview_read_sticker_failed')
+          return null
+        })
         if (buf) out = { preview: `data:image/webp;base64,${buf.toString('base64')}`, previewMime: 'image/webp' }
       }
     }
@@ -3019,12 +3045,16 @@ export class WhatsAppBridge implements IWhatsAppService {
     kind: string
   ): Promise<Array<{ preview: string; previewMime: string; label: string }>> {
     if (kind === 'video') {
-      const st = await stat(filePath).catch(() => null)
+      const st = await stat(filePath).catch((err) => {
+        swallow(err, 'whatsapp.video_preview_stat_failed')
+        return null
+      })
       if (!st || st.size <= 0 || st.size > MAX_INBOUND_MEDIA_BYTES) return []
       const frames = await getCachedStillFrames(filePath)
       const out: Array<{ preview: string; previewMime: string; label: string }> = []
       for (let i = 0; i < frames.length; i++) {
-        const buf = frames[i]!
+        const buf = frames[i]
+        if (!buf) continue
         const label = frames.length > 1 ? `frame ${i + 1} of ${frames.length}` : 'still frame'
         const key = `${filePath}|${st.size}|${st.mtimeMs}|frame-${i + 1}`
         const hit = this.previewCache.get(key)
@@ -3080,14 +3110,12 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.mediaStateLoaded.add(key)
     try {
       const raw = await readFile(this.mediaStatePath(key), 'utf8')
-      const parsed = JSON.parse(raw) as { lastSeen?: unknown; deliveredMediaIds?: unknown }
-      if (typeof parsed.lastSeen === 'number' && parsed.lastSeen > 0) this.lastSeen.set(key, parsed.lastSeen)
-      const ids = Array.isArray(parsed.deliveredMediaIds)
-        ? parsed.deliveredMediaIds.filter((v): v is string => typeof v === 'string' && v.length > 0).slice(-100)
-        : []
-      if (ids.length > 0) this.deliveredMediaIds.set(key, new Set(ids))
-    } catch {
-      /* No prior state — first run for this chat. */
+      const parsed = parseMediaStatePayload(raw)
+      if (!parsed) return
+      if (parsed.lastSeen !== undefined) this.lastSeen.set(key, parsed.lastSeen)
+      if (parsed.deliveredMediaIds.length > 0) this.deliveredMediaIds.set(key, new Set(parsed.deliveredMediaIds))
+    } catch (err) {
+      swallow(err, 'whatsapp.hydrate_media_state_missing')
     }
   }
 
@@ -3109,7 +3137,7 @@ export class WhatsAppBridge implements IWhatsAppService {
           'utf8'
         )
       })
-      .catch(() => undefined)
+      .catch((err) => swallow(err, 'whatsapp.persist_media_state_write_failed'))
     this.mediaStateWrites.set(key, next)
     return next
   }
@@ -3152,20 +3180,24 @@ export class WhatsAppBridge implements IWhatsAppService {
             JSON.stringify({ jid: normalizeJid(jid), messageId, kind, filename, startedAt: Date.now() }, null, 2),
             'utf8'
           )
-        } catch {
-          /* marker is best-effort; the fetch below still runs */
+        } catch (err) {
+          swallow(err, 'whatsapp.pending_marker_write_failed')
         }
       }
       try {
         const got = await this.fetchMedia(jid, messageId, { kind, filename })
         if (got) {
-          await unlink(this.mediaPendingPath(jid, messageId)).catch(() => undefined)
+          await unlink(this.mediaPendingPath(jid, messageId)).catch((err) =>
+            swallow(err, 'whatsapp.pending_marker_unlink_failed')
+          )
         } else if (this.isMediaFailed(jid, messageId)) {
           // Definitive decline ⇒ the tombstone is the durable record; a
           // transient failure leaves the marker so the next sweep retries.
           const known = WhatsAppMcpRuntime.getFailedMedia(jid, messageId)
           if (known && !known.transient) {
-            await unlink(this.mediaPendingPath(jid, messageId)).catch(() => undefined)
+            await unlink(this.mediaPendingPath(jid, messageId)).catch((err) =>
+              swallow(err, 'whatsapp.pending_marker_unlink_failed')
+            )
           }
         }
       } catch (err) {
@@ -3173,9 +3205,11 @@ export class WhatsAppBridge implements IWhatsAppService {
       }
     })()
     this.mediaPrefetch.set(key, run)
-    void run.finally(() => {
-      if (this.mediaPrefetch.get(key) === run) this.mediaPrefetch.delete(key)
-    })
+    void run
+      .catch((err) => swallow(err, 'whatsapp.prefetch_run_failed'))
+      .finally(() => {
+        if (this.mediaPrefetch.get(key) === run) this.mediaPrefetch.delete(key)
+      })
   }
 
   /**
@@ -3192,30 +3226,32 @@ export class WhatsAppBridge implements IWhatsAppService {
     let entries: string[]
     try {
       entries = (await readdir(dir)).filter((e) => e.endsWith('.pending.json'))
-    } catch {
+    } catch (err) {
+      swallow(err, 'whatsapp.resume_pending_readdir_failed')
       return
     }
     for (const entry of entries.slice(0, 10)) {
       try {
         const raw = await readFile(join(dir, entry), 'utf8')
-        const pending = JSON.parse(raw) as { messageId?: unknown; kind?: unknown; filename?: unknown }
-        const messageId = typeof pending.messageId === 'string' ? pending.messageId : ''
-        if (!messageId) continue
-        const got = await this.fetchMedia(jid, messageId, {
-          kind: typeof pending.kind === 'string' ? pending.kind : undefined,
-          filename: typeof pending.filename === 'string' ? pending.filename : undefined
+        const pending = parsePendingMediaPayload(raw)
+        if (!pending) continue
+        const got = await this.fetchMedia(jid, pending.messageId, {
+          ...(pending.kind ? { kind: pending.kind } : {}),
+          ...(pending.filename ? { filename: pending.filename } : {})
         })
         if (got) {
-          await unlink(join(dir, entry)).catch(() => undefined)
+          await unlink(join(dir, entry)).catch((err) => swallow(err, 'whatsapp.pending_entry_unlink_failed'))
         } else {
           // Definitively tombstoned since the marker was written: the
           // tombstone is the record now, so clear the marker without
           // retrying it on every sweep. Transient failures keep it.
-          const known = WhatsAppMcpRuntime.getFailedMedia(jid, messageId)
-          if (known && !known.transient) await unlink(join(dir, entry)).catch(() => undefined)
+          const known = WhatsAppMcpRuntime.getFailedMedia(jid, pending.messageId)
+          if (known && !known.transient) {
+            await unlink(join(dir, entry)).catch((err) => swallow(err, 'whatsapp.pending_entry_unlink_failed'))
+          }
         }
-      } catch {
-        /* a corrupt marker never blocks the sweep */
+      } catch (err) {
+        swallow(err, 'whatsapp.pending_entry_resume_failed')
       }
     }
   }
@@ -3259,7 +3295,7 @@ export class WhatsAppBridge implements IWhatsAppService {
           const res = await parser.getText()
           return res?.text?.trim() ? res.text.trim().slice(0, 8000) : undefined
         } finally {
-          await parser.destroy?.().catch(() => undefined)
+          await parser.destroy?.().catch((err) => swallow(err, 'whatsapp.pdf_destroy_failed'))
         }
       }
       if (ext === 'docx') {
@@ -3271,8 +3307,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         const str = buf.toString('utf8')
         if (!str.includes('\0') && str.trim()) return str.trim().slice(0, 8000)
       }
-    } catch {
-      // best-effort text extraction
+    } catch (err) {
+      swallow(err, 'whatsapp.extract_media_text_failed')
     }
     return undefined
   }
@@ -3318,11 +3354,17 @@ export class WhatsAppBridge implements IWhatsAppService {
       for (const candJid of candidateJids) {
         const dir = join(this.chatFolder(candJid), 'media')
         try {
-          const entries = await readdir(dir).catch(() => [])
+          const entries = await readdir(dir).catch((err) => {
+            swallow(err, 'whatsapp.media_readdir_failed')
+            return [] as string[]
+          })
           const existing = entries.find((e) => e.startsWith(prefix))
           if (existing) {
             const target = join(dir, existing)
-            const st = await stat(target).catch(() => null)
+            const st = await stat(target).catch((err) => {
+              swallow(err, 'whatsapp.media_stat_failed')
+              return null
+            })
             if (st && st.size > 0) {
               const name = existing.slice(prefix.length) || hint.filename || row?.filename || existing
               const path = target
@@ -3349,15 +3391,15 @@ export class WhatsAppBridge implements IWhatsAppService {
               if (!dbAsset) {
                 try {
                   await this.registerMediaAsset(jid, messageId, result)
-                } catch {
-                  /* best-effort */
+                } catch (err) {
+                  swallow(err, 'whatsapp.register_cached_media_asset_failed')
                 }
               }
               return result
             }
           }
-        } catch {
-          /* proceed to next candidate */
+        } catch (err) {
+          swallow(err, 'whatsapp.candidate_media_dir_failed')
         }
       }
     }
@@ -3368,7 +3410,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (dbAsset) {
       const storageRef = typeof dbAsset.storage_ref === 'string' ? dbAsset.storage_ref : ''
       if (storageRef && !storageRef.startsWith('inline:')) {
-        const st = await stat(storageRef).catch(() => null)
+        const st = await stat(storageRef).catch((err) => {
+          swallow(err, 'whatsapp.storage_ref_stat_failed')
+          return null
+        })
         if (st && st.size > 0) {
           const name = String(dbAsset.filename || hint.filename || row?.filename || basename(storageRef))
           let path = storageRef
@@ -3380,14 +3425,17 @@ export class WhatsAppBridge implements IWhatsAppService {
               const dir = join(this.chatFolder(jid), 'media')
               await mkdir(dir, { recursive: true })
               const target = join(dir, `${safeMsgId}_${name.replace(/[^\w.-]/g, '_')}`)
-              const existing = await stat(target).catch(() => null)
+              const existing = await stat(target).catch((err) => {
+                swallow(err, 'whatsapp.mirror_stat_failed')
+                return null
+              })
               if (!existing || existing.size !== st.size) await copyFile(storageRef, target)
               if (await stat(target).then((s) => s.size > 0, () => false)) {
                 path = target
                 relPath = `media/${basename(target)}`
               }
-            } catch {
-              /* the stored copy still serves */
+            } catch (err) {
+              swallow(err, 'whatsapp.mirror_media_copy_failed')
             }
           }
           const previews = await this.buildPreviews(path, name, kind)
@@ -3435,7 +3483,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       const dir = join(this.chatFolder(jid), 'media')
       await mkdir(dir, { recursive: true })
       const target = join(dir, `${safeMsgId}_${name.replace(/[^\w.-]/g, '_')}`)
-      await copyFile(src, target).catch(() => undefined)
+      await copyFile(src, target).catch((err) => swallow(err, 'whatsapp.downloaded_media_copy_failed'))
       if (await stat(target).then((s) => s.size > 0, () => false)) {
         path = target
         relPath = `media/${basename(target)}`
@@ -3458,8 +3506,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
     try {
       await this.registerMediaAsset(chatJid, messageId, result)
-    } catch {
-      // Swallowed by design.
+    } catch (err) {
+      swallow(err, 'whatsapp.register_downloaded_media_asset_failed')
     }
     try {
       const summary = extractedText ? ` — excerpt: "${extractedText.slice(0, 180).replace(/\s+/g, ' ')}"` : ''
@@ -3467,8 +3515,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         `Received ${kind || 'media'}: "${result.name}" (saved in media/${basename(result.path)}) [id=${messageId}]${summary}`,
         { scope: `whatsapp#${jid}`, label: 'shared_media' }
       )
-    } catch {
-      // Swallowed by design.
+    } catch (err) {
+      swallow(err, 'whatsapp.add_media_memory_failed')
     }
     return result
   }
@@ -3528,8 +3576,8 @@ export class WhatsAppBridge implements IWhatsAppService {
           contentRef: got.path,
           timestamp: Date.now()
         })
-      } catch {
-        // best-effort
+      } catch (err) {
+        swallow(err, 'whatsapp.ingest_media_document_failed')
       }
     }
   }
@@ -3600,13 +3648,15 @@ export class WhatsAppBridge implements IWhatsAppService {
                 attachments.push({ name: got.name, mime, kind: 'file', dataUrl: `data:${mime};base64,${buf.toString('base64')}` })
                 continue
               }
-            } catch {
+            } catch (err) {
+              swallow(err, 'whatsapp.collect_recent_doc_failed')
               continue
             }
           }
           const excerpt = got.extractedText ? ` — content excerpt: "${got.extractedText.slice(0, 220).replace(/\s+/g, ' ')}"` : ''
           labels.push({ id, label: `${got.name} [id=${id}] — ${k || 'file'} saved in media/${got.path ? basename(got.path) : got.name}${excerpt}; inspect with tools` })
-        } catch {
+        } catch (err) {
+          swallow(err, 'whatsapp.collect_recent_media_item_failed')
           continue
         }
       }
@@ -3644,7 +3694,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       set.delete(oldest)
     }
     // Durable: a restart must not re-attach media already delivered.
-    void this.persistMediaState(chatKey)
+    void this.persistMediaState(chatKey).catch((err) => swallow(err, 'whatsapp.persist_delivered_media_failed'))
   }
 
   // ── agent reply → outbound ─────────────────────────────────────────────────
@@ -3748,7 +3798,9 @@ export class WhatsAppBridge implements IWhatsAppService {
         verdict.action === 'send'
           ? this.deliverReply(taskId, jid, finalText)
           : this.withholdReply(taskId, jid, finalText, verdict.action, verdict.reason)
-      void delivery.finally(() => {
+      void delivery
+        .catch((err) => swallow(err, 'whatsapp.reply_delivery_failed', {}, 'warn'))
+        .finally(() => {
         const decision = verdict.action === 'hold' ? 'held' : verdict.action === 'silent' || isNoReply(finalText) ? 'silent' : 'replied'
         this.withMaster('end', (m) => m.endTurn(jid, { decision, ...(decision === 'replied' ? { response: finalText } : {}) }))
         if (decision === 'replied') this.lastReplyHash.set(jid, { hash: sendHash(jid, finalText), at: Date.now() })
@@ -3803,7 +3855,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         const prev = this.prevSeenByJid.get(jid)
         if (prev === undefined) this.lastSeen.delete(jid)
         else this.lastSeen.set(jid, prev)
-        void this.persistMediaState(jid)
+        void this.persistMediaState(jid).catch((err) => swallow(err, 'whatsapp.persist_media_state_failed'))
       }
       this.recordTurnFailure(jid, ev.message)
       if (probe) {
@@ -3811,7 +3863,9 @@ export class WhatsAppBridge implements IWhatsAppService {
         drainPendingTools(probe)
       }
       this.withMaster('end', (m) => m.endTurn(jid, { decision: 'error', error: ev.message || 'turn failed' }))
-      void this.deliverReply(taskId, jid, CONTACT_ERROR_MESSAGE).finally(() => this.finishTask(taskId))
+      void this.deliverReply(taskId, jid, CONTACT_ERROR_MESSAGE)
+        .catch((err) => swallow(err, 'whatsapp.error_reply_delivery_failed', {}, 'warn'))
+        .finally(() => this.finishTask(taskId))
     }
   }
 
@@ -3916,7 +3970,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         const prev = this.prevSeenByJid.get(jid)
         if (prev === undefined) this.lastSeen.delete(jid)
         else this.lastSeen.set(jid, prev)
-        void this.persistMediaState(jid)
+        void this.persistMediaState(jid).catch((err) => swallow(err, 'whatsapp.persist_media_state_failed'))
       }
       this.recordTurnFailure(jid, 'turn stalled (no progress)')
       this.withMaster('watchdog', (m) => m.endTurn(jid, { decision: 'error', error: 'turn stalled (no progress) — cancelled by the watchdog' }))
@@ -3927,13 +3981,16 @@ export class WhatsAppBridge implements IWhatsAppService {
       }
       try {
         this.chat.cancel(taskId)
-      } catch {
-        /* best-effort */
+      } catch (err) {
+        swallow(err, 'whatsapp.watchdog_cancel_failed')
       }
-      void this.send(jid, 'Sorry — that took too long to process and was cancelled. Please try again.')
+      void this.send(jid, 'Sorry — that took too long to process and was cancelled. Please try again.').catch((err) =>
+        swallow(err, 'whatsapp.watchdog_notice_send_failed', {}, 'warn')
+      )
       this.deadLetter(jid, this.taskOriginal.get(taskId) ?? '', 'turn stalled')
       this.finishTask(taskId)
     }, LANE_WATCHDOG_MS)
+    watchdog.unref?.()
     this.laneWatchdogs.set(taskId, watchdog)
   }
 
@@ -3968,7 +4025,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     // withdrawn: it used to stay in the chat forever.
     if (isNoReply(text)) {
       if (ph && this.isConnected() && this.runtime && typeof this.runtime.revoke === 'function') {
-        const res = await this.runtime.revoke(ph.jid, ph.id).catch(() => ({ ok: false, message: 'revoke failed' }))
+        const res = await this.runtime.revoke(ph.jid, ph.id).catch((err) => {
+          swallow(err, 'whatsapp.placeholder_revoke_failed')
+          return { ok: false, message: 'revoke failed' }
+        })
         if (!res.ok) log.warn('whatsapp placeholder revoke failed', redactJid(jid), res.message)
       }
       logEvent('whatsapp', 'reply.silent', { jid: redactJid(jid) }, 'info')
@@ -3991,7 +4051,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     const replyTo = turn?.messageId?.trim() || undefined
     if (replyTo && body) {
       if (ph && this.isConnected() && this.runtime && typeof this.runtime.revoke === 'function') {
-        const res = await this.runtime.revoke(ph.jid, ph.id).catch(() => ({ ok: false, message: 'revoke failed' }))
+        const res = await this.runtime.revoke(ph.jid, ph.id).catch((err) => {
+          swallow(err, 'whatsapp.placeholder_revoke_failed')
+          return { ok: false, message: 'revoke failed' }
+        })
         if (!res.ok) log.warn('whatsapp placeholder revoke failed', redactJid(jid), res.message)
       }
       await this.send(jid, body, {
@@ -4055,7 +4118,7 @@ export class WhatsAppBridge implements IWhatsAppService {
    *  Waits for a save still in flight, so "screenshot, then send it" never races. */
   async lastCapturedImage(jid: string): Promise<string | null> {
     const key = normalizeJid(jid)
-    await this.capturePending.get(key)?.catch(() => undefined)
+    await this.capturePending.get(key)?.catch((err) => swallow(err, 'whatsapp.capture_pending_join_failed'))
     return this.lastCapture.get(key) ?? null
   }
 
@@ -4063,8 +4126,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     for (const taskId of [...this.taskChat.keys()]) {
       try {
         this.chat.cancel(taskId)
-      } catch {
-        /* best-effort */
+      } catch (err) {
+        swallow(err, 'whatsapp.cancel_tracked_task_failed')
       }
       this.finishTask(taskId)
     }
@@ -4212,7 +4275,9 @@ export class WhatsAppBridge implements IWhatsAppService {
     for (const [jid, texts] of [...this.outboundQueue]) {
       this.outboundQueue.delete(jid)
       this.persistOutbound(jid)
-      for (const t of texts) void this.send(jid, t)
+      for (const t of texts) {
+        void this.send(jid, t).catch((err) => swallow(err, 'whatsapp.flush_outbound_send_failed', {}, 'warn'))
+      }
     }
   }
 
@@ -4296,7 +4361,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       resolveId = res
       rejectId = rej
     })
-    taskId.catch(() => undefined)
+    void taskId.catch((err) => swallow(err, 'whatsapp.owner_task_id_rejected'))
     let settle!: (r: OwnerTaskResult) => void
     const done = new Promise<OwnerTaskResult>((res) => {
       settle = res
@@ -4326,7 +4391,7 @@ export class WhatsAppBridge implements IWhatsAppService {
           else if (ev.type === 'done') finish({ status: 'done', text: buf.trim(), taskId: id })
           else if (ev.type === 'error') finish({ status: 'error', text: buf.trim(), error: ev.message, taskId: id })
         }
-        const off = this.bus.on('agent:event', (ev) => onEv(ev as AgentEvent))
+        const off = this.bus.on('agent:event', (ev) => onEv(ev))
         try {
           const started = await this.chat.start('whatsapp', prompt, {
             conversationId: target,
@@ -4360,8 +4425,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         if (result.status === 'timeout' && id) {
           try {
             this.chat.cancel(id)
-          } catch {
-            /* best-effort */
+          } catch (err) {
+            swallow(err, 'whatsapp.owner_task_timeout_cancel_failed')
           }
         }
         settle(result)
@@ -4387,17 +4452,9 @@ export class WhatsAppBridge implements IWhatsAppService {
     let entries: WaMasterSessionEntry[] = []
     try {
       const raw = await readFile(this.masterSessionsManifestPath(), 'utf8')
-      const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed)) {
-        entries = parsed.filter(
-          (x): x is WaMasterSessionEntry =>
-            Boolean(x) &&
-            typeof x === 'object' &&
-            typeof (x as WaMasterSessionEntry).id === 'string' &&
-            typeof (x as WaMasterSessionEntry).title === 'string'
-        )
-      }
-    } catch {
+      entries = parseMasterManifestPayload(raw)
+    } catch (err) {
+      swallow(err, 'whatsapp.read_master_manifest_failed')
       entries = []
     }
     // Migrate any pre-existing default `wa-master` session from SessionService so existing context is never lost.
@@ -4431,16 +4488,18 @@ export class WhatsAppBridge implements IWhatsAppService {
   private async readMasterSessionMessages(sessionId: string): Promise<SessionMessage[]> {
     try {
       const raw = await readFile(this.masterSessionMessagesPath(sessionId), 'utf8')
-      const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed)) return parsed as SessionMessage[]
-    } catch {
-      // fall through
+      const parsed = parseMasterSessionMessagesPayload(raw)
+      if (parsed) return parsed
+    } catch (err) {
+      swallow(err, 'whatsapp.read_master_session_messages_failed')
     }
     if (sessionId === WA_MASTER_CONVERSATION_ID) {
       const legacySid = this.sessionService?.sessionForConversation(`whatsapp#${WA_MASTER_CONVERSATION_ID}`)
       const legacyMsgs = legacySid ? this.sessionService?.messages(legacySid) ?? [] : []
       if (legacyMsgs.length > 0) {
-        await this.writeMasterSessionMessages(sessionId, legacyMsgs).catch(() => undefined)
+        await this.writeMasterSessionMessages(sessionId, legacyMsgs).catch((err) =>
+          swallow(err, 'whatsapp.migrate_master_session_write_failed')
+        )
         return legacyMsgs
       }
     }
@@ -4507,7 +4566,9 @@ export class WhatsAppBridge implements IWhatsAppService {
     const next = entries.filter((e) => e.id !== sessionId)
     if (next.length === entries.length) return { ok: false }
     await this.writeMasterManifest(next)
-    await unlink(this.masterSessionMessagesPath(sessionId)).catch(() => undefined)
+    await unlink(this.masterSessionMessagesPath(sessionId)).catch((err) =>
+      swallow(err, 'whatsapp.delete_master_session_file_failed')
+    )
     if (this.activeMasterSessionId === sessionId) {
       this.activeMasterSessionId = next[0]?.id
       this.hydratedMasterSessionId = undefined
@@ -4555,8 +4616,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (switched) {
       try {
         this.chat.resetConversation('whatsapp', WA_MASTER_CONVERSATION_ID)
-      } catch {
-        /* best-effort */
+      } catch (err) {
+        swallow(err, 'whatsapp.master_session_reset_failed')
       }
     }
     const needsCarryover = (switched || this.hydratedMasterSessionId !== targetId) && priorMessages.length > 0
@@ -4611,8 +4672,9 @@ export class WhatsAppBridge implements IWhatsAppService {
         try {
           const msgs = await this.readMasterSessionMessages(targetId)
           for (let i = msgs.length - 1; i >= 0; i--) {
-            if (msgs[i]?.role === 'user' && !msgs[i]?.taskId && msgs[i]?.createdAt === userMsg.createdAt) {
-              msgs[i] = { ...msgs[i]!, taskId }
+            const current = msgs[i]
+            if (current && current.role === 'user' && !current.taskId && current.createdAt === userMsg.createdAt) {
+              msgs[i] = { ...current, taskId }
               break
             }
           }
@@ -4632,7 +4694,7 @@ export class WhatsAppBridge implements IWhatsAppService {
           swallow(err, 'whatsapp.master_session_persist_failed')
         }
       })
-      .catch(() => undefined)
+      .catch((err) => swallow(err, 'whatsapp.master_session_done_failed'))
     return { taskId, sessionId: targetId }
   }
 
@@ -4703,7 +4765,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         ? (() => {
             try {
               return new URL(source).pathname
-            } catch {
+            } catch (err) {
+              swallow(err, 'whatsapp.relay_file_url_parse_failed')
               return source.replace(/^file:\/\//i, '')
             }
           })()
@@ -4732,7 +4795,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       })
       if (!copyCheck.ok) {
         // Never leave a copy that failed validation where the worker could find it.
-        await unlink(copy.path).catch(() => undefined)
+        await unlink(copy.path).catch((err) => swallow(err, 'whatsapp.relay_copy_cleanup_failed'))
         throw new RelayFileRefusal(copyCheck.reason)
       }
       if (copy.path !== source) replacements.push({ from: source, to: copy.path })
@@ -4848,7 +4911,7 @@ export class WhatsAppBridge implements IWhatsAppService {
    */
   runMasterTask(prompt: string, opts: { displayText: string }): { started: Promise<string>; done: Promise<OwnerTaskResult> } {
     const run = this.runOwnerTask(WA_MASTER_CONVERSATION_ID, prompt, { displayText: opts.displayText, ownerRelay: true })
-    run.taskId.catch(() => undefined)
+    void run.taskId.catch((err) => swallow(err, 'whatsapp.master_task_id_rejected'))
     return { started: run.taskId, done: run.done }
   }
 
@@ -4882,8 +4945,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (t.agentTaskId) {
       try {
         this.chat.cancel(t.agentTaskId)
-      } catch {
-        /* best-effort */
+      } catch (err) {
+        swallow(err, 'whatsapp.cancel_worker_task_failed')
       }
     }
     return master.updateTask(taskId, { status: 'cancelled', error: 'cancelled by the owner' })
@@ -4903,8 +4966,8 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (chatJid !== target) continue
       try {
         this.chat.cancel(taskId)
-      } catch {
-        /* best-effort */
+      } catch (err) {
+        swallow(err, 'whatsapp.restart_worker_cancel_failed')
       }
       this.finishTask(taskId)
     }
@@ -4918,7 +4981,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.lastReplyHash.delete(target)
     // Next turn must re-seed the bounded history (the session no longer holds it).
     this.lastSeen.delete(target)
-    void this.persistMediaState(target)
+    void this.persistMediaState(target).catch((err) => swallow(err, 'whatsapp.restart_persist_media_state_failed'))
     return master.finishRestart(target, this.archiveCount(target))
   }
 
@@ -4954,7 +5017,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       (dir.resume
         ? '(you were resumed in this group — acknowledge briefly)'
         : '(they tagged you without a message — greet briefly and ask what they need)')
-    void this.refreshGroupInfo(target)
+    void this.refreshGroupInfo(target).catch((err) => swallow(err, 'whatsapp.refresh_group_info_failed'))
     this.touchWorker(target, 'group', this.contactMap.get(target)?.name)
     this.enqueueGroup(target, request, this.ownerName(), body, undefined, 'mentioned', { ownerDesktop: true })
     return { delivered, mention: true }
@@ -4978,7 +5041,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     // Trigger history request if connected and chat has not been deepened yet
     if (this.isConnected() && this.runtime && !this.historyRequested.has(resolved)) {
       this.historyRequested.add(resolved)
-      void this.runtime.requestHistory(resolved, 100).catch(() => undefined)
+      void this.runtime.requestHistory(resolved, 100).catch((err) => swallow(err, 'whatsapp.request_history_failed'))
     }
     try {
       // The local table now carries quotes + reactions itself (v43); the
@@ -5591,6 +5654,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       this.contactsEmitTimer = null
       this.bus.emit('whatsapp:contacts', this.contacts())
     }, 250)
+    this.contactsEmitTimer.unref?.()
   }
 
   private emitMessage(m: WhatsAppMessage, waId?: string): boolean {
@@ -5610,9 +5674,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (isNew) {
       try {
         this.archiveToUnifiedStore(m, waId)
-      } catch {
-        // Swallowed by design — the WhatsApp store write above is the durable
-        // record; the unified archive is the index.
+      } catch (err) {
+        swallow(err, 'whatsapp.archive_to_unified_store_failed')
       }
     }
     return isNew

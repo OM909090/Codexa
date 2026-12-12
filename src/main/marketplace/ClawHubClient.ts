@@ -221,9 +221,22 @@ export class ClawHubClient {
       ok: r.status >= 200 && r.status < 300,
       url: r.finalUrl || url,
       headers: new Headers({ 'content-type': r.contentType }),
-      json: async () => JSON.parse(r.body) as unknown,
+      json: async () => parseClawHubJson(r.body, r.status, r.contentType),
       text: async () => r.body
     } as unknown as Response
+  }
+}
+
+/** Parse a ClawHub JSON response body with status/content-type context on malformed/HTML replies. */
+export function parseClawHubJson(body: string, status: number, contentType: string): unknown {
+  try {
+    return JSON.parse(body) as unknown
+  } catch (err) {
+    const snippet = body.slice(0, 120).replace(/\s+/g, ' ').trim()
+    const reason = err instanceof Error ? err.message : String(err)
+    throw new Error(
+      `ClawHub returned malformed JSON (HTTP ${status}, content-type: ${contentType || 'unknown'}): ${reason}${snippet ? ` — "${snippet}"` : ''}`
+    )
   }
 }
 

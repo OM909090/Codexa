@@ -274,8 +274,8 @@ export class CallVoiceSession {
       // tokens and could still deliver a late reply nobody was waiting for.
       try {
         this.ac.abort()
-      } catch {
-        /* already aborted */
+      } catch (abortErr) {
+        void abortErr /* already aborted */
       }
       if (!superseded()) {
         this.opts.onFailure?.('agent_failed')
@@ -339,8 +339,8 @@ export class CallVoiceSession {
     this.turnToken++
     try {
       this.ac.abort()
-    } catch {
-      /* already aborted */
+    } catch (abortErr) {
+      void abortErr /* already aborted */
     }
     // A fresh controller so the NEXT turn can still be interrupted. `private` is
     // only for the class's own encapsulation, and this is the class's own method.

@@ -875,6 +875,21 @@ interface PersonMatcher {
 /** Cap the number of person matchers so the linker stays bounded even with a
  *  huge contact list. */
 const MAX_PERSON_MATCHERS = 300
+const MAX_PERSON_REGEX_CACHE = 512
+const personRegexCache = new Map<string, RegExp>()
+
+function getPersonRegex(name: string): RegExp {
+  const key = name.toLowerCase()
+  const cached = personRegexCache.get(key)
+  if (cached) return cached
+  const re = new RegExp(`\\b${escapeRegExp(name)}\\b`, 'i')
+  if (personRegexCache.size >= MAX_PERSON_REGEX_CACHE) {
+    const oldest = personRegexCache.keys().next().value
+    if (oldest !== undefined) personRegexCache.delete(oldest)
+  }
+  personRegexCache.set(key, re)
+  return re
+}
 
 function buildPersonMatchers(
   persons: readonly { id: string; name: string; ownerPrivate: boolean }[]
@@ -882,12 +897,11 @@ function buildPersonMatchers(
   const out: PersonMatcher[] = []
   for (const p of persons) {
     if (p.name.length < MIN_NAME_LEN) continue
-    out.push({ id: p.id, ownerPrivate: p.ownerPrivate, re: new RegExp(`\\b${escapeRegExp(p.name)}\\b`, 'i') })
+    out.push({ id: p.id, ownerPrivate: p.ownerPrivate, re: getPersonRegex(p.name) })
     if (out.length >= MAX_PERSON_MATCHERS) break
   }
   return out
 }
-
 
 /** Compact display for a URL node (host + short path). */
 function shortUrl(url: string): string {
@@ -895,7 +909,8 @@ function shortUrl(url: string): string {
     const u = new URL(url)
     const path = u.pathname === '/' ? '' : u.pathname
     return `${u.host}${path}`.slice(0, 80)
-  } catch {
+  } catch (err) {
+    void err
     return url.slice(0, 80)
   }
 }

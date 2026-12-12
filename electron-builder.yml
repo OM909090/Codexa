@@ -22,6 +22,7 @@ extraResources:
       - '!**/.venv/**'
       - '!**/__pycache__/**'
       - '!whatsapp-bridge/whatsapp-bridge'
+      - '!whatsapp-bridge/whatsapp-bridge.exe'
   # Vendored Remotion reels MCP (bundled project + stdio server.mjs), copied to
   # <app>/resources/remotion-mcp and resolved at runtime by RemotionRuntime, which
   # `npm install`s + provisions the render browser into the writable data dir on
@@ -38,22 +39,10 @@ linux:
     - AppImage
     - deb
   category: Utility
-  # NOTE: no explicit `icon:` here on purpose. It used to read
-  # `icon: resources/icon.png`, but that file does not exist in the repo
-  # (`resources/` is untracked entirely), so the reference pointed at nothing.
-  # electron-builder auto-detects an icon from `directories.buildResources`
-  # (= resources/) and falls back to the Electron default when there is none —
-  # which is what was actually happening, just without the misleading config line.
-  # TO ADD BRANDING: drop a 512x512 `resources/icon.png` in and commit it; it is
-  # picked up automatically by both the linux and win targets, no config change.
+  icon: resources/icon.png
   synopsis: Personal AI desktop assistant
   description: Codexa is a personal AI desktop assistant powered by large language models. It can control your browser, desktop, files, and terminal — all from a single interface.
-  # The .deb target REQUIRES a maintainer (electron-builder errors otherwise
-  # because package.json `author` has no email). This is packaging-scoped so it
-  # doesn't alter the npm `author` identity. REPLACE with your real contact
-  # before publishing — example.com marks it as a placeholder. The AppImage
-  # target ignores this field.
-  maintainer: OM PRAKASH <om.prakash@example.com>
+  maintainer: Codexa Maintainers <maintainers@codexa.app>
 
 # ── Windows x64 distribution ──────────────────────────────────────────────────
 # Additive and fully isolated from the `linux` block above: `electron-builder
@@ -61,6 +50,7 @@ linux:
 # unchanged. The Windows installer must be built ON a Windows runner — the native
 # ABI for better-sqlite3 (and later node-pty) cannot be cross-compiled from Linux.
 win:
+  icon: resources/icon.png
   target:
     - target: nsis
       arch:
@@ -68,9 +58,6 @@ win:
     - target: portable
       arch:
         - x64
-  # Icon is auto-detected from resources/icon.png (buildResources), same as linux.
-  # Drop a 512x512 resources/icon.png (or an .ico) in for branding; without one
-  # the build still succeeds using Electron's default icon.
   extraResources:
     # Bundled Windows native helper binaries (ffmpeg.exe, ffprobe.exe, yt-dlp.exe,
     # tesseract.exe, cua-driver.exe, …) live under resources/win/bin and are copied
@@ -96,6 +83,7 @@ win:
         - '!**/store/**'
         - '!**/.venv/**'
         - '!**/__pycache__/**'
+        - '!whatsapp-bridge/whatsapp-bridge'
         - '!whatsapp-bridge/whatsapp-bridge.exe'
     # Repeated from the top-level extraResources (per-platform REPLACES it).
     - from: resources/remotion-mcp

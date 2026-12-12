@@ -14,8 +14,7 @@
  */
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdirSync, existsSync, statSync } from 'node:fs'
-import { readFile, stat } from 'node:fs/promises'
+import { access, mkdir, readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
@@ -164,9 +163,36 @@ function recoveryHint(code: GitErrorCode): string {
   }
 }
 
-function tailText(s: string, max = 2000): string {
-  const t = (s ?? '').trim()
-  return t.length > max ? `…${t.slice(t.length - max)}` : t
+/** Sanitize and bound raw git stderr/stdout before surfacing to logs or the UI. */
+export function sanitizeGitStderr(raw: string, max = 300): string {
+  const cleaned = (raw ?? '')
+    // Strip ANSI escape sequences
+     
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+    // Redact embedded credentials in remote URLs (e.g. https://user:token@github.com)
+    .replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1***:***@')
+    // Redact token-looking query params or headers
+    .replace(/(access_token|token|password|secret)=([^\s&'"]+)/gi, '$1=***')
+    // Strip control chars other than newline/tab
+     
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .trim()
+  return cleaned.length > max ? `${cleaned.slice(0, max - 1)}…` : cleaned
+}
+
+function tailText(s: string, max = 1200): string {
+  const cleaned = sanitizeGitStderr(s, max * 2)
+  return cleaned.length > max ? `…${cleaned.slice(cleaned.length - max)}` : cleaned
+}
+
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await access(p)
+    return true
+  } catch (err) {
+    void err
+    return false
+  }
 }
 
 function quoteArg(a: string): string {
@@ -200,10 +226,7 @@ export class WorkspaceGitService {
     this.derivedTops.add(path.resolve(top))
   }
   private async git(root: string, args: string[], timeout = 10000): Promise<{ stdout: string; stderr: string }> {
-    return execFileAsync('git', args, { cwd: this.validate(root), timeout, encoding: 'utf8' }) as Promise<{
-      stdout: string
-      stderr: string
-    }>
+    return execFileAsync('git', args, { cwd: this.validate(root), timeout, encoding: 'utf8' })
   }
   /**
    * Extract a useful one-line reason from a git failure. execFile puts stdout
@@ -218,17 +241,18 @@ export class WorkspaceGitService {
       .split('\n')
       .map((l) => l.trim())
       .find((l) => l.length > 0 && !/^hint:/i.test(l))
-    if (line) return line
+    if (line) return sanitizeGitStderr(line, 300)
     const msg = e?.message ?? String(err)
     // Pull the trailing reason out of "Command failed: git branch -d x" by
     // finding the last meaningful line of the combined output.
-    return msg.split('\n').filter(Boolean).slice(-1)[0] ?? 'unknown error'
+    return sanitizeGitStderr(msg.split('\n').filter(Boolean).slice(-1)[0] ?? 'unknown error', 300)
   }
   private async isRepo(root: string): Promise<boolean> {
     try {
       const { stdout } = await this.git(root, ['rev-parse', '--is-inside-work-tree'], 3000)
       return stdout.trim() === 'true'
-    } catch {
+    } catch (err) {
+      log.debug('git isRepo check failed:', err)
       return false
     }
   }
@@ -237,7 +261,8 @@ export class WorkspaceGitService {
     try {
       const { stdout } = await this.git(root, ['rev-parse', '--show-toplevel'], 3000)
       return stdout.trim() || null
-    } catch {
+    } catch (err) {
+      log.debug('git repoTopLevel failed:', err)
       return null
     }
   }
@@ -245,14 +270,16 @@ export class WorkspaceGitService {
   private resolveWorktreeRoot(root: string): string | null {
     try {
       return path.resolve(this.validate(root))
-    } catch {
+    } catch (err) {
+      log.debug('resolveWorktreeRoot failed:', err)
       return null
     }
   }
   private samePath(a: string, b: string): boolean {
     try {
       return path.resolve(a) === path.resolve(b)
-    } catch {
+    } catch (err) {
+      void err
       return a === b
     }
   }
@@ -267,7 +294,7 @@ export class WorkspaceGitService {
         const x = line[0] ?? ' '
         const y = line[1] ?? ' '
         let filePath = line.slice(3).trim()
-        if (filePath.includes(' -> ')) filePath = filePath.split(' -> ').pop()!.trim()
+        if (filePath.includes(' -> ')) filePath = (filePath.split(' -> ').pop() ?? filePath).trim()
         filePath = filePath.replace(/^"|"$/g, '')
         const map = (c: string): GitStatusEntry['status'] => {
           if (c === 'A') return 'added'
@@ -434,7 +461,12 @@ export class WorkspaceGitService {
       if (!(await this.isRepo(root))) return fallback
       const { stdout: branch } = await this.git(root, ['branch', '--show-current'], 3000)
       const name = branch.trim() || 'HEAD'
-      const { stdout: upstream } = await this.git(root, ['rev-parse', '--abbrev-ref', '@{upstream}'], 3000).catch(() => ({ stdout: '' }))
+      const { stdout: upstream } = await this.git(root, ['rev-parse', '--abbrev-ref', '@{upstream}'], 3000).catch(
+        (err) => {
+          log.debug('git upstream lookup failed:', err)
+          return { stdout: '' }
+        }
+      )
       const up = upstream.trim()
       if (!up) return { branch: name, upstream: '', ahead: 0, behind: 0, isRepo: true }
       const { stdout: counts } = await this.git(root, ['rev-list', '--left-right', '--count', `HEAD...${up}`], 5000)
@@ -455,11 +487,12 @@ export class WorkspaceGitService {
         const m = /^(\S+)\s+(\S+)\s+\((fetch|push)\)$/.exec(line.trim())
         if (!m) continue
         const [, name, url, kind] = m
-        const existing = map.get(name!) ?? { name: name!, url: url! }
+        if (!name || !url) continue
+        const existing = map.get(name) ?? { name, url }
         if (kind === 'fetch') existing.fetchUrl = url
         else existing.pushUrl = url
-        existing.url = existing.url || url!
-        map.set(name!, existing)
+        existing.url = existing.url || url
+        map.set(name, existing)
       }
       return [...map.values()]
     } catch (err) {
@@ -512,10 +545,22 @@ export class WorkspaceGitService {
     const zero: GitBranchCompare = { ahead: 0, behind: 0, aheadSha: '', behindSha: '' }
     try {
       if (!(await this.isRepo(root))) return zero
-      const ahead = await this.git(root, ['rev-list', '--count', `${base}..HEAD`]).catch(() => ({ stdout: '0' }))
-      const behind = await this.git(root, ['rev-list', '--count', `HEAD..${base}`]).catch(() => ({ stdout: '0' }))
-      const aheadSha = await this.git(root, ['rev-parse', 'HEAD']).catch(() => ({ stdout: '' }))
-      const behindSha = await this.git(root, ['rev-parse', base]).catch(() => ({ stdout: '' }))
+      const ahead = await this.git(root, ['rev-list', '--count', `${base}..HEAD`]).catch((err) => {
+        log.debug('git branchCompare ahead failed:', err)
+        return { stdout: '0' }
+      })
+      const behind = await this.git(root, ['rev-list', '--count', `HEAD..${base}`]).catch((err) => {
+        log.debug('git branchCompare behind failed:', err)
+        return { stdout: '0' }
+      })
+      const aheadSha = await this.git(root, ['rev-parse', 'HEAD']).catch((err) => {
+        log.debug('git branchCompare HEAD failed:', err)
+        return { stdout: '' }
+      })
+      const behindSha = await this.git(root, ['rev-parse', base]).catch((err) => {
+        log.debug('git branchCompare base failed:', err)
+        return { stdout: '' }
+      })
       return {
         ahead: parseInt(ahead.stdout.trim(), 10) || 0,
         behind: parseInt(behind.stdout.trim(), 10) || 0,
@@ -551,7 +596,7 @@ export class WorkspaceGitService {
           const m = /^(author|author-time|summary)\s+(.*)$/.exec(raw)
           if (m) {
             if (m[1] === 'author') cur.author = m[2]
-            else if (m[1] === 'author-time') cur.timestamp = (parseInt(m[2]!, 10) || 0) * 1000
+            else if (m[1] === 'author-time') cur.timestamp = (parseInt(m[2] ?? '0', 10) || 0) * 1000
             continue
           }
           if (raw.startsWith('\t')) {
@@ -643,7 +688,7 @@ export class WorkspaceGitService {
           path: pathOut,
           head,
           branch,
-          exists: existsSync(pathOut),
+          exists: await pathExists(pathOut),
           current: !!currentRoot && this.samePath(pathOut, currentRoot)
         })
       }
@@ -684,7 +729,7 @@ export class WorkspaceGitService {
         'worktree-pool',
         sanitizeSlug(path.basename(repoRoot))
       )
-      mkdirSync(poolDir, { recursive: true })
+      await mkdir(poolDir, { recursive: true })
       // The jailed file tools + the renderer must reach the new worktree.
       let poolGranted = false
       try {
@@ -711,8 +756,8 @@ export class WorkspaceGitService {
       if (!poolGranted) {
         try {
           this.paths?.grantRoot(worktreePath)
-        } catch {
-          /* best effort when pool grant failed */
+        } catch (err) {
+          log.debug('could not grant individual worktree path:', err)
         }
       }
       log.info('created worktree', { repoRoot, worktreePath, branch, base: baseRef || 'HEAD' })
@@ -772,7 +817,10 @@ export class WorkspaceGitService {
       const { stdout: branch } = await this.git(root, ['branch', '--show-current'], 3000)
       const name = branch.trim()
       if (!name) return { ok: false, message: 'No branch is checked out.' }
-      const { stdout: upstream } = await this.git(root, ['rev-parse', '--abbrev-ref', '@{upstream}']).catch(() => ({ stdout: '' }))
+      const { stdout: upstream } = await this.git(root, ['rev-parse', '--abbrev-ref', '@{upstream}']).catch((err) => {
+        log.debug('git push upstream lookup failed:', err)
+        return { stdout: '' }
+      })
       if (!upstream.trim()) {
         await this.git(root, ['push', '-u', 'origin', name], 60000)
         return { ok: true, message: `Pushed ${name} (upstream set to origin/${name}).` }
@@ -952,7 +1000,7 @@ export class WorkspaceGitService {
         'git',
         ['cat-file', 'blob', spec],
         { cwd, timeout: 15000, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer', env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } },
-        (err, stdout) => resolve(err ? null : (stdout as Buffer))
+        (err, stdout) => resolve(err ? null : (stdout))
       )
       child.stdin?.end()
     })
@@ -980,8 +1028,14 @@ export class WorkspaceGitService {
 
   private serialize<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.opQueues.get(key) ?? Promise.resolve()
-    const next = prev.catch(() => undefined).then(fn)
-    const tail = next.catch(() => undefined)
+    const next = prev
+      .catch((err) => {
+        log.debug('git opQueue predecessor failed:', err)
+      })
+      .then(fn)
+    const tail = next.catch((err) => {
+      log.debug('git opQueue step failed:', err)
+    })
     this.opQueues.set(key, tail)
     void tail.then(() => {
       if (this.opQueues.get(key) === tail) this.opQueues.delete(key)
@@ -995,7 +1049,9 @@ export class WorkspaceGitService {
     const stdout = e?.stdout ?? ''
     const timedOut = e?.killed === true || e?.signal === 'SIGTERM'
     const code: GitErrorCode = timedOut ? 'timeout' : classifyGitError(`${stderr}\n${stdout}\n${e?.message ?? ''}`)
-    const line = timedOut ? 'git took too long and was stopped' : gitErrorLine(stderr, stdout || (e?.message ?? ''))
+    const line = timedOut
+      ? 'git took too long and was stopped'
+      : sanitizeGitStderr(gitErrorLine(stderr, stdout || (e?.message ?? '')), 300)
     return { ok: false, code, message: `${prefix}: ${line}${recoveryHint(code)}`, detail: tailText(`${stderr}\n${stdout}`) }
   }
 
@@ -1004,7 +1060,8 @@ export class WorkspaceGitService {
     let cwd: string
     try {
       cwd = this.validate(root)
-    } catch {
+    } catch (err) {
+      log.debug('git toplevel validate failed:', err)
       return null
     }
     try {
@@ -1013,7 +1070,8 @@ export class WorkspaceGitService {
       if (!top) return null
       this.rememberTop(top)
       return top
-    } catch {
+    } catch (err) {
+      log.debug('git toplevel rev-parse failed:', err)
       return null
     }
   }
@@ -1023,7 +1081,8 @@ export class WorkspaceGitService {
     let cwd: string
     try {
       cwd = this.validate(root)
-    } catch {
+    } catch (err) {
+      log.debug('gitDirs validate failed:', err)
       return null
     }
     try {
@@ -1032,7 +1091,8 @@ export class WorkspaceGitService {
       if (!top || !gitDir) return null
       this.rememberTop(top)
       return { top, gitDir, commonDir: common ? path.resolve(cwd, common) : gitDir }
-    } catch {
+    } catch (err) {
+      log.debug('gitDirs rev-parse failed:', err)
       return null
     }
   }
@@ -1043,16 +1103,32 @@ export class WorkspaceGitService {
     if (!dirs) return { ...EMPTY_REPO_STATE }
     const { top, gitDir, commonDir } = dirs
     const [statusRes, remotesRes, stashRes] = await Promise.all([
-      this.exec(top, ['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all'], { timeout: 30000 }).catch(() => ({ stdout: '', stderr: '' })),
-      this.exec(top, ['remote'], { timeout: 5000 }).catch(() => ({ stdout: '', stderr: '' })),
-      this.exec(top, ['rev-list', '--walk-reflogs', '--count', 'refs/stash'], { timeout: 5000 }).catch(() => ({ stdout: '0', stderr: '' }))
+      this.exec(top, ['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all'], { timeout: 30000 }).catch(
+        (err) => {
+          log.debug('repoState status failed:', err)
+          return { stdout: '', stderr: '' }
+        }
+      ),
+      this.exec(top, ['remote'], { timeout: 5000 }).catch((err) => {
+        log.debug('repoState remote failed:', err)
+        return { stdout: '', stderr: '' }
+      }),
+      this.exec(top, ['rev-list', '--walk-reflogs', '--count', 'refs/stash'], { timeout: 5000 }).catch((err) => {
+        log.debug('repoState stash count failed:', err)
+        return { stdout: '0', stderr: '' }
+      })
     ])
     const st = parseStatusV2(statusRes.stdout)
     const unborn = st.oid === '(initial)'
     const detached = st.branch === '(detached)'
     const headSha = unborn ? '' : st.oid
     const headSubject = headSha
-      ? (await this.exec(top, ['log', '-1', '--format=%s', headSha], { timeout: 5000 }).catch(() => ({ stdout: '' }))).stdout.trim()
+      ? (
+          await this.exec(top, ['log', '-1', '--format=%s', headSha], { timeout: 5000 }).catch((err) => {
+            log.debug('repoState headSubject failed:', err)
+            return { stdout: '' }
+          })
+        ).stdout.trim()
       : ''
     const changes = { staged: 0, unstaged: 0, untracked: 0, conflicted: 0 }
     for (const e of st.entries) {
@@ -1065,15 +1141,16 @@ export class WorkspaceGitService {
     }
     const remotes = remotesRes.stdout.split('\n').map((s) => s.trim()).filter(Boolean)
     let operation: GitInProgressOperation = 'none'
-    if (existsSync(path.join(gitDir, 'rebase-merge')) || existsSync(path.join(gitDir, 'rebase-apply'))) operation = 'rebase'
-    else if (existsSync(path.join(gitDir, 'MERGE_HEAD'))) operation = 'merge'
-    else if (existsSync(path.join(gitDir, 'CHERRY_PICK_HEAD'))) operation = 'cherry-pick'
-    else if (existsSync(path.join(gitDir, 'REVERT_HEAD'))) operation = 'revert'
-    else if (existsSync(path.join(gitDir, 'BISECT_LOG'))) operation = 'bisect'
+    if ((await pathExists(path.join(gitDir, 'rebase-merge'))) || (await pathExists(path.join(gitDir, 'rebase-apply')))) operation = 'rebase'
+    else if (await pathExists(path.join(gitDir, 'MERGE_HEAD'))) operation = 'merge'
+    else if (await pathExists(path.join(gitDir, 'CHERRY_PICK_HEAD'))) operation = 'cherry-pick'
+    else if (await pathExists(path.join(gitDir, 'REVERT_HEAD'))) operation = 'revert'
+    else if (await pathExists(path.join(gitDir, 'BISECT_LOG'))) operation = 'bisect'
     let lastFetchAt: number | undefined
     try {
-      lastFetchAt = statSync(path.join(commonDir, 'FETCH_HEAD')).mtimeMs
-    } catch {
+      lastFetchAt = (await stat(path.join(commonDir, 'FETCH_HEAD'))).mtimeMs
+    } catch (err) {
+      log.debug('repoState FETCH_HEAD stat failed:', err)
       lastFetchAt = undefined
     }
     return {
@@ -1143,7 +1220,10 @@ export class WorkspaceGitService {
           break
         case 'current-upstream': {
           args.push('HEAD')
-          const up = await this.exec(top, ['rev-parse', '--abbrev-ref', '@{upstream}'], { timeout: 3000 }).catch(() => ({ stdout: '' }))
+          const up = await this.exec(top, ['rev-parse', '--abbrev-ref', '@{upstream}'], { timeout: 3000 }).catch((err) => {
+            log.debug('graph upstream lookup failed:', err)
+            return { stdout: '' }
+          })
           if (up.stdout.trim()) args.push('@{upstream}')
           break
         }
@@ -1157,7 +1237,10 @@ export class WorkspaceGitService {
       args.push('--', p)
     }
     const argsPreview = `git ${args.filter((a) => !a.startsWith('--format=')).map(quoteArg).join(' ')}`
-    const head = await this.exec(top, ['rev-parse', '--verify', '--quiet', 'HEAD'], { timeout: 3000 }).catch(() => ({ stdout: '' }))
+    const head = await this.exec(top, ['rev-parse', '--verify', '--quiet', 'HEAD'], { timeout: 3000 }).catch((err) => {
+      log.debug('graph HEAD lookup failed:', err)
+      return { stdout: '' }
+    })
     const headSha = head.stdout.trim()
     if (!headSha && !(q.scope === 'remote' || q.scope === 'all' || q.ref)) return { ...empty, argsPreview }
     try {
@@ -1197,9 +1280,18 @@ export class WorkspaceGitService {
       const [h = sha, p = '', an = '', ae = '', at = '0', cn = '', ce = '', ct = '0', s = '', ...bodyParts] = stdout.split('\x1f')
       const parents = p.trim() ? p.trim().split(/\s+/) : []
       const [files, branchesRes, tagsRes] = await Promise.all([
-        this.changedFiles(top, parents[0] ?? null, sha).catch(() => [] as GitChangedFile[]),
-        this.exec(top, ['branch', '-a', '--contains', sha, '--format=%(refname:short)'], { timeout: 8000 }).catch(() => ({ stdout: '' })),
-        this.exec(top, ['tag', '--points-at', sha], { timeout: 5000 }).catch(() => ({ stdout: '' }))
+        this.changedFiles(top, parents[0] ?? null, sha).catch((err) => {
+          log.debug('commitDetails changedFiles failed:', err)
+          return [] as GitChangedFile[]
+        }),
+        this.exec(top, ['branch', '-a', '--contains', sha, '--format=%(refname:short)'], { timeout: 8000 }).catch((err) => {
+          log.debug('commitDetails branches failed:', err)
+          return { stdout: '' }
+        }),
+        this.exec(top, ['tag', '--points-at', sha], { timeout: 5000 }).catch((err) => {
+          log.debug('commitDetails tags failed:', err)
+          return { stdout: '' }
+        })
       ])
       const branches = branchesRes.stdout
         .split('\n')
@@ -1237,8 +1329,14 @@ export class WorkspaceGitService {
     try {
       const [statusRes, stagedRes, unstagedRes] = await Promise.all([
         this.exec(top, ['status', '--porcelain=v2', '-z', '--untracked-files=all'], { timeout: 30000 }),
-        this.exec(top, ['diff', '--cached', '-M', '--numstat', '-z'], { timeout: 30000 }).catch(() => ({ stdout: '' })),
-        this.exec(top, ['diff', '--numstat', '-z'], { timeout: 30000 }).catch(() => ({ stdout: '' }))
+        this.exec(top, ['diff', '--cached', '-M', '--numstat', '-z'], { timeout: 30000 }).catch((err) => {
+          log.debug('workingTree staged numstat failed:', err)
+          return { stdout: '' }
+        }),
+        this.exec(top, ['diff', '--numstat', '-z'], { timeout: 30000 }).catch((err) => {
+          log.debug('workingTree unstaged numstat failed:', err)
+          return { stdout: '' }
+        })
       ])
       const st = parseStatusV2(statusRes.stdout)
       const staged = new Map(parseNumstatZ(stagedRes.stdout).map((s) => [s.path, s]))
@@ -1291,7 +1389,8 @@ export class WorkspaceGitService {
       if (!s.isFile()) return null
       if (s.size > MAX_DIFF_SIDE_BYTES) return Buffer.alloc(MAX_DIFF_SIDE_BYTES + 1)
       return await readFile(abs)
-    } catch {
+    } catch (err) {
+      log.debug('readWorktree failed:', rel, err)
       return null
     }
   }
@@ -1387,9 +1486,18 @@ export class WorkspaceGitService {
     try {
       const toRev = to === 'WORKTREE' ? 'HEAD' : to
       const [mb, aheadRes, behindRes] = await Promise.all([
-        this.exec(top, ['merge-base', from, toRev], { timeout: 10000 }).catch(() => ({ stdout: '' })),
-        this.exec(top, ['log', '--date-order', '--decorate=full', `--format=${GRAPH_LOG_FORMAT}`, '--max-count=300', `${from}..${toRev}`], { timeout: 20000 }).catch(() => ({ stdout: '' })),
-        this.exec(top, ['log', '--date-order', '--decorate=full', `--format=${GRAPH_LOG_FORMAT}`, '--max-count=300', `${toRev}..${from}`], { timeout: 20000 }).catch(() => ({ stdout: '' }))
+        this.exec(top, ['merge-base', from, toRev], { timeout: 10000 }).catch((err) => {
+          log.debug('compareRefs merge-base failed:', err)
+          return { stdout: '' }
+        }),
+        this.exec(top, ['log', '--date-order', '--decorate=full', `--format=${GRAPH_LOG_FORMAT}`, '--max-count=300', `${from}..${toRev}`], { timeout: 20000 }).catch((err) => {
+          log.debug('compareRefs ahead log failed:', err)
+          return { stdout: '' }
+        }),
+        this.exec(top, ['log', '--date-order', '--decorate=full', `--format=${GRAPH_LOG_FORMAT}`, '--max-count=300', `${toRev}..${from}`], { timeout: 20000 }).catch((err) => {
+          log.debug('compareRefs behind log failed:', err)
+          return { stdout: '' }
+        })
       ])
       const nameArgs = to === 'WORKTREE' ? ['diff', '-M', '--name-status', '-z', from] : ['diff', '-M', '--name-status', '-z', from, to]
       const statArgs = to === 'WORKTREE' ? ['diff', '-M', '--numstat', '-z', from] : ['diff', '-M', '--numstat', '-z', from, to]
@@ -1421,7 +1529,10 @@ export class WorkspaceGitService {
       const { stdout: meta } = await this.exec(top, ['log', '-1', '--walk-reflogs', '--format=%gs%x1f%at', ref], { timeout: 5000 })
       const [message = '', at = '0'] = meta.trim().split('\x1f')
       const files = await this.changedFiles(top, `${ref}^1`, ref)
-      const untrackedRes = await this.exec(top, ['ls-tree', '-r', '--name-only', `${ref}^3`], { timeout: 5000 }).catch(() => ({ stdout: '' }))
+      const untrackedRes = await this.exec(top, ['ls-tree', '-r', '--name-only', `${ref}^3`], { timeout: 5000 }).catch((err) => {
+        log.debug('stashDetails untracked lookup failed:', err)
+        return { stdout: '' }
+      })
       return {
         index: i,
         message,
@@ -1440,8 +1551,12 @@ export class WorkspaceGitService {
     try {
       await this.exec(top, ['merge-base', '--is-ancestor', 'HEAD', '@{upstream}'], { timeout: 5000 })
       return true
-    } catch {
-      const r = await this.exec(top, ['branch', '-r', '--contains', 'HEAD'], { timeout: 5000 }).catch(() => ({ stdout: '' }))
+    } catch (err) {
+      log.debug('headIsPushed upstream check failed, checking remote branches:', err)
+      const r = await this.exec(top, ['branch', '-r', '--contains', 'HEAD'], { timeout: 5000 }).catch((err2) => {
+        log.debug('headIsPushed remote branch check failed:', err2)
+        return { stdout: '' }
+      })
       return r.stdout.trim().length > 0
     }
   }
@@ -1467,9 +1582,21 @@ export class WorkspaceGitService {
       return out.length === list.length && out.every(isSafeRepoPath) ? out : null
     }
     const headExists = async (): Promise<boolean> =>
-      Boolean((await this.exec(top, ['rev-parse', '--verify', '--quiet', 'HEAD'], { timeout: 3000 }).catch(() => ({ stdout: '' }))).stdout.trim())
+      Boolean(
+        (
+          await this.exec(top, ['rev-parse', '--verify', '--quiet', 'HEAD'], { timeout: 3000 }).catch((err) => {
+            log.debug('runOpInner headExists check failed:', err)
+            return { stdout: '' }
+          })
+        ).stdout.trim()
+      )
     const newHead = async (): Promise<string> =>
-      (await this.exec(top, ['rev-parse', 'HEAD'], { timeout: 3000 }).catch(() => ({ stdout: '' }))).stdout.trim()
+      (
+        await this.exec(top, ['rev-parse', 'HEAD'], { timeout: 3000 }).catch((err) => {
+          log.debug('runOpInner newHead lookup failed:', err)
+          return { stdout: '' }
+        })
+      ).stdout.trim()
     try {
       switch (op.op) {
         case 'stage': {

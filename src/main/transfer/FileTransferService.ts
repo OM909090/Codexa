@@ -136,24 +136,36 @@ export function kindForMime(mime: string): TransferKind {
   return 'document'
 }
 
+/** Hard upper bound on decoded `data:` URL bytes to prevent OOM / disk exhaustion. */
+export const MAX_DATA_URL_BYTES = 25 * 1024 * 1024
+const SAFE_MIME_EXT_RE = /^[a-z0-9]{1,10}$/
+
 /** Default extension for a captured/decoded mime (PURE). */
-function extForMime(mime: string): string {
+export function extForMime(mime: string): string {
   const m = mime.split(';')[0]?.trim().toLowerCase() ?? ''
   for (const [ext, known] of Object.entries(MIME_BY_EXT)) if (known === m) return ext
-  const sub = m.split('/')[1]?.split('+')[0]
-  return sub ? `.${sub}` : '.bin'
+  const sub = (m.split('/')[1]?.split('+')[0] ?? '').trim()
+  return SAFE_MIME_EXT_RE.test(sub) ? `.${sub}` : '.bin'
 }
 
-/** Parse a `data:` URL into bytes + mime (PURE). Returns null when malformed. */
-export function parseDataUrl(s: string): { bytes: Buffer; mime: string } | null {
+/** Parse a `data:` URL into bytes + mime (PURE). Returns null when malformed or over cap. */
+export function parseDataUrl(s: string, maxBytes = MAX_DATA_URL_BYTES): { bytes: Buffer; mime: string } | null {
   const m = /^data:([^;,]*)(?:;charset=[^;,]+)?(;base64)?,(.*)$/is.exec(s.trim())
   if (!m) return null
   const [, mime, isB64, payload] = m
+  const rawPayload = payload ?? ''
+  if (isB64) {
+    const compact = rawPayload.replace(/\s+/g, '')
+    const estimatedBytes = Math.ceil((compact.length * 3) / 4)
+    if (estimatedBytes > maxBytes) return null
+  } else if (rawPayload.length > maxBytes * 3) {
+    return null
+  }
   try {
     const bytes = isB64
-      ? Buffer.from(payload ?? '', 'base64')
-      : Buffer.from(decodeURIComponent(payload ?? ''), 'utf8')
-    if (bytes.length === 0) return null
+      ? Buffer.from(rawPayload, 'base64')
+      : Buffer.from(decodeURIComponent(rawPayload), 'utf8')
+    if (bytes.length === 0 || bytes.length > maxBytes) return null
     return { bytes, mime: (mime || 'application/octet-stream').trim() }
   } catch (err) {
     // SILENT-OK: a malformed/undecodable payload IS the null result, and the

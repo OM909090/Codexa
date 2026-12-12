@@ -234,7 +234,7 @@ describe('privacy ratchet — reinforce must not lose owner_private', () => {
       identity: { contextFor: () => '' } as unknown as IIdentityService,
       getProjectRoot: () => '/tmp'
     })
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     ;(extractor as any).resolveNode(draft)
   }
 
@@ -284,7 +284,7 @@ describe('privacy ratchet — reinforce must not lose owner_private', () => {
 describe('IdentityService.contextFor — owner "about" is owner-only', () => {
   let home: string
   let prevHome: string | undefined
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   let Identity: any
 
   beforeEach(async () => {

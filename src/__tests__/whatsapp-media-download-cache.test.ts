@@ -175,7 +175,7 @@ describe('WhatsApp media download failure cache & bridge stall mitigation', () =
   describe('WaRuntime.download - avoiding repeat requests for tombstoned media', () => {
     it('tombstones media when bridge returns 403/410/hash mismatch and never re-requests it', async () => {
       const runtime = new WhatsAppMcpRuntime(() => {})
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const r: any = runtime as any
       r.proc = { kill: () => {} }
       r.port = 18888
@@ -224,7 +224,7 @@ describe('WhatsApp media download failure cache & bridge stall mitigation', () =
 
     it('tombstones media when retries are exhausted after repeated transport failures', async () => {
       const runtime = new WhatsAppMcpRuntime(() => {})
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const r: any = runtime as any
       r.proc = { kill: () => {} }
       r.port = 18888
@@ -237,9 +237,9 @@ describe('WhatsApp media download failure cache & bridge stall mitigation', () =
       })
 
       // Speed up retry delays for test
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const origDelays = (WhatsAppMcpRuntime as any).DOWNLOAD_RETRY_DELAYS_MS
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       ;(WhatsAppMcpRuntime as any).DOWNLOAD_RETRY_DELAYS_MS = [5, 5]
 
       try {
@@ -256,7 +256,7 @@ describe('WhatsApp media download failure cache & bridge stall mitigation', () =
         expect(res2).toBeNull()
         expect(fetchCount).toBe(3) // unchanged!
       } finally {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+         
         ;(WhatsAppMcpRuntime as any).DOWNLOAD_RETRY_DELAYS_MS = origDelays
         globalThis.fetch = originalFetch
       }
@@ -267,7 +267,7 @@ describe('WhatsApp media download failure cache & bridge stall mitigation', () =
     it('fetchMedia skips tombstoned media before calling runtime.download', async () => {
       const store = new FakeStore()
       const bridge = new WhatsAppBridge(makeConfig(), noopChat, new EventBus(), store)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const b: any = bridge as any
 
       let runtimeDownloadCalls = 0
@@ -302,7 +302,7 @@ describe('WhatsApp media download failure cache & bridge stall mitigation', () =
     it('sweepRecentMedia skips media older than 7 days', async () => {
       const store = new FakeStore()
       const bridge = new WhatsAppBridge(makeConfig(), noopChat, new EventBus(), store)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const b: any = bridge as any
 
       const chatJid = '2222222222@s.whatsapp.net'
@@ -349,7 +349,7 @@ describe('WhatsApp media download failure cache & bridge stall mitigation', () =
         }
       }
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       await (b as any).sweepRecentMedia()
 
       expect(downloadedIds).not.toContain('OLD_MEDIA')
@@ -359,7 +359,7 @@ describe('WhatsApp media download failure cache & bridge stall mitigation', () =
     it('sweepRecentMedia skips tombstoned media without attempting download', async () => {
       const store = new FakeStore()
       const bridge = new WhatsAppBridge(makeConfig(), noopChat, new EventBus(), store)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const b: any = bridge as any
 
       const chatJid = '3333333333@s.whatsapp.net'
@@ -407,7 +407,7 @@ describe('WhatsApp media download failure cache & bridge stall mitigation', () =
         }
       }
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       await (b as any).sweepRecentMedia()
 
       expect(downloadedIds).not.toContain('FAILED_ALREADY')
@@ -417,7 +417,7 @@ describe('WhatsApp media download failure cache & bridge stall mitigation', () =
     it('sweepRecentMedia stops sweeping a chat after consecutive failures to avoid bridge stalls', async () => {
       const store = new FakeStore()
       const bridge = new WhatsAppBridge(makeConfig(), noopChat, new EventBus(), store)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const b: any = bridge as any
 
       const chatJid1 = 'chat1@s.whatsapp.net'
@@ -475,7 +475,7 @@ describe('WhatsApp media download failure cache & bridge stall mitigation', () =
         }
       }
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       await (b as any).sweepRecentMedia()
 
       // In chat 1, MAX_SWEEP_CONSECUTIVE_FAILURES is 2, so it should stop after STALL_1 and STALL_2!

@@ -142,7 +142,7 @@ export class InputSanitizer {
         seen.set(value, copy)
         return copy
       }
-      const TypedCtor = value.constructor as new (buf: ArrayBuffer) => ArrayBufferView
+      const TypedCtor = value.constructor as new (buf: ArrayBufferLike) => ArrayBufferView
       const copy = new TypedCtor(sliced)
       seen.set(value, copy)
       return copy

@@ -147,7 +147,10 @@ export class WhatsAppRelayGateway {
     const relayId = relay.id
     run.started
       .then((agentTaskId) => this.master.updateRelay(relayId, 'processing', { agentTaskId }))
-      .catch(() => undefined)
+      .catch((err) => {
+        void err
+        return undefined
+      })
     const finished = run.done.then((r) => this.settle(relay, r))
     return { kind: 'running', relay: this.master.getRelay(relayId) ?? relay, finished }
   }

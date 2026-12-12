@@ -7,7 +7,7 @@ import { createServer } from 'node:http'
 import { WebSocketServer } from 'ws'
 
 const PORT = 45993
-const HOST = '0.0.0.0'
+const HOST = process.argv.includes('--lan') ? '0.0.0.0' : (process.env.HOST?.trim() || '127.0.0.1')
 
 process.on('uncaughtException', (err) => {
   console.log(`  UNCAUGHT_EXCEPTION: ${err.code ?? ''} ${err.message}`)

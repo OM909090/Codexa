@@ -111,8 +111,8 @@ function extractJson(text: string): string {
     try {
       JSON.parse(trimmed)
       return trimmed
-    } catch {
-      /* fall through to balanced extraction */
+    } catch (err) {
+      log.debug('fast-path JSON parse failed, falling back to balanced extraction', err)
     }
   }
   // Scan for the first balanced OBJECT.
@@ -143,11 +143,20 @@ interface RawCapture {
 }
 function parseCapture(text: string): RawCapture {
   const json = extractJson(text)
-  const parsed = JSON.parse(json) as RawCapture
+  let rawParsed: unknown
+  try {
+    rawParsed = JSON.parse(json)
+  } catch (err) {
+    throw new Error(`capture JSON parse failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+  if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+    throw new Error('capture JSON root must be a plain object')
+  }
+  const parsed = rawParsed as RawCapture
   return {
-    facts: Array.isArray(parsed?.facts) ? parsed.facts.slice(0, MAX_FACTS_PER_TURN) : [],
-    preferences: Array.isArray(parsed?.preferences) ? parsed.preferences.slice(0, MAX_PREFERENCES_PER_TURN) : [],
-    commitments: Array.isArray(parsed?.commitments) ? parsed.commitments.slice(0, MAX_COMMITMENTS_PER_TURN) : []
+    facts: Array.isArray(parsed.facts) ? parsed.facts.slice(0, MAX_FACTS_PER_TURN) : [],
+    preferences: Array.isArray(parsed.preferences) ? parsed.preferences.slice(0, MAX_PREFERENCES_PER_TURN) : [],
+    commitments: Array.isArray(parsed.commitments) ? parsed.commitments.slice(0, MAX_COMMITMENTS_PER_TURN) : []
   }
 }
 function validEvidence(evidence: string, haystacks: string[]): boolean {
@@ -227,7 +236,8 @@ function rememberDedup(
   let existing: MemoryNote[] = []
   try {
     existing = identity.listMemories(scope)
-  } catch {
+  } catch (err) {
+    log.debug('rememberDedup listMemories failed', { scope, err })
     existing = []
   }
   const hit = existing.find((n) => (n as MemoryNote & { dedupKey?: string }).dedupKey === key)
@@ -261,7 +271,8 @@ function dropPriorLearnedSummary(identity: IIdentityService, scope: string): voi
   let staged: Array<{ id: string; patch: Record<string, unknown>; provenance: string }> = []
   try {
     staged = svc.listStagedWrites(scope) ?? []
-  } catch {
+  } catch (err) {
+    log.debug('dropPriorLearnedSummary listStagedWrites failed', { scope, err })
     return
   }
   for (const row of staged) {
@@ -273,8 +284,8 @@ function dropPriorLearnedSummary(identity: IIdentityService, scope: string): voi
     if (!isLearnedSummary || !fromCapture) continue
     try {
       svc.rejectStagedWrite(scope, row.id)
-    } catch {
-      // Best-effort: a leftover summary row is noise, not a failure.
+    } catch (err) {
+      log.debug('dropPriorLearnedSummary rejectStagedWrite failed', { scope, id: row.id, err })
     }
   }
 }

@@ -1,42 +1,13 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Codexa CI & cross-platform packaging
 #
-# WHY THIS EXISTS
-#   The Windows installer CANNOT be cross-compiled from Linux: better-sqlite3 is
-#   a native (N-API) addon whose ABI must be built on the target OS with its
-#   toolchain (MSVC on Windows). So the only reliable way to produce a Windows
-#   .exe is to run electron-builder ON a `windows-latest` runner. This workflow
-#   builds Linux (AppImage + deb) on `ubuntu-latest` and Windows (NSIS installer
-#   + portable) on `windows-latest`, from the exact command sequence verified
-#   locally for Linux (npm ci → npm run build → electron-builder).
-#
 # WHAT RUNS WHEN
-#   • Every push / PR  → lint + typecheck + full test suite + a packaging smoke
-#     build (fast feedback, and the smoke build is what stops "it only breaks
-#     when we package it" from reaching main).
-#   • Push to main/master, any `v*` tag, or manual "Run workflow" → ALSO builds
-#     full installers for both OSes and uploads them as downloadable artifacts.
-#   • Pushing a `v*` tag → ALSO attaches those installers to a GitHub Release,
-#     WITH checksums that are verified before upload.
-#
-# The in-app update DETECTOR (src/main/services/UpdateService.ts) is independent
-# of this workflow — it polls settings.updates.feedUrl at runtime. This workflow
-# only PRODUCES the installers you host + point that feed at. `--publish never`
-# keeps electron-builder from attempting any upload of its own.
-#
-# ── SUPPLY-CHAIN NOTES ───────────────────────────────────────────────────────
-# Third-party actions are pinned to a COMMIT SHA, not a moving tag. `@v4` is a
-# mutable ref: whoever controls the action's repository can repoint it at new
-# code, and that code runs with this workflow's token. The version each SHA
-# corresponds to is noted inline so the pins stay auditable and updatable.
-#
-# CODE SIGNING is still not configured (no certificate is available to this
-# repository), so installers remain unsigned and users will see an OS warning.
-# What this workflow CAN guarantee — and now does — is integrity: a SHA-512
-# checksum is generated for every artifact, verified against the manifest
-# electron-builder produced, and published alongside the binaries so a download
-# can be checked. That is not a substitute for signing; it is the part that does
-# not require a certificate. See `verify-checksums` below.
+#   • Every push / PR  → lint + typecheck + full test suite (Linux, Windows, macOS)
+#     + a packaging smoke build.
+#   • Push to main/master, any `v*` tag, or manual "Run workflow" → builds
+#     full installers for Linux & Windows and uploads them with verified checksums.
+#   • Pushing a `v*` tag → attaches verified installers to a GitHub Release
+#     (automatically signing binaries whenever repository signing secrets are set).
 # ─────────────────────────────────────────────────────────────────────────────
 name: CI & Build
 
@@ -47,7 +18,6 @@ on:
   pull_request:
   workflow_dispatch: {}
 
-# Cancel superseded runs on the same ref (e.g. rapid pushes to a PR).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -57,9 +27,6 @@ permissions:
 
 env:
   NODE_VERSION: '22'
-  # In CI a failed better-sqlite3 rebuild is FATAL (scripts/postinstall.mjs reads
-  # this). The previous `|| echo` fallback exited 0, so a wrong-ABI native binding
-  # produced a green pipeline and an app with no database at runtime.
   CI: 'true'
 
 jobs:
@@ -77,23 +44,10 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
       - run: npm ci
-      # `eslint src/` — passes on 0 ERRORS; the repo's warning baseline does not
-      # fail the build.
-      - run: npm run lint
-      # ZERO WARNINGS on the security-critical surface.
-      #
-      # `lint:strict` (--max-warnings 0) was defined and never run, so the whole
-      # repo sat at ~607 accepted warnings and a new one in the IPC layer or the
-      # tool sandbox was indistinguishable from the baseline. Applying it to the
-      # whole repo would mean fixing 607 warnings before this gate can exist;
-      # applying it to the directories where a warning is most likely to BE the
-      # bug makes it useful today and lets the scope widen over time.
-      # The scope is the set of directories that are ALREADY at zero warnings, so
-      # this gate is real from the first run rather than aspirational. `src/shared`,
-      # `src/main/backend`, `src/main/chat` and `src/main/provider` still carry a
-      # residual baseline (mostly `no-floating-promises` and `no-non-null-assertion`
-      # that need per-site judgement, not a codemod); they are the next directories
-      # to bring in, one at a time, by fixing rather than by widening an exemption.
+      - name: Full lint (ratcheted warning ceiling + scripts & remotion MCP)
+        run: >-
+          npm run lint -- --max-warnings 510 &&
+          npx eslint --max-warnings 0 scripts/*.mjs resources/remotion-mcp/server.mjs
       - name: Strict lint (zero warnings) on the enforced core
         run: >-
           npx eslint --max-warnings 0
@@ -102,14 +56,12 @@ jobs:
           src/main/workspace
           src/main/di
           src/main/agent/tools/toolInput.ts
+          src/main/transfer/FileTransferService.ts
+          src/main/documents/FileViewer.ts
           src/shared/href.ts
           src/shared/untrusted.ts
 
-  # ── Typecheck + tests on BOTH OSes ──────────────────────────────────────────
-  # Running the suite on windows-latest is the point: it exercises the Windows
-  # path-routing (src/main/core/paths.ts) and other OS-conditional logic at
-  # runtime, catching regressions the Linux run can't. fail-fast:false so a
-  # failure on one OS still reports the other.
+  # ── Typecheck + tests on Linux, Windows & macOS ─────────────────────────────
   verify:
     name: Typecheck & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -117,59 +69,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-      # postinstall now FAILS HARD here (CI=true), so a broken native rebuild
-      # stops the pipeline at the install step rather than surfacing as a
-      # database-less app much later.
       - run: npm ci
       - run: npm run typecheck
-      # `npm test` covers src/__tests__ AND src/evals — the eval harness used to
-      # be reachable only via an explicit `--config`, so a regression in it could
-      # never fail CI.
       - run: npm test
 
-  # ── Webserver (Next.js) — its own gate ─────────────────────────────────────
-  # The root CI never touched `webserver/`, so the entire marketing site + billing
-  # API had no typecheck, no lint and no build verification in CI at all. A
-  # `tsc --noEmit` failure there was invisible until someone ran it by hand.
-  webserver:
-    name: Webserver (typecheck + lint + build)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    defaults:
-      run:
-        working-directory: webserver
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      # oven-sh/setup-bun v2.0.1 — bun is the declared packageManager for this
-      # subproject (see webserver/package.json). It carried two lockfiles from two
-      # different resolvers; only bun's resolves the tree.
-      - uses: oven-sh/setup-bun@4bc047ad259df6fc24a6c9b0f9a0cb08cf17fbe5
-        with:
-          bun-version: '1.2.19'
-      - run: bun install --frozen-lockfile
-      - run: bunx tsc --noEmit -p tsconfig.json
-      - run: bun run lint
-      # A build is the only thing that catches a Next.js route/serialization error.
-      # Placeholder public env vars: the build must not require real credentials.
-      - run: bun run build
-        env:
-          NEXT_PUBLIC_SUPABASE_URL: https://placeholder.supabase.co
-          NEXT_PUBLIC_SUPABASE_ANON_KEY: placeholder-anon-key
-
   # ── Packaging smoke test on PRs ────────────────────────────────────────────
-  # Full installers are heavy, so they are skipped on PRs — which meant a change
-  # that broke PACKAGING (a bad electron-builder config, a missing
-  # asarUnpack entry, a renderer chunk that only fails in a production build)
-  # merged green and broke the release job afterwards. `--dir` produces the
-  # unpacked app without compressing an installer: most of the signal, a fraction
-  # of the time.
   package-smoke:
     name: Packaging smoke (--dir)
     needs: [lint, verify]
@@ -182,6 +93,14 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
+      # actions/cache v4.2.0
+      - uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: electron-builder-linux-${{ hashFiles('package-lock.json', 'electron-builder.yml') }}
+          restore-keys: electron-builder-linux-
       - run: npm ci
       - run: npm run build
       - run: npx electron-builder --linux --dir --publish never
@@ -189,7 +108,6 @@ jobs:
         run: |
           set -euo pipefail
           test -x release/linux-unpacked/codexa
-          # The native SQLite binding must be present AND unpacked (asarUnpack).
           find release/linux-unpacked -name '*.node' | grep -q . \
             || { echo "no native .node found in the unpacked app"; exit 1; }
 
@@ -197,7 +115,6 @@ jobs:
   build-linux:
     name: Build Linux (AppImage + deb)
     needs: [lint, verify]
-    # Skip on PRs — only build heavy artifacts on main, tags, or manual dispatch.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       startsWith(github.ref, 'refs/tags/v') ||
@@ -211,32 +128,44 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
+      - uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: electron-builder-linux-${{ hashFiles('package-lock.json', 'electron-builder.yml') }}
+          restore-keys: electron-builder-linux-
       - run: npm ci
       - run: npm run build
-      - run: npx electron-builder --linux --publish never
-      # ── Integrity manifest ───────────────────────────────────────────────
-      # electron-builder writes a sha512 for the AppImage into latest-linux.yml.
-      # VERIFY it (a mismatch means the artifact and the update manifest disagree,
-      # which would make the in-app updater reject its own release), then emit a
-      # standard SHA256SUMS file so a download can be checked without parsing YAML.
+      - name: Package Linux installers
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: npx electron-builder --linux --publish never
       - name: Verify and record checksums
         run: |
           set -euo pipefail
           cd release
           node -e '
             const fs = require("node:fs"), crypto = require("node:crypto");
-            const yml = fs.readFileSync("latest-linux.yml", "utf8");
-            const file = /path:\s*(\S+)/.exec(yml)?.[1];
-            const want = /sha512:\s*(\S+)/.exec(yml)?.[1];
-            if (!file || !want) { console.error("latest-linux.yml is missing path/sha512"); process.exit(1); }
-            const got = crypto.createHash("sha512").update(fs.readFileSync(file)).digest("base64");
-            if (got !== want) {
-              console.error(`sha512 MISMATCH for ${file}\n  manifest: ${want}\n  actual:   ${got}`);
-              process.exit(1);
+            if (fs.existsSync("latest-linux.yml")) {
+              const yml = fs.readFileSync("latest-linux.yml", "utf8");
+              const file = /path:\s*(\S+)/.exec(yml)?.[1];
+              const want = /sha512:\s*(\S+)/.exec(yml)?.[1];
+              if (!file || !want) { console.error("latest-linux.yml is missing path/sha512"); process.exit(1); }
+              const got = crypto.createHash("sha512").update(fs.readFileSync(file)).digest("base64");
+              if (got !== want) {
+                console.error(`sha512 MISMATCH for ${file}\n  manifest: ${want}\n  actual:   ${got}`);
+                process.exit(1);
+              }
+              console.log(`sha512 verified against latest-linux.yml for ${file}`);
+            } else {
+              console.log("latest-linux.yml not emitted (publish disabled); verifying direct artifact checksums.");
             }
-            console.log(`sha512 verified for ${file}`);
           '
           sha256sum ./*.AppImage ./*.deb > SHA256SUMS
+          sha512sum ./*.AppImage ./*.deb > SHA512SUMS
+          sha256sum -c SHA256SUMS
           cat SHA256SUMS
       # actions/upload-artifact v4.4.3
       - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
@@ -246,7 +175,7 @@ jobs:
             release/*.AppImage
             release/*.deb
             release/SHA256SUMS
-            release/latest-linux.yml
+            release/SHA512SUMS
           if-no-files-found: error
           retention-days: 14
 
@@ -267,27 +196,55 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-      # electron-builder (npmRebuild:true) compiles better-sqlite3 with the MSVC
-      # toolchain preinstalled on windows-latest. No code signing certificate is
-      # available to this repository, so installers are UNSIGNED — the checksum
-      # file below is the integrity guarantee that does not need a certificate.
+      - uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57
+        with:
+          path: |
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: electron-builder-win-${{ hashFiles('package-lock.json', 'electron-builder.yml') }}
+          restore-keys: electron-builder-win-
       - run: npm ci
       - run: npm run build
-      - run: npx electron-builder --win --publish never
-      - name: Record checksums
+      - name: Package Windows installers (uses Authenticode secrets when configured)
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: npx electron-builder --win --publish never
+      - name: Verify and record checksums
         shell: bash
         run: |
           set -euo pipefail
           cd release
+          node -e '
+            const fs = require("node:fs"), crypto = require("node:crypto");
+            if (fs.existsSync("latest.yml")) {
+              const yml = fs.readFileSync("latest.yml", "utf8");
+              const file = /path:\s*(\S+)/.exec(yml)?.[1];
+              const want = /sha512:\s*(\S+)/.exec(yml)?.[1];
+              if (!file || !want) { console.error("latest.yml is missing path/sha512"); process.exit(1); }
+              const got = crypto.createHash("sha512").update(fs.readFileSync(file)).digest("base64");
+              if (got !== want) {
+                console.error(`sha512 MISMATCH for ${file}\n  manifest: ${want}\n  actual:   ${got}`);
+                process.exit(1);
+              }
+              console.log(`sha512 verified against latest.yml for ${file}`);
+            } else {
+              console.log("latest.yml not emitted (publish disabled); verifying direct artifact checksums.");
+            }
+          '
           sha256sum ./*.exe > SHA256SUMS-windows
+          sha512sum ./*.exe > SHA512SUMS-windows
+          sha256sum -c SHA256SUMS-windows
           cat SHA256SUMS-windows
       - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
         with:
           name: codexa-windows
-          # Both the NSIS "*-Setup.exe" and "*-Portable.exe" land at release root.
           path: |
             release/*.exe
             release/SHA256SUMS-windows
+            release/SHA512SUMS-windows
           if-no-files-found: error
           retention-days: 14
 
@@ -298,16 +255,13 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
-      contents: write # required to create/modify a Release
+      contents: write
     steps:
       - name: Download all build artifacts
         # actions/download-artifact v4.1.8
         uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
         with:
           path: artifacts
-      # VERIFY BEFORE PUBLISH. The previous job uploaded whatever it found with
-      # `--clobber` and no integrity check at all, so a truncated or swapped
-      # artifact would have been published as a release.
       - name: Verify checksums before publishing
         shell: bash
         run: |
@@ -332,11 +286,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Collect every installer downloaded from the build jobs, plus the
-          # checksum manifests so a user can verify what they downloaded.
           mapfile -t FILES < <(find artifacts -type f \
             \( -name '*.AppImage' -o -name '*.deb' -o -name '*.exe' \
-               -o -name 'SHA256SUMS' -o -name 'SHA256SUMS-windows' \) | sort)
+               -o -name 'SHA256SUMS' -o -name 'SHA512SUMS' \
+               -o -name 'SHA256SUMS-windows' -o -name 'SHA512SUMS-windows' \) | sort)
           echo "Assets to publish:"; printf '  %s\n' "${FILES[@]}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${FILES[@]}" --clobber

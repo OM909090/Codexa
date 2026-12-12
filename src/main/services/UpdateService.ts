@@ -41,6 +41,7 @@ export class UpdateService {
   private readonly config: IConfigService
   private readonly bus: IEventBus
   private readonly currentVersion: string
+  private readonly rawCurrentVersion: string
   private readonly platform: NodeJS.Platform
   private readonly arch: string
   private readonly fetchFn: UpdateFetch
@@ -56,6 +57,7 @@ export class UpdateService {
     this.config = deps.config
     this.bus = deps.bus
     this.currentVersion = normalizeVersion(deps.currentVersion) ?? '0.0.0'
+    this.rawCurrentVersion = (typeof deps.currentVersion === 'string' ? deps.currentVersion.trim().replace(/^v/i, '') : '') || this.currentVersion
     this.platform = deps.platform ?? process.platform
     this.arch = deps.arch ?? process.arch
     this.fetchFn = deps.fetchFn ?? defaultFetch
@@ -94,16 +96,17 @@ export class UpdateService {
   }
 
   private arm(hours: number): void {
-    if (this.timer && hours === this.armedHours) return
+    const clamped = clampUpdateIntervalHours(hours)
+    if (this.timer && clamped === this.armedHours) return
     if (this.timer) {
       clearInterval(this.timer)
       this.timer = null
     }
-    this.armedHours = hours
-    if (!(hours > 0)) return
+    this.armedHours = clamped
+    if (clamped <= 0) return
     this.timer = setInterval(() => {
       this.check().catch((err) => swallow(err, 'update.periodic_check_failed'))
-    }, hours * 3_600_000)
+    }, clamped * 3_600_000)
     // Don't let the re-check timer keep the process alive at shutdown.
     if (typeof this.timer.unref === 'function') this.timer.unref()
   }
@@ -170,7 +173,7 @@ export class UpdateService {
     }
 
     const info: UpdateInfo = {
-      available: compareVersions(parsed.version, this.currentVersion) > 0,
+      available: compareVersions(parsed.version, this.rawCurrentVersion) > 0,
       currentVersion: this.currentVersion,
       latestVersion: parsed.version,
       ...(parsed.notes ? { notes: parsed.notes } : {}),
@@ -235,20 +238,32 @@ export interface ParsedManifest {
   downloadUrl?: string
 }
 
+/** Clamp configured update poll interval (hours) to [1, 168] (or 0 when disabled). */
+export function clampUpdateIntervalHours(hours: number): number {
+  if (!Number.isFinite(hours) || hours <= 0) return 0
+  return Math.min(168, Math.max(1, Math.floor(hours)))
+}
+
+/** Accept only HTTPS URLs from an update manifest (blocks javascript:, file:, http:). */
+export function sanitizeUpdateUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined
+  try {
+    const u = new URL(raw)
+    if (u.protocol !== 'https:') return undefined
+    return u.toString()
+  } catch (err) {
+    void err
+    return undefined
+  }
+}
+
 function firstString(...vals: unknown[]): string | undefined {
   for (const v of vals) if (typeof v === 'string' && v.trim()) return v.trim()
   return undefined
 }
 
 /**
- * Parse a feed manifest into a {@link ParsedManifest}. Tolerant by design:
- *   • a top-level release, OR a per-channel one under `channels[channel]`;
- *   • version from `version` / `latest` / `tag` / `tag_name`;
- *   • notes from `notes` / `releaseNotes` / `body` / `changelog`;
- *   • a per-platform download from a `downloads`/`assets`/`platforms` map keyed
- *     by `"<platform>-<arch>"` (then `<platform>`), each a URL string or a
- *     `{ url }` object.
- * Returns null when there is no usable version. PURE (no I/O) — unit-testable.
+ * Parse a feed manifest into a {@link ParsedManifest}.
  */
 export function parseManifest(
   body: string,
@@ -278,27 +293,28 @@ export function parseManifest(
   const version = normalizeVersion(rawVersion) ?? rawVersion
 
   const notes = firstString(root.notes, root.releaseNotes, root.body, root.changelog)
-  const url = firstString(root.url, root.html_url, root.releaseUrl, root.page)
+  const url = sanitizeUpdateUrl(firstString(root.url, root.html_url, root.releaseUrl, root.page))
 
-  let downloadUrl: string | undefined
+  let rawDownloadUrl: string | undefined
   const downloads = root.downloads ?? root.assets ?? root.platforms
   if (downloads && typeof downloads === 'object') {
     const d = downloads as Record<string, unknown>
     for (const key of [`${platform}-${arch}`, platform, `${platform}_${arch}`]) {
       const v = d[key]
       if (typeof v === 'string' && v.trim()) {
-        downloadUrl = v.trim()
+        rawDownloadUrl = v.trim()
         break
       }
       if (v && typeof v === 'object') {
         const nested = firstString((v as Record<string, unknown>).url, (v as Record<string, unknown>).download)
         if (nested) {
-          downloadUrl = nested
+          rawDownloadUrl = nested
           break
         }
       }
     }
   }
+  const downloadUrl = sanitizeUpdateUrl(rawDownloadUrl)
 
   return {
     version,
@@ -320,8 +336,8 @@ export function normalizeVersion(v: unknown): string | null {
   return null
 }
 
-/** Numeric major.minor.patch compare. >0 when `a` is newer than `b`, <0 older,
- *  0 equal. Non-numeric parts count as 0; pre-release/build tags are ignored. */
+/** Numeric major.minor.patch + semver pre-release compare.
+ *  Stable `X.Y.Z` is strictly greater than `X.Y.Z-<pre>`. */
 export function compareVersions(a: string, b: string): number {
   const pa = parts(a)
   const pb = parts(b)
@@ -329,6 +345,31 @@ export function compareVersions(a: string, b: string): number {
     const da = pa[i] ?? 0
     const db = pb[i] ?? 0
     if (da !== db) return da > db ? 1 : -1
+  }
+  const preA = prerelease(a)
+  const preB = prerelease(b)
+  if (!preA && !preB) return 0
+  if (!preA && preB) return 1
+  if (preA && !preB) return -1
+  const ia = (preA ?? '').split('.')
+  const ib = (preB ?? '').split('.')
+  const len = Math.max(ia.length, ib.length)
+  for (let i = 0; i < len; i++) {
+    const sa = ia[i]
+    const sb = ib[i]
+    if (sa === undefined) return -1
+    if (sb === undefined) return 1
+    const na = /^\d+$/.test(sa) ? Number.parseInt(sa, 10) : null
+    const nb = /^\d+$/.test(sb) ? Number.parseInt(sb, 10) : null
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na > nb ? 1 : -1
+    } else if (na !== null) {
+      return -1
+    } else if (nb !== null) {
+      return 1
+    } else if (sa !== sb) {
+      return sa > sb ? 1 : -1
+    }
   }
   return 0
 }
@@ -339,4 +380,12 @@ function parts(v: string): number[] {
     const n = Number.parseInt(p, 10)
     return Number.isFinite(n) ? n : 0
   })
+}
+
+function prerelease(v: string): string | null {
+  const withoutBuild = v.trim().replace(/^v/i, '').split('+')[0] ?? ''
+  const dash = withoutBuild.indexOf('-')
+  if (dash < 0) return null
+  const tag = withoutBuild.slice(dash + 1).trim()
+  return tag || null
 }

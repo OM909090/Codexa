@@ -15,7 +15,7 @@ export function viewFromHash(): ViewId {
 }
 
 export const VIEW_TITLE: Record<ViewId, string> = {
-  dashboard: 'Dashboard',
+  dashboard: 'Assistant',
   code: 'Code',
   browser: 'Browser',
   telegram: 'Telegram',

@@ -490,11 +490,11 @@ export function WhatsAppView() {
             >
               {unlinking ? 'Unlinking…' : 'Unlink'}
             </Button>
-          ) : (
-            <Button size="sm" variant="solid" leading={<RefreshCw size={14} />} onClick={handleConnect} disabled={state.status === 'connecting'}>
+          ) : mode === 'master' ? (
+            <Button size="sm" variant="outline" leading={<RefreshCw size={14} />} onClick={handleConnect} disabled={state.status === 'connecting'}>
               {state.status === 'connecting' ? 'Connecting…' : 'Generate QR'}
             </Button>
-          )}
+          ) : null}
         </div>
       </motion.header>
 

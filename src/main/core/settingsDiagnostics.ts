@@ -61,8 +61,8 @@ function leafEqual(a: unknown, b: unknown): boolean {
 export function diffSettings(before: Settings, after: Settings): SettingsChange {
   const flatBefore = new Map<string, unknown>()
   const flatAfter = new Map<string, unknown>()
-  flatten(before as unknown as Record<string, unknown>, '', flatBefore)
-  flatten(after as unknown as Record<string, unknown>, '', flatAfter)
+  flatten(before, '', flatBefore)
+  flatten(after, '', flatAfter)
 
   const entries: SettingsChangeEntry[] = []
   const paths = new Set<string>([...flatBefore.keys(), ...flatAfter.keys()])

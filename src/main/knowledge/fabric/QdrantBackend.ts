@@ -3,7 +3,7 @@ import { createLogger } from '@shared/logger'
 import type { KnowledgeFabricSettings } from '@shared/settings'
 import type { FabricBackendStatus, FabricHit, FabricSparseVector, IQdrantBackend, IngestDoc } from '../../contracts'
 import { report } from '../../core/ErrorReporter'
-import { assertPublicHost } from '../../security/SafeFetch'
+import { assertPublicHost, createPinnedFetch } from '../../security/SafeFetch'
 
 const log = createLogger('kg:qdrant')
 
@@ -95,6 +95,8 @@ function pointId(id: string): string {
  */
 export class QdrantBackend implements IQdrantBackend {
   private client: QdrantClientLike | null = null
+  /** Fingerprint of url|apiKey|collection|embedDim used to build `this.client`. */
+  private clientConfigKey = ''
   private ready = false
   private readyPromise: Promise<boolean> | null = null
   private notified = false
@@ -111,17 +113,46 @@ export class QdrantBackend implements IQdrantBackend {
     private readonly now: () => number = Date.now
   ) {}
 
+  private configFingerprint(conf: KnowledgeFabricSettings): string {
+    return [
+      conf.enabled ? '1' : '0',
+      conf.qdrant.url?.trim() ?? '',
+      conf.qdrant.apiKey ?? '',
+      conf.qdrant.collection ?? '',
+      String(conf.embedDim ?? '')
+    ].join('\0')
+  }
+
+  private invalidateIfConfigChanged(): KnowledgeFabricSettings | null {
+    let conf: KnowledgeFabricSettings
+    try {
+      conf = this.cfg()
+    } catch (err) {
+      log.debug('qdrant config read failed', err)
+      return null
+    }
+    const key = this.configFingerprint(conf)
+    if (this.clientConfigKey && key !== this.clientConfigKey) {
+      log.info('qdrant configuration changed — invalidating cached client')
+      this.client = null
+      this.ready = false
+      this.dimMismatch = undefined
+      this.lastError = undefined
+      this.reconnectDelayMs = 0
+      this.nextConnectAt = 0
+      this.notified = false
+      this.clientConfigKey = ''
+    }
+    return conf
+  }
+
   available(): boolean {
+    this.invalidateIfConfigChanged()
     return this.ready && !this.dimMismatch
   }
 
   status(): FabricBackendStatus {
-    let conf: KnowledgeFabricSettings | null = null
-    try {
-      conf = this.cfg()
-    } catch {
-      conf = null
-    }
+    const conf = this.invalidateIfConfigChanged()
     const configured = !!conf?.enabled && !!conf.qdrant.url?.trim()
     const t = this.now()
     let state: FabricBackendStatus['state']
@@ -144,6 +175,7 @@ export class QdrantBackend implements IQdrantBackend {
   }
 
   async ensureReady(): Promise<boolean> {
+    this.invalidateIfConfigChanged()
     if (this.ready) return !this.dimMismatch
     // Don't hammer an unreachable server: every ingest pass and every query
     // used to re-attempt the connect (and re-fire the toast path).
@@ -157,9 +189,11 @@ export class QdrantBackend implements IQdrantBackend {
     const conf = this.cfg()
     const url = conf.qdrant.url?.trim()
     if (!url) return false
+    const cfgKey = this.configFingerprint(conf)
     try {
       const parsed = new URL(url)
-      if (!isLoopback(parsed.hostname)) {
+      const loopback = isLoopback(parsed.hostname)
+      if (!loopback) {
         // A remote Qdrant must be https AND resolve to a public address (the same
         // DNS-rebinding firewall SafeFetch/McpService use); loopback is trusted.
         if (parsed.protocol !== 'https:') throw new Error('non-loopback Qdrant url must be https')
@@ -171,15 +205,25 @@ export class QdrantBackend implements IQdrantBackend {
       // `@qdrant/js-client-rest` package is installed.
       const spec: string = '@qdrant/js-client-rest'
       const mod = (await import(spec)) as {
-        QdrantClient: new (o: { url: string; apiKey?: string; checkCompatibility?: boolean }) => QdrantClientLike
+        QdrantClient: new (o: {
+          url: string
+          apiKey?: string
+          checkCompatibility?: boolean
+          fetch?: typeof fetch
+        }) => QdrantClientLike
       }
+      // Pass a SafeFetch-backed pinned-DNS fetch so every subsequent Qdrant REST
+      // request pins its socket to a validated public IP (closes DNS-rebinding TOCTOU).
+      const pinnedFetch = createPinnedFetch({ allowLoopback: loopback })
       const client = new mod.QdrantClient({
         url,
         ...(conf.qdrant.apiKey ? { apiKey: conf.qdrant.apiKey } : {}),
-        checkCompatibility: false
+        checkCompatibility: false,
+        fetch: pinnedFetch
       })
       await this.ensureCollection(client, conf)
       this.client = client
+      this.clientConfigKey = cfgKey
       this.ready = true
       if (this.lastError || this.notified) log.info('qdrant reachable again')
       this.lastError = undefined
@@ -190,6 +234,7 @@ export class QdrantBackend implements IQdrantBackend {
     } catch (err) {
       this.ready = false
       this.client = null
+      this.clientConfigKey = ''
       this.lastError = err instanceof Error ? err.message : String(err)
       this.reconnectDelayMs = Math.min(RECONNECT_MAX_MS, this.reconnectDelayMs > 0 ? this.reconnectDelayMs * 2 : RECONNECT_BASE_MS)
       this.nextConnectAt = this.now() + this.reconnectDelayMs
@@ -310,20 +355,20 @@ export class QdrantBackend implements IQdrantBackend {
     const conf = this.cfg()
     const limit = Math.max(1, Math.min(50, opts.limit))
     const filter = buildFilter(opts)
-    const hasDense = !!opts.dense && opts.dense.length > 0
-    const hasSparse = !!opts.sparse && opts.sparse.indices.length > 0
-    if (!hasDense && !hasSparse) return []
+    const denseVec = opts.dense && opts.dense.length > 0 ? opts.dense : null
+    const sparseVec = opts.sparse && opts.sparse.indices.length > 0 ? opts.sparse : null
+    if (!denseVec && !sparseVec) return []
 
     try {
       let body: Record<string, unknown>
       const over = Math.max(limit * 3, 30)
-      if (hasDense && hasSparse) {
+      if (denseVec && sparseVec) {
         // HYBRID: two prefetches (each scope-filtered) fused server-side by RRF.
         body = {
           prefetch: [
-            { query: Array.from(opts.dense!), using: DENSE, limit: over, ...(filter ? { filter } : {}) },
+            { query: Array.from(denseVec), using: DENSE, limit: over, ...(filter ? { filter } : {}) },
             {
-              query: { indices: opts.sparse!.indices, values: opts.sparse!.values },
+              query: { indices: sparseVec.indices, values: sparseVec.values },
               using: SPARSE,
               limit: over,
               ...(filter ? { filter } : {})
@@ -334,16 +379,18 @@ export class QdrantBackend implements IQdrantBackend {
           with_payload: true,
           ...(filter ? { filter } : {})
         }
-      } else if (hasDense) {
-        body = { query: Array.from(opts.dense!), using: DENSE, limit, with_payload: true, ...(filter ? { filter } : {}) }
-      } else {
+      } else if (denseVec) {
+        body = { query: Array.from(denseVec), using: DENSE, limit, with_payload: true, ...(filter ? { filter } : {}) }
+      } else if (sparseVec) {
         body = {
-          query: { indices: opts.sparse!.indices, values: opts.sparse!.values },
+          query: { indices: sparseVec.indices, values: sparseVec.values },
           using: SPARSE,
           limit,
           with_payload: true,
           ...(filter ? { filter } : {})
         }
+      } else {
+        return []
       }
       const res = await this.client.query(conf.qdrant.collection, body)
       const pts = res.points ?? []
@@ -434,9 +481,9 @@ function buildPayload(doc: IngestDoc): Record<string, unknown> {
 
 /** Map a Qdrant result point back to a normalized fabric hit. */
 function hitFromPoint(p: QdrantPoint, max: number): FabricHit {
-  const pl = (p.payload ?? {}) as Record<string, unknown>
-  const str = (k: string): string | undefined => (typeof pl[k] === 'string' ? (pl[k] as string) : undefined)
-  const num = (k: string): number | undefined => (typeof pl[k] === 'number' ? (pl[k] as number) : undefined)
+  const pl = (p.payload ?? {})
+  const str = (k: string): string | undefined => (typeof pl[k] === 'string' ? (pl[k]) : undefined)
+  const num = (k: string): number | undefined => (typeof pl[k] === 'number' ? (pl[k]) : undefined)
   const docId = str('docId') ?? String(p.id)
   return {
     id: docId,

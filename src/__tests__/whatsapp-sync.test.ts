@@ -118,7 +118,7 @@ function fakeReader(rows: FakeChatRow[], msgsByChat: Record<string, WaStoreMessa
 
 function bridgeWithReader(store: FakeStore, reader: unknown, runtime?: unknown): { bridge: WhatsAppBridge; b: any } {
   const bridge = new WhatsAppBridge(makeConfig(), noopChat, new EventBus(), store)
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   
   const b: any = bridge as any
   b.reader = reader
   if (runtime !== undefined) b.runtime = runtime
@@ -138,7 +138,7 @@ function fakeRuntime(files: Record<string, { bytes: string; mime: string }>): an
     paths[id] = p
   }
   return {
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+     
     download: async (messageId: string, _chatJid: string): Promise<string | null> => paths[messageId] ?? null
   }
 }
@@ -238,7 +238,7 @@ describe('WhatsApp workspace sync — history backfill', () => {
 describe('WhatsApp workspace sync — boot + manual re-sync', () => {
   it('bootSync works fully offline (no reader) without throwing', async () => {
     const bridge = new WhatsAppBridge(makeConfig(), noopChat, new EventBus(), new FakeStore())
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const b = bridge as any
     b.ensureReader = async (): Promise<null> => null
     await expect(b.bootSync()).resolves.toBeUndefined()

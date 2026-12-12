@@ -108,14 +108,14 @@ describe('island welcome cue isolation', () => {
     const persistTurn = (_taskId: string, msg: unknown): void => { persisted.push(msg) }
 
     const orchestrator = new Orchestrator(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       provider as any,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       tools as any,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       bus as any,
       undefined, // approval
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       memory as any,
       undefined, // identity
       () => '',
@@ -156,7 +156,7 @@ describe('island welcome cue isolation', () => {
       removeAllListeners: () => {}
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const orchestrator = new Orchestrator(provider as any, tools as any, bus as any)
 
     await orchestrator.run({

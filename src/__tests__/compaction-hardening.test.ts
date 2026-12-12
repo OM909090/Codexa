@@ -160,7 +160,7 @@ describe('LLM compaction refinement survives the turn ending', () => {
     }
 
     const memory = new CompactingMemory()
-    /* eslint-disable @typescript-eslint/no-explicit-any */
+     
     const orchestrator = new Orchestrator(
       capturingProvider as any,
       tools as any,
@@ -175,7 +175,7 @@ describe('LLM compaction refinement survives the turn ending', () => {
       undefined,
       () => ({ maxSteps: 5 })
     )
-    /* eslint-enable @typescript-eslint/no-explicit-any */
+     
 
     const ctl = new AbortController()
     const run = orchestrator.run({
@@ -223,7 +223,7 @@ describe('LLM compaction refinement survives the turn ending', () => {
       }
     }
     const memory = new CompactingMemory()
-    /* eslint-disable @typescript-eslint/no-explicit-any */
+     
     const orchestrator = new Orchestrator(
       provider as any,
       tools as any,
@@ -238,7 +238,7 @@ describe('LLM compaction refinement survives the turn ending', () => {
       undefined,
       () => ({ maxSteps: 5 })
     )
-    /* eslint-enable @typescript-eslint/no-explicit-any */
+     
 
     const run = orchestrator.run({
       taskId: 't-pending',
@@ -281,7 +281,7 @@ describe('context_breakdown exposes the local history numbers', () => {
       }
     }
     const memory = new CompactingMemory(4_321, 2)
-    /* eslint-disable @typescript-eslint/no-explicit-any */
+     
     const orchestrator = new Orchestrator(
       provider as any,
       tools as any,
@@ -296,7 +296,7 @@ describe('context_breakdown exposes the local history numbers', () => {
       undefined,
       () => ({ maxSteps: 5 })
     )
-    /* eslint-enable @typescript-eslint/no-explicit-any */
+     
 
     await orchestrator.run({
       taskId: 't-breakdown',
@@ -426,13 +426,13 @@ describe('resetConversation drops the previous session scope + report', () => {
       bindConversation: () => {},
       getSession: () => undefined
     }
-    /* eslint-disable @typescript-eslint/no-explicit-any */
+     
     const sessions = new SessionService(null, bus, store as any)
     const memory = new MemoryService(null)
     const forgetScope = vi.fn()
     const orchestrator = { run: async () => undefined, forgetScope }
     const chat = new ChatService(orchestrator as any, memory, sessions, bus)
-    /* eslint-enable @typescript-eslint/no-explicit-any */
+     
     return { chat, memory, forgetScope }
   }
 
@@ -457,7 +457,7 @@ describe('resetConversation drops the previous session scope + report', () => {
 
   it('does not crash when the doubles lack the new optional methods', () => {
     const bus = new EventBus()
-    /* eslint-disable @typescript-eslint/no-explicit-any */
+     
     const sessions = new SessionService(
       null,
       bus,
@@ -472,7 +472,7 @@ describe('resetConversation drops the previous session scope + report', () => {
       compactToTokenBudget: () => ({ compactedMessages: 0, estimatedTokens: 0 })
     }
     const chat = new ChatService({ run: async () => undefined } as any, bareMemory as any, sessions, bus)
-    /* eslint-enable @typescript-eslint/no-explicit-any */
+     
     expect(() => chat.resetConversation('assistant' as WorkspaceId)).not.toThrow()
   })
 })

@@ -261,6 +261,7 @@ export class CallGatewayServer {
   /** The audio transport. Injected so tests can drive frames without a phone. */
   private readonly audio: CallAudioBridge
   private http: HttpServer | HttpsServer | null = null
+  private boundPort: number | null = null
   private wss: WebSocketServer | null = null
   private heartbeat: NodeJS.Timeout | null = null
   /** Pumps queued agent audio out at PLAY_FRAME_MS so a reply is not a burst. */
@@ -571,7 +572,7 @@ export class CallGatewayServer {
     }
 
     const requestListener = (req: IncomingMessage, res: ServerResponse): void => {
-      void this.handle(req, res).catch((err) => {
+      this.handle(req, res).catch((err) => {
         log.error('gateway request failed:', (err as Error).message)
         if (res.writableEnded) return
         if (!res.headersSent) {
@@ -654,6 +655,7 @@ export class CallGatewayServer {
         // caller a URL nothing is listening on.
         const address = server.address()
         const bound = typeof address === 'object' && address ? address.port : this.port
+        this.boundPort = bound
         const proto = this.opts.tls ? 'https' : 'http'
         log.info(`voice gateway listening on ${proto}://${this.host}:${bound}`)
         logEvent('calls', 'gateway_started', { port: bound })
@@ -718,6 +720,7 @@ export class CallGatewayServer {
     this.wss = null
     await new Promise<void>((resolve) => (this.http ? this.http.close(() => resolve()) : resolve()))
     this.http = null
+    this.boundPort = null
   }
 
   // ── pairing ───────────────────────────────────────────────────────────────
@@ -758,12 +761,14 @@ export class CallGatewayServer {
    */
   address(): { host: string; port: number; urls: string[] } {
     const hosts = lanAddresses()
+    const activePort = this.boundPort ?? this.port
+    const proto = this.opts.tls ? 'https' : 'http'
     return {
       host: this.host,
-      port: this.port,
+      port: activePort,
       urls: hosts.length > 0
-        ? hosts.map((h) => `http://${h}:${this.port}`)
-        : [`http://localhost:${this.port}`]
+        ? hosts.map((h) => `${proto}://${h}:${activePort}`)
+        : [`${proto}://localhost:${activePort}`]
     }
   }
 
@@ -774,7 +779,11 @@ export class CallGatewayServer {
    * never the credential itself, so a screenshot of the pairing QR does not
    * grant permanent access.
    */
-  private redeemPairing(code: string, now = this.now()): { deviceId: string; token: string } | null {
+  private redeemPairing(
+    code: string,
+    rawPlatform?: unknown,
+    now = this.now()
+  ): { deviceId: string; token: string } | null {
     this.prunePairings(now)
     const pending = this.pairings.get(code)
     if (!pending || pending.used || pending.expiresAt < now) return null
@@ -782,6 +791,7 @@ export class CallGatewayServer {
     this.pairings.delete(code)
     const deviceId = `dev_${randomUUID().slice(0, 12)}`
     const token = randomBytes(32).toString('base64url')
+    const platform = normalizeDevicePlatform(rawPlatform)
     this.devices.set(deviceId, { deviceId, token: this.hashTokenSalted(token), label: pending.deviceLabel })
     // A pairing that lives only in this process is a pairing that ends at the
     // next restart: the phone's credential silently stops working and the owner
@@ -795,14 +805,14 @@ export class CallGatewayServer {
     this.opts.repo.upsertDevice({
       deviceId,
       label: pending.deviceLabel,
-      platform: 'android',
+      platform,
       pushToken: null,
       pushTokenAt: null,
       revokedAt: null,
       createdAt: now,
       lastSeenAt: now
     })
-    logEvent('calls', 'device_paired', { deviceId, label: pending.deviceLabel })
+    logEvent('calls', 'device_paired', { deviceId, label: pending.deviceLabel, platform })
     return { deviceId, token }
   }
 
@@ -957,7 +967,7 @@ export class CallGatewayServer {
       }
       const body = await this.body(req)
       if (!body) return this.json(res, 413, { error: 'body_too_large' })
-      const result = this.redeemPairing(String(body.code ?? ''))
+      const result = this.redeemPairing(String(body.code ?? ''), body.platform)
       if (!result) return this.json(res, 401, { error: 'pairing_code_invalid_or_used' })
       return this.json(res, 200, result)
     }
@@ -1063,7 +1073,7 @@ export class CallGatewayServer {
   }
 
   private async createCall(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const body = (await this.body(req)) as Record<string, unknown> | null
+    const body = (await this.body(req))
     if (!body) return this.json(res, 413, { error: 'body_too_large' })
     const workspace = String(body.workspaceId ?? '')
     if (!isWorkspaceId(workspace)) return this.json(res, 400, { error: 'unknown_workspace' })
@@ -1445,3 +1455,13 @@ export class CallGatewayServer {
   }
 }
 
+/** Normalize a pairing device platform string to a supported value. */
+export function normalizeDevicePlatform(raw: unknown): 'android' | 'ios' | 'desktop' {
+  if (typeof raw !== 'string') return 'android'
+  const lower = raw.trim().toLowerCase()
+  if (lower === 'ios' || lower === 'iphone' || lower === 'ipad') return 'ios'
+  if (lower === 'desktop' || lower === 'linux' || lower === 'macos' || lower === 'darwin' || lower === 'win32') {
+    return 'desktop'
+  }
+  return 'android'
+}

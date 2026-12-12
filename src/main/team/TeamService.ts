@@ -1,5 +1,5 @@
-import { execFile } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { parseSessionWorkspace, sessionIdForScopeKey, type AgentEvent, type ChatMessage, type WorkspaceId } from '@shared/types'
@@ -52,6 +52,7 @@ import {
   type TeamChangeLogEntry
 } from './teamDocs'
 import { isHotFilePath, partitionRepositoryForCollab, scanRepoTree } from './collabPartitioner'
+import { atomicWrite, ensureDirAsync, runGit, runShellCommand } from './teamRuntimeHelpers'
 
 const log = createLogger('team')
 
@@ -242,6 +243,8 @@ export interface TeamServiceDeps {
   isParentActive?: (sessionId: string) => boolean
   /** Rebuild memory window for a child session on resume after restart. */
   rehydrateScope?: (key: string, sessionId: string) => void
+  /** Optional explicit user approval gate before running a member's verify_command (BUG-169). */
+  approveVerifyCommand?: (command: string, cwd: string) => Promise<boolean>
 }
 
 interface MemberRec extends TeamMemberView {
@@ -341,57 +344,7 @@ function describeCall(name: string, input: Record<string, unknown>): string {
   return short ? `${name.replace(/_/g, ' ')} · ${short}` : name.replace(/_/g, ' ')
 }
 
-function atomicWrite(file: string, body: string): void {
-  const tmp = `${file}.${process.pid}.tmp`
-  writeFileSync(tmp, body, 'utf8')
-  renameSync(tmp, file)
-}
-
-function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    execFile('git', args, { cwd, maxBuffer: 4 * 1024 * 1024, timeout: 60_000 }, (err, stdout, stderr) => {
-      resolve({
-        ok: !err,
-        stdout: String(stdout ?? ''),
-        stderr: String(stderr ?? '') || (err ? err.message : '')
-      })
-    })
-  })
-}
-
-/**
- * Run a shell command in `cwd` and wait for it (or kill it after
- * `timeoutMs`). Same `node:child_process` module `runGit` uses; the command
- * runs through the platform shell (`/bin/sh -c` / `cmd.exe /c`) because a
- * verify_command is a shell string, not a single binary. Output is capped
- * at 4 MB so a chatty test run cannot blow up team.json. There is no
- * callable `run_command` seam to reuse here — that tool runs inside a
- * member turn through the Orchestrator, and TeamService cannot invoke
- * member tools — so the runtime runs the owner-supplied verify command
- * directly, with the same FORBIDDEN_GIT refusal members already have.
- */
-function runShellCommand(
-  cwd: string,
-  command: string,
-  timeoutMs: number
-): Promise<{ ok: boolean; exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }> {
-  return new Promise((resolve) => {
-    const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh'
-    const args = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-c', command]
-    execFile(shell, args, { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-      const e = err as (NodeJS.ErrnoException & { killed?: boolean }) | null
-      const timedOut = Boolean(e && (e.code === 'ETIMEDOUT' || e.killed))
-      const code = e && typeof e.code === 'number' ? e.code : null
-      resolve({
-        ok: !err,
-        exitCode: code,
-        stdout: String(stdout ?? ''),
-        stderr: String(stderr ?? ''),
-        timedOut
-      })
-    })
-  })
-}
+/** Helper implementations live in `./teamRuntimeHelpers` (BUG-169, BUG-179, BUG-213). */
 
 /**
  * The SUBAGENT TEAM & COLLABORATIVE MODE runtime.
@@ -408,7 +361,7 @@ export class TeamService implements ITeamRunHooks {
   constructor(private readonly deps: TeamServiceDeps) {
     this.now = deps.now ?? Date.now
     this.unsubs.push(
-      deps.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent)),
+      deps.bus.on('agent:event', (ev) => this.onAgentEvent(ev)),
       deps.bus.on('session:deleted', (sessionId) => this.onSessionDeleted(sessionId))
     )
   }
@@ -525,10 +478,14 @@ export class TeamService implements ITeamRunHooks {
     }
     // Ownership must not overlap — one owner per path is the whole contract.
     for (let a = 0; a < members.length; a++) {
+      const ma = members[a]
+      if (!ma) continue
       for (let b = a + 1; b < members.length; b++) {
-        for (const pa of members[a]!.owns) {
-          for (const pb of members[b]!.owns) {
-            if (patternsOverlap(pa, pb)) errors.push(`"${members[a]!.name}" (${pa}) and "${members[b]!.name}" (${pb}) both claim the same files`)
+        const mb = members[b]
+        if (!mb) continue
+        for (const pa of ma.owns) {
+          for (const pb of mb.owns) {
+            if (patternsOverlap(pa, pb)) errors.push(`"${ma.name}" (${pa}) and "${mb.name}" (${pb}) both claim the same files`)
           }
         }
       }
@@ -570,8 +527,8 @@ export class TeamService implements ITeamRunHooks {
     if (errors.length) return { ok: false, error: `The team plan has problems — fix them and call ${SPAWN_SUBAGENTS_TOOL} again:\n- ${errors.join('\n- ')}` }
 
     try {
-      mkdirSync(teamDir, { recursive: true })
-      for (const m of members) mkdirSync(m.privateDir, { recursive: true })
+      await ensureDirAsync(teamDir)
+      for (const m of members) await ensureDirAsync(m.privateDir)
     } catch (err) {
       return { ok: false, error: `Could not create the team folders: ${(err as Error).message}` }
     }
@@ -793,8 +750,9 @@ export class TeamService implements ITeamRunHooks {
     // 2. Create Squad Workers (launch immediately in parallel for Phase 1 Audit)
     for (const [idx, area] of partition.areas.entries()) {
       const squadIdx = Math.floor(idx / 5)
-      const sq = partition.squads[squadIdx] ?? partition.squads[0]!
-      const plannerId = squadPlannerIdMap.get(sq.squadId) ?? members[0]!.agentId
+      const sq = partition.squads[squadIdx] ?? partition.squads[0]
+      if (!sq) continue
+      const plannerId = squadPlannerIdMap.get(sq.squadId) ?? members[0]?.agentId ?? ''
       const agentId = allocId(area.areaId)
       const cleanedOwns = area.owns.map((p) => cleanPattern(p)).filter((p): p is string => Boolean(p))
       const fallbackOwns =
@@ -857,8 +815,8 @@ export class TeamService implements ITeamRunHooks {
     })
 
     try {
-      mkdirSync(teamDir, { recursive: true })
-      for (const m of members) mkdirSync(m.privateDir, { recursive: true })
+      await ensureDirAsync(teamDir)
+      for (const m of members) await ensureDirAsync(m.privateDir)
     } catch (err) {
       return { ok: false, error: `Could not create collaborative team folders: ${(err as Error).message}` }
     }
@@ -878,7 +836,7 @@ export class TeamService implements ITeamRunHooks {
 
     const canWorktree = Boolean(project && this.deps.createWorktree)
     const isolation: TeamIsolation = canWorktree && input.isolation !== 'shared' ? 'worktree' : 'shared'
-    const chairId = members.find((m) => m.collabRole === 'chair')?.agentId ?? members[0]!.agentId
+    const chairId = members.find((m) => m.collabRole === 'chair')?.agentId ?? members[0]?.agentId ?? ''
     const isWait = input.wait === true
     const defaultBudget = this.defaultTeamBudget(members.length)
 
@@ -1263,7 +1221,7 @@ export class TeamService implements ITeamRunHooks {
         running++
         const prompt = m.queuedPrompt
         m.queuedPrompt = undefined
-        void this.startMember(rec, m, prompt)
+        this.startMember(rec, m, prompt).catch((err) => swallow(err, 'team.start_member_failed', { agentId: m.agentId }))
         continue
       }
       const deps = m.dependsOn.map((id) => members.find((x) => x.agentId === id)).filter((d): d is MemberRec => Boolean(d))
@@ -1283,7 +1241,7 @@ export class TeamService implements ITeamRunHooks {
         continue
       }
       running++
-      void this.startMember(rec, m)
+      this.startMember(rec, m).catch((err) => swallow(err, 'team.start_member_failed', { agentId: m.agentId }))
     }
     this.touch(rec)
     this.checkFinished(rec)
@@ -1376,7 +1334,7 @@ export class TeamService implements ITeamRunHooks {
     m.lastText = ''
     m.tools.clear()
     const memKey = `${t.workspace}#${m.sessionId}`
-    const prompt = promptOverride ?? memberBrief(t as unknown as TeamView, m)
+    const prompt = promptOverride ?? memberBrief(t, m)
     const userTurn: ChatMessage = { role: 'user', content: prompt }
     this.deps.session.bindTask(runId, m.sessionId)
     const ref = this.deps.session.append(m.sessionId, userTurn)
@@ -1786,8 +1744,8 @@ export class TeamService implements ITeamRunHooks {
     try {
       mkdirSync(m.privateDir, { recursive: true })
       atomicWrite(path.join(m.privateDir, 'DOSSIER.md'), `# Area Dossier — ${m.name} (${m.agentId})\n\nOwns: ${m.owns.join(', ')}\n\n${clean}\n`)
-    } catch {
-      // ignore disk write error
+    } catch (err) {
+      swallow(err, 'team.dossier_write_failed', { agentId: m.agentId })
     }
     this.post(rec, {
       from: m.agentId,
@@ -1861,8 +1819,9 @@ export class TeamService implements ITeamRunHooks {
       try {
         lstatSync(dst)
         continue // already exists (file, dir, or symlink)
-      } catch {
+      } catch (err) {
         // absent — safe to check gitignore and link
+        void err
       }
       const ignored = await runGit(repoRoot, ['check-ignore', '-q', dirName])
       if (!ignored.ok) continue // only link gitignored dependency dirs so git status/add stays clean
@@ -2182,7 +2141,7 @@ export class TeamService implements ITeamRunHooks {
       // F8 — a watchdog-blocked mobilized worker does not stall the merge
       // train: its worktree so far is what it is, and it is named as skipped.
       this.noteSkippedWatchdog(rec, 'execute')
-      void this.runMergeTrainAndStartVerifier(rec)
+      this.runMergeTrainAndStartVerifier(rec).catch((err) => swallow(err, 'team.merge_train_failed', { teamId: t.teamId }))
       return
     }
 
@@ -2460,8 +2419,8 @@ export class TeamService implements ITeamRunHooks {
       // 1. Commit any uncommitted edits inside each mobilized worker's worktree branch
       for (const w of worktreeWorkers) {
         if (isStale()) return
-        const wtPath = w.worktree!.path
-        if (!existsSync(wtPath)) continue
+        const wtPath = w.worktree?.path
+        if (!wtPath || !existsSync(wtPath)) continue
         const st = await runGit(wtPath, ['status', '--porcelain'])
         if (isStale()) return
         if (st.ok && st.stdout.trim()) {
@@ -2823,7 +2782,7 @@ export class TeamService implements ITeamRunHooks {
       t.members.some((m) => m.status === 'done')
     ) {
       rec.verifying = true
-      void this.runDefaultVerification(rec)
+      this.runDefaultVerification(rec).catch((err) => swallow(err, 'team.default_verification_failed', { teamId: t.teamId }))
       return
     }
     this.finishTeam(rec)
@@ -2975,7 +2934,7 @@ export class TeamService implements ITeamRunHooks {
         continue
       }
       try {
-        const s = statSync(abs)
+        const s = await stat(abs)
         if (!s.isFile()) {
           entry.note = 'not a regular file'
           warnings.push(`"${f.path}" is not a regular file on disk.`)
@@ -2986,7 +2945,7 @@ export class TeamService implements ITeamRunHooks {
             entry.empty = true
             if (f.added > 0) warnings.push(`"${f.path}" is empty on disk though ${f.added} line(s) were recorded as added.`)
           } else if (s.size <= MAX_DIFF_SIDE) {
-            const content = readFileSync(abs, 'utf8')
+            const content = await readFile(abs, 'utf8')
             if (content.trim().length === 0) {
               entry.empty = true
               if (f.added > 0) warnings.push(`"${f.path}" contains only whitespace though ${f.added} line(s) were recorded as added.`)
@@ -2995,7 +2954,8 @@ export class TeamService implements ITeamRunHooks {
             entry.note = `too large to re-read fully (${s.size.toLocaleString()} bytes) — existence and size checked only`
           }
         }
-      } catch {
+      } catch (err) {
+        swallow(err, 'team.verify_file_stat_failed', { path: f.path })
         entry.note = 'no longer exists on disk'
         warnings.push(`"${f.path}" was recorded as changed but no longer exists on disk (deleted or moved?).`)
         unfinished.push(`"${f.path}" is gone — re-check what happened to it`)
@@ -3050,28 +3010,45 @@ export class TeamService implements ITeamRunHooks {
       }
       unfinished.push('Verify command refused (git mutation) — acceptance checks were not run')
     } else {
-      const res = await runShellCommand(root, verifyCommand, DEFAULT_VERIFY_TIMEOUT_MS)
-      const output = `${res.stdout}\n${res.stderr}`.trim().slice(-MAX_VERIFY_OUTPUT_CHARS)
-      verifyResult = {
-        ran: true,
-        ok: res.ok,
-        ...(res.exitCode !== null ? { exitCode: res.exitCode } : {}),
-        ...(res.timedOut ? { timedOut: true } : {}),
-        output,
-        ...(res.ok
-          ? {}
-          : {
-              reason: res.timedOut
-                ? `verify command timed out after ${DEFAULT_VERIFY_TIMEOUT_MS / 1000}s`
-                : `verify command exited with code ${res.exitCode ?? 'unknown'}`
-            })
-      }
-      if (!res.ok) {
-        unfinished.push(`Verify command failed (${verifyResult.reason}) — fix the failure or re-run it before trusting this member's work`)
+      const approved = this.deps.approveVerifyCommand
+        ? await this.deps.approveVerifyCommand(verifyCommand, root).catch((err) => {
+            swallow(err, 'team.verify_approval_failed', { agentId: m.agentId })
+            return false
+          })
+        : true
+      if (!approved) {
+        verifyResult = {
+          ran: false,
+          ok: false,
+          output: '',
+          reason: 'verify command refused: owner approval was denied'
+        }
+        unfinished.push('Verify command was not approved — acceptance checks were not run')
+      } else {
+        const res = await runShellCommand(root, verifyCommand, DEFAULT_VERIFY_TIMEOUT_MS)
+        const output = `${res.stdout}\n${res.stderr}`.trim().slice(-MAX_VERIFY_OUTPUT_CHARS)
+        verifyResult = {
+          ran: true,
+          ok: res.ok,
+          ...(res.exitCode !== null ? { exitCode: res.exitCode } : {}),
+          ...(res.timedOut ? { timedOut: true } : {}),
+          output,
+          ...(res.ok
+            ? {}
+            : {
+                reason: res.timedOut
+                  ? `verify command timed out after ${DEFAULT_VERIFY_TIMEOUT_MS / 1000}s`
+                  : `verify command exited with code ${res.exitCode ?? 'unknown'}`
+              })
+        }
+        if (!res.ok) {
+          unfinished.push(`Verify command failed (${verifyResult.reason}) — fix the failure or re-run it before trusting this member's work`)
+        }
       }
     }
     const outcome: DefaultMemberVerification['outcome'] =
-      (verifyResult.ran && !verifyResult.ok) || (verifyCommand !== undefined && FORBIDDEN_GIT.test(verifyCommand))
+      (verifyResult.ran && !verifyResult.ok) ||
+      (verifyCommand !== undefined && (FORBIDDEN_GIT.test(verifyCommand) || verifyResult.reason?.startsWith('verify command refused:')))
         ? 'failed'
         : warnings.length > 0
           ? 'warnings'
@@ -3143,8 +3120,8 @@ export class TeamService implements ITeamRunHooks {
         if (existsSync(scratch)) {
           try {
             rmSync(scratch, { recursive: true, force: true })
-          } catch {
-            // best effort — a leftover scratch dir is removed with the team folder
+          } catch (err) {
+            swallow(err, 'team.scratch_cleanup_failed', { scratch })
           }
         }
       }
@@ -3270,7 +3247,7 @@ export class TeamService implements ITeamRunHooks {
     if (rec.wakeTimer || rec.deleted) return
     rec.wakeTimer = setTimeout(() => {
       rec.wakeTimer = null
-      void this.attemptLeadWake(rec)
+      this.attemptLeadWake(rec).catch((err) => swallow(err, 'team.lead_wake_failed', { teamId: rec.t.teamId }))
     }, delayMs)
   }
 
@@ -3467,7 +3444,7 @@ export class TeamService implements ITeamRunHooks {
       busy++
       m.status = 'running'
       m.stage = 'resuming'
-      void this.startMember(rec, m, resumePrompt)
+      this.startMember(rec, m, resumePrompt).catch((err) => swallow(err, 'team.resume_member_failed', { agentId: m.agentId }))
     }
 
     this.touch(rec)
@@ -3730,7 +3707,7 @@ export class TeamService implements ITeamRunHooks {
 
   promptBlockFor(ctx: { taskId: string; workspace: WorkspaceId }): string {
     const hit = this.memberOfRun(ctx.taskId)
-    return hit ? memberPrompt(hit.rec.t as unknown as TeamView, hit.m) : ''
+    return hit ? memberPrompt(hit.rec.t, hit.m) : ''
   }
 
   allows(taskId: string, toolName: string): boolean {
@@ -5014,7 +4991,8 @@ export class TeamService implements ITeamRunHooks {
     let sessions: string[] = []
     try {
       sessions = readdirSync(sessionsDir)
-    } catch {
+    } catch (err) {
+      void err
       return
     }
     for (const s of sessions) {
@@ -5022,7 +5000,8 @@ export class TeamService implements ITeamRunHooks {
       let ids: string[] = []
       try {
         ids = readdirSync(teamsDir)
-      } catch {
+      } catch (err) {
+        void err
         continue
       }
       for (const id of ids) {
@@ -5159,7 +5138,8 @@ export class TeamService implements ITeamRunHooks {
       let names: string[] = []
       try {
         names = readdirSync(dir)
-      } catch {
+      } catch (err) {
+        void err
         return
       }
       for (const n of names.sort()) {
@@ -5170,8 +5150,8 @@ export class TeamService implements ITeamRunHooks {
           const rel = path.relative(root, abs)
           out.push({ rel, size: s.isDirectory() ? 0 : s.size, mtime: s.mtimeMs, dir: s.isDirectory() })
           if (s.isDirectory() && !['node_modules', '.venv', '.git'].includes(n)) walk(abs, depth + 1)
-        } catch {
-          /* vanished */
+        } catch (err) {
+          void err
         }
       }
     }
@@ -5193,7 +5173,8 @@ export class TeamService implements ITeamRunHooks {
       const slice = buf.subarray(0, MAX_PRIVATE_READ)
       if (slice.includes(0)) return { content: '(binary file — not shown)', truncated: false }
       return { content: slice.toString('utf8'), truncated: buf.length > MAX_PRIVATE_READ }
-    } catch {
+    } catch (err) {
+      void err
       return null
     }
   }
@@ -5217,7 +5198,8 @@ export class TeamService implements ITeamRunHooks {
     try {
       const s = statSync(abs)
       if (s.isFile() && s.size <= MAX_DIFF_SIDE) after = readFileSync(abs, 'utf8')
-    } catch {
+    } catch (err) {
+      void err
       after = ''
     }
     return { path: clean, before: before ?? '', after }

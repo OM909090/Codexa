@@ -47,21 +47,33 @@ export function normalizeChatName(s: string): string {
     .trim()
 }
 
+const MAX_EDIT_WORD_LEN = 256
+
 /** Optimal string alignment distance (adjacent swaps count as one edit), or cap + 1 when over the cap. */
-function editDistance(a: string, b: string, cap: number): number {
-  if (Math.abs(a.length - b.length) > cap) return cap + 1
-  const d: number[][] = []
-  for (let i = 0; i <= a.length; i++) d.push([i, ...new Array<number>(b.length).fill(0)])
-  for (let j = 1; j <= b.length; j++) d[0]![j] = j
-  for (let i = 1; i <= a.length; i++) {
-    for (let j = 1; j <= b.length; j++) {
+function editDistance(aRaw: string, bRaw: string, cap: number): number {
+  const a = aRaw.length > MAX_EDIT_WORD_LEN ? aRaw.slice(0, MAX_EDIT_WORD_LEN) : aRaw
+  const b = bRaw.length > MAX_EDIT_WORD_LEN ? bRaw.slice(0, MAX_EDIT_WORD_LEN) : bRaw
+  const m = a.length
+  const n = b.length
+  if (Math.abs(m - n) > cap) return cap + 1
+  const stride = n + 1
+  const d = new Int32Array((m + 1) * stride)
+  for (let i = 0; i <= m; i++) d[i * stride] = i
+  for (let j = 1; j <= n; j++) d[j] = j
+  for (let i = 1; i <= m; i++) {
+    const row = i * stride
+    const prev = (i - 1) * stride
+    const prev2 = (i - 2) * stride
+    for (let j = 1; j <= n; j++) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1
-      let v = Math.min(d[i - 1]![j]! + 1, d[i]![j - 1]! + 1, d[i - 1]![j - 1]! + cost)
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, d[i - 2]![j - 2]! + 1)
-      d[i]![j] = v
+      let v = Math.min((d[prev + j] ?? 0) + 1, (d[row + j - 1] ?? 0) + 1, (d[prev + j - 1] ?? 0) + cost)
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        v = Math.min(v, (d[prev2 + j - 2] ?? 0) + 1)
+      }
+      d[row + j] = v
     }
   }
-  return d[a.length]![b.length]!
+  return d[m * stride + n] ?? cap + 1
 }
 
 /** How well one typed word matches one name word: 3 same, 2 part of, 1 close spelling, 0 none. */

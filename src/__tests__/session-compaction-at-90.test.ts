@@ -140,7 +140,7 @@ describe('a real session compacts at ~90% and keeps ~10% (LLM summary)', () => {
 
     const memory = new MemoryService(null)
     const prov = provider()
-    /* eslint-disable @typescript-eslint/no-explicit-any */
+     
     const orch = new Orchestrator(
       prov as any,
       registry(),
@@ -155,7 +155,7 @@ describe('a real session compacts at ~90% and keeps ~10% (LLM summary)', () => {
       undefined,
       () => ({ maxSteps: 20, llmCompaction: true }) as any
     )
-    /* eslint-enable @typescript-eslint/no-explicit-any */
+     
 
     const MEMKEY = 'assistant#ws:assistant-90000000-0000-4000-8000-000000000000'
     const trigger = compactTriggerFor(WINDOW, 6_000, 8_192)
@@ -196,7 +196,7 @@ describe('a real session compacts at ~90% and keeps ~10% (LLM summary)', () => {
     // Trace the fill trajectory so a failure shows WHERE it compacted vs the
     // ~90% trigger (visible with --reporter=verbose).
     const triggerPct = (n: number): number => Math.round((n / (trigger / 0.9)) * 100)
-    // eslint-disable-next-line no-console
+     
     console.log(
       `[compaction-at-90] trigger=${trigger} target=${target} firstCompactTurn=${firstCompactTurn}\n` +
         obs

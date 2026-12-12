@@ -152,7 +152,7 @@ export class KnowledgeService implements IKnowledgeService {
       log.warn('no database; knowledge graph disabled (empty graph)')
       return
     }
-    this.unsub = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
+    this.unsub = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev))
     // NOTE: finished tasks are NOT mirrored into the graph as task/error/outcome
     // nodes anymore. That was a second copy of data EpisodeService already owns
     // (its episodes table drives the "past experience" prompt block), and those
@@ -753,7 +753,7 @@ export class KnowledgeService implements IKnowledgeService {
       if (used + labelCost <= CONTEXT_TOKEN_BUDGET) {
         lines.push(label)
         used += labelCost
-        used = this.appendGroups(background as KgNode[], groups, lines, used).used
+        used = this.appendGroups(background, groups, lines, used).used
       }
     }
 

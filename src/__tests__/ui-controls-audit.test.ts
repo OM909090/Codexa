@@ -145,7 +145,7 @@ describe('Code editor — one model per file, no cross-file text', () => {
     const save = code.slice(code.indexOf('const saveOneFile = useCallback'), code.indexOf('// Root element'))
     expect(save).toMatch(/saveAction\(buf, onDisk\)/)
     expect(save.indexOf('codexa.readFile(path)')).toBeLessThan(save.indexOf('codexa.writeFile(path, text)'))
-    expect(save).toMatch(/window\.confirm\(/)
+    expect(save).toMatch(/confirmDialog\(|window\.confirm\(/)
     // Shell commands change files without write_file: their results re-check the
     // open tabs against disk.
     expect(code).toMatch(/e\.name === 'run_command'/)
@@ -261,7 +261,7 @@ describe('Workspace controls report failure instead of pretending', () => {
   it('WhatsApp unlink confirms, waits for the bridge, and reports a refusal', () => {
     const view = src('../renderer/main/views/WhatsAppView.tsx')
     const unlink = view.slice(view.indexOf('const handleUnlink'), view.indexOf('const changeAutoReply'))
-    expect(unlink).toMatch(/window\.confirm\(/)
+    expect(unlink).toMatch(/confirmDialog\(|window\.confirm\(/)
     expect(unlink).toMatch(/await disconnect\(\)/)
     expect(unlink).toMatch(/Couldn't unlink WhatsApp/)
     const hook = src('../renderer/main/hooks/useWhatsApp.ts')

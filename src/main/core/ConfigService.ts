@@ -291,7 +291,7 @@ export class ConfigService implements IConfigService {
       const hasPlainSecret =
         ss?.isEncryptionAvailable() &&
         SECRET_PATHS.some((dotted) => {
-          const v = readPath(result.data as unknown as Record<string, unknown>, dotted.split('.'))
+          const v = readPath(result.data, dotted.split('.'))
           return typeof v === 'string' && v !== '' && !v.startsWith(ENC_PREFIX)
         })
       // Boot-time migration: clear the retired `search.engines` default. It pinned
@@ -408,7 +408,7 @@ export class ConfigService implements IConfigService {
     }
     const before = this.settings
     const merged = deepMerge(
-      before as unknown as Record<string, unknown>,
+      before,
       cleaned
     )
     const next = Settings.parse(merged)
@@ -536,7 +536,7 @@ export class ConfigService implements IConfigService {
   redacted(): Settings {
     const clone = structuredClone(this.settings)
     for (const dotted of SECRET_PATHS) {
-      blankSecret(clone as unknown as Record<string, unknown>, dotted.split('.'))
+      blankSecret(clone, dotted.split('.'))
     }
     return clone
   }

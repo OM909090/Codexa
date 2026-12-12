@@ -290,6 +290,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
     const language = hasDevanagari(text) ? 'hi' : (c.language || 'en').trim() || 'en'
     const voice = (params.voice || '').trim() || (c.voice || BUILTIN_VOICE).trim() || BUILTIN_VOICE
 
+    const preferredFormat = (c as { format?: string }).format === 'opus' ? 'opus' : 'wav'
     const body = JSON.stringify({
       text,
       model: (c.model || '').trim() || undefined,
@@ -297,8 +298,9 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
       voice,
       exaggeration: c.exaggeration,
       cfg_weight: c.cfgWeight,
-      // WAV so the runtime can read the clip length from the RIFF header.
-      format: 'wav',
+      // Negotiate requested format (defaults to WAV so the runtime can read clip duration directly from RIFF headers;
+      // callers with Opus decoding enabled may opt into 'opus' for lower tunnel bandwidth).
+      format: preferredFormat,
       // The server parses the agent's inline (…) numeric directives per sentence.
       directives: true
     })
@@ -539,7 +541,7 @@ function parseModels(raw: unknown): CloudTtsModel[] {
     if (Array.isArray(rec.languages)) {
       languages = rec.languages.filter((x): x is string => typeof x === 'string')
     } else if (rec.languages && typeof rec.languages === 'object') {
-      languages = Object.keys(rec.languages as Record<string, unknown>)
+      languages = Object.keys(rec.languages)
     }
     out.push({
       id,

@@ -86,9 +86,11 @@ async function readSkillDoc(dir: string): Promise<string | null> {
         continue
       }
       return await fs.readFile(file, 'utf8')
-    } catch {
-      // Missing candidate is the normal case — try the next name. Silently:
-      // expected probes must not flood the event log.
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code === 'EACCES' || code === 'EPERM') {
+        log.warn('permission denied reading skill document', { dir, name, code })
+      }
     }
   }
   return null
@@ -105,9 +107,11 @@ async function resolveSkillsBase(root: string): Promise<string> {
     try {
       const stat = await fs.stat(candidate)
       if (stat.isDirectory()) return candidate
-    } catch {
-      // Absent subdirectory is expected — a flat layout has none of these.
-      // Silently: expected probes must not flood the event log.
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code === 'EACCES' || code === 'EPERM') {
+        log.warn('permission denied inspecting skill subdirectory', { candidate, code })
+      }
     }
   }
   return root
@@ -250,7 +254,9 @@ export function parseRepoRef(ref: string): { url: string; dirName: string } | nu
   const raw = (ref ?? '').trim().replace(/\.git$/, '')
   if (!raw) return null
   if (REPO_SHORTHAND_RE.test(raw)) {
-    return { url: `https://github.com/${raw}.git`, dirName: raw.replace('/', '__') }
+    const [owner, repo] = raw.split('/')
+    if (!owner || !repo || owner === '.' || owner === '..' || repo === '.' || repo === '..') return null
+    return { url: `https://github.com/${owner}/${repo}.git`, dirName: `github.com__${owner}__${repo}` }
   }
   let u: URL
   try {
@@ -262,10 +268,30 @@ export function parseRepoRef(ref: string): { url: string; dirName: string } | nu
   if (u.protocol !== 'https:') return null
   // Credentials embedded in the URL would be written into the git remote config.
   if (u.username || u.password) return null
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    /^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host) ||
+    host === '::1' ||
+    host === '::' ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80:') ||
+    host.startsWith('::ffff:')
+  ) {
+    log.warn('parseRepoRef: rejected non-public repository host', { host })
+    return null
+  }
   const segments = u.pathname.split('/').filter(Boolean)
   if (segments.length < 2) return null
-  const dirName = segments.slice(-2).join('__').replace(/[^A-Za-z0-9._-]/g, '-')
-  return { url: `${u.origin}${u.pathname}.git`, dirName }
+  if (segments.some((s) => s === '.' || s === '..' || s.includes('\\'))) return null
+  const hostSlug = host.replace(/[^A-Za-z0-9._-]/g, '-')
+  const repoSlug = segments.slice(-2).join('__').replace(/[^A-Za-z0-9._-]/g, '-')
+  return { url: `${u.origin}${u.pathname}.git`, dirName: `${hostSlug}__${repoSlug}` }
 }
 
 /** Bound on the clone so a hostile/huge repo can't hang the install. */
@@ -451,7 +477,10 @@ export async function discoverSkillRepos(
   try {
     parsed = JSON.parse(res.body)
   } catch (err) {
-    throw new Error(`GitHub search returned an unreadable response: ${err instanceof Error ? err.message : String(err)}`)
+    const ct = res.contentType || 'unknown'
+    throw new Error(
+      `GitHub search returned non-JSON response (HTTP ${res.status}, content-type=${ct}): ${err instanceof Error ? err.message : String(err)}`
+    )
   }
   const items = Array.isArray((parsed as { items?: unknown }).items)
     ? (parsed as { items: unknown[] }).items

@@ -219,9 +219,9 @@ describe('re-adoption honours the watermark (ChatService)', () => {
       get: (_t, prop) => (prop === 'parentOf' ? () => undefined : () => undefined)
     })
     const orchestrator = { run: async () => undefined }
-    /* eslint-disable @typescript-eslint/no-explicit-any */
+     
     new ChatService(orchestrator as any, memory, session as any, bus as any)
-    /* eslint-enable @typescript-eslint/no-explicit-any */
+     
     return bus
   }
 

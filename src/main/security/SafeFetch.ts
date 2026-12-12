@@ -448,8 +448,8 @@ function closeDispatcher(dispatch: { dispatcher?: unknown }): void {
   if (!d) return
   try {
     const p = typeof d.close === 'function' ? d.close() : typeof d.destroy === 'function' ? d.destroy() : undefined
-    if (p && typeof (p as Promise<void>).catch === 'function') {
-      ;(p as Promise<void>).catch((err: unknown) => {
+    if (p && typeof (p).catch === 'function') {
+      ;(p).catch((err: unknown) => {
         log.debug('closeDispatcher: async close failed', err)
       })
     }
@@ -987,6 +987,46 @@ export async function cancelResponseBody(res: Response, context: string): Promis
     await res.body.cancel()
   } catch (err) {
     log.debug(`cancelResponseBody(${context}): cancel failed`, err)
+  }
+}
+
+/**
+ * Create a Fetch wrapper that re-validates every request URL against the SSRF
+ * firewall (`assertPublicHost` for non-loopback hosts, or strict loopback check)
+ * and pins the resolved IP address into a per-request undici dispatcher so DNS
+ * rebinding cannot bypass a one-time connect check (BUG-170).
+ */
+export function createPinnedFetch(opts: { allowHosts?: string[]; allowLoopback?: boolean } = {}): typeof fetch {
+  const allowSet = new Set((opts.allowHosts ?? []).map((h) => h.toLowerCase()))
+  const allowLoopback = opts.allowLoopback === true
+  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new SafeFetchError(`Blocked protocol "${parsed.protocol}" in pinned fetch`, 'protocol')
+    }
+    const host = bareHost(parsed.hostname.toLowerCase())
+    if (isLoopbackHostname(host)) {
+      if (!allowLoopback && !allowSet.has(host)) {
+        throw new SafeFetchError(`Blocked loopback host "${host}" in pinned fetch`, 'ssrf')
+      }
+      return fetch(input, { ...init, redirect: 'error' })
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new SafeFetchError(`Refusing plaintext http:// to non-loopback host "${host}"`, 'protocol')
+    }
+    const pinnedIp = await assertPublicHost(parsed.hostname, allowSet)
+    const dispatch = resolveDispatch(pinnedIp)
+    try {
+      const undiciInit: RequestInit & { dispatcher?: unknown } = {
+        ...init,
+        redirect: 'error',
+        ...dispatch
+      }
+      return await fetch(input, undiciInit)
+    } finally {
+      closeDispatcher(dispatch)
+    }
   }
 }
 

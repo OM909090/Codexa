@@ -41,7 +41,7 @@
 #   restarted by an explicit voice/knowledge action or an app restart.
 #   `start` cannot revive them from outside the app (they are in-process
 #   children); restart the app (`npm run dev`) to get them back.
-set -uo pipefail
+set -euo pipefail
 
 readonly CODEXA_DIR="${CODEXA_DIR:-$HOME/.config/codexa}"
 readonly CONTAINERS=(searxng crawl4ai-codexa)
@@ -120,10 +120,10 @@ stop_all() {
   #    stay down until an explicit voice/knowledge action or an app restart.
   local pat pids
   for pat in "${WORKER_PATTERNS[@]}"; do
-    pids=$(pgrep -f "$pat" 2>/dev/null)
+    pids=$(pgrep -f "$pat" 2>/dev/null || true)
     if [[ -n "$pids" ]]; then
       # shellcheck disable=SC2086
-      kill -TERM $pids 2>/dev/null
+      kill -TERM $pids 2>/dev/null || true
       ok 'stopped' "$pat (pids: $(echo "$pids" | tr '\n' ' '))"
     else
       ok 'already stopped' "$pat"
@@ -137,10 +137,10 @@ stop_all() {
   #    SIGSTOP freezes them: 0% CPU, no exit event, so no respawn, and
   #    SIGCONT brings them back untouched.
   for pat in 'lightrag-server' 'whatsapp-bridge'; do
-    pids=$(pgrep -f "$pat" 2>/dev/null)
+    pids=$(pgrep -f "$pat" 2>/dev/null || true)
     if [[ -n "$pids" ]]; then
       # shellcheck disable=SC2086
-      kill -STOP $pids 2>/dev/null
+      kill -STOP $pids 2>/dev/null || true
       warn 'frozen' "$pat (SIGSTOP -- 0% CPU, no respawn; 'start' resumes it)"
     else
       ok 'already stopped' "$pat"
@@ -171,10 +171,10 @@ start_all() {
 
   # Resume the frozen sidecars.
   for pat in 'lightrag-server' 'whatsapp-bridge'; do
-    pids=$(pgrep -f "$pat" 2>/dev/null)
+    pids=$(pgrep -f "$pat" 2>/dev/null || true)
     if [[ -n "$pids" ]]; then
       # shellcheck disable=SC2086
-      kill -CONT $pids 2>/dev/null
+      kill -CONT $pids 2>/dev/null || true
       ok 'resumed' "$pat (SIGCONT)"
     else
       warn 'not running' "$pat -- the app will start it on its next use"

@@ -126,13 +126,22 @@ function sniffMatchesDeclared(sniffed: string | null, declared: SendMediaType): 
 }
 
 /** Decode a `data:` URL to bytes (base64 or percent-encoded), or null. */
-function decodeSendDataUrl(s: string): Buffer | null {
-  const m = /^data:[^;,]*(?:;charset=[^;,]+)?(;base64)?,(.*)$/is.exec(s.trim())
+function decodeSendDataUrl(s: string, maxBytes = MAX_SEND_MEDIA_BYTES): Buffer | null {
+  const trimmed = s.trim()
+  const maxEncodedLen = Math.ceil(maxBytes * 1.4) + 256
+  if (trimmed.length > maxEncodedLen) return null
+  const m = /^data:[^;,]*(?:;charset=[^;,]+)?(;base64)?,(.*)$/is.exec(trimmed)
   if (!m) return null
   try {
-    const bytes = m[1] ? Buffer.from(m[2] ?? '', 'base64') : Buffer.from(decodeURIComponent(m[2] ?? ''), 'utf8')
+    const payload = m[2] ?? ''
+    if (m[1]) {
+      const approxBytes = Math.floor((payload.replace(/\s+/g, '').length * 3) / 4)
+      if (approxBytes > maxBytes + 64) return null
+    }
+    const bytes = m[1] ? Buffer.from(payload, 'base64') : Buffer.from(decodeURIComponent(payload), 'utf8')
     return bytes.length > 0 ? bytes : null
-  } catch {
+  } catch (err) {
+    void err
     return null
   }
 }
@@ -182,8 +191,13 @@ export async function validateMediaForSend(input: ValidateMediaForSendInput): Pr
   let bytes: Buffer
   let displayName: string
   if (/^data:/i.test(source)) {
-    const decoded = decodeSendDataUrl(source)
-    if (!decoded) return { ok: false, reason: 'Refused: that data: URL is malformed or empty, so there is nothing to send.' }
+    const decoded = decodeSendDataUrl(source, maxBytes)
+    if (!decoded) {
+      return {
+        ok: false,
+        reason: `Refused: that data: URL is malformed, empty, or exceeds the ${(maxBytes / 1024 / 1024).toFixed(1)} MB limit.`
+      }
+    }
     bytes = decoded
     displayName = 'inline data'
   } else {
@@ -191,7 +205,8 @@ export async function validateMediaForSend(input: ValidateMediaForSendInput): Pr
       ? (() => {
           try {
             return new URL(source).pathname
-          } catch {
+          } catch (err) {
+            void err
             return source.replace(/^file:\/\//i, '')
           }
         })()
@@ -209,7 +224,8 @@ export async function validateMediaForSend(input: ValidateMediaForSendInput): Pr
     let st
     try {
       st = await stat(p)
-    } catch {
+    } catch (err) {
+      void err
       return { ok: false, reason: `Refused: file not found: ${p}` }
     }
     if (!st.isFile()) return { ok: false, reason: `Refused: not a file: ${p}` }
@@ -222,7 +238,8 @@ export async function validateMediaForSend(input: ValidateMediaForSendInput): Pr
     }
     try {
       bytes = await readFile(p)
-    } catch {
+    } catch (err) {
+      void err
       return { ok: false, reason: `Refused: could not read ${p}` }
     }
     displayName = basename(p)
@@ -387,7 +404,10 @@ export function extractStillFrame(input: string): Promise<Buffer | null> {
         }
         readFile(out).then(
           (b) => resolve(b.length > 0 ? b : null),
-          () => resolve(null)
+          (readErr) => {
+            void readErr
+            resolve(null)
+          }
         )
       }
     )
@@ -410,7 +430,8 @@ export async function getCachedStillFrame(input: string): Promise<Buffer | null>
       const cached = await readFile(out)
       if (cached.length > 0) return cached
     }
-  } catch {
+  } catch (err) {
+    void err
     /* No usable cached still — fall through to extraction. */
   }
   return extractStillFrame(input)
@@ -486,7 +507,10 @@ function extractStillFrameAt(input: string, seconds: number, out: string): Promi
         }
         readFile(out).then(
           (b) => resolve(b.length > 0 ? b : null),
-          () => resolve(null)
+          (readErr) => {
+            void readErr
+            resolve(null)
+          }
         )
       }
     )
@@ -502,7 +526,8 @@ async function readFreshStillFrame(input: string, index: number): Promise<Buffer
       const cached = await readFile(out)
       if (cached.length > 0) return cached
     }
-  } catch {
+  } catch (err) {
+    void err
     /* No usable cached frame — the caller extracts it. */
   }
   return null

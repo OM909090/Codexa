@@ -126,8 +126,8 @@ export class VoiceRuntime {
     this.queue = []
     try {
       this.ac.abort()
-    } catch {
-      /* ignore */
+    } catch (err) {
+      void err
     }
     this.ac = new AbortController()
     this.bus.emit('voice:flush')

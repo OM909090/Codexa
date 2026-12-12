@@ -370,7 +370,7 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('non-object JSON payload')
       }
-      msg = parsed as typeof msg
+      msg = parsed
     } catch (err) {
       this.malformedLines += 1
       this.log.warn(
@@ -391,7 +391,7 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
     if (msg.ready) {
       this.log.info(`${this.id} worker ready`)
       try {
-        this.onReady(msg as Record<string, unknown>)
+        this.onReady(msg)
       } catch (err) {
         // A bad ready payload must not stop the worker from being usable.
         this.log.warn(`${this.id} onReady hook threw:`, err)

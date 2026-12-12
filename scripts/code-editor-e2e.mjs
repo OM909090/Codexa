@@ -20,7 +20,7 @@
  *
  * Usage:  npm run build && npm run test:e2e:editor
  *         (= xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/code-editor-e2e.mjs)
- * Env:    E2E_OUT=<dir> (default /tmp/codexa-editor-e2e), E2E_KEEP=1 keeps the temp home.
+ * Env:    E2E_OUT=<dir> (default <os.tmpdir()>/codexa-editor-e2e), E2E_KEEP=1 keeps the temp home.
  */
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

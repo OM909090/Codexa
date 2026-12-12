@@ -2,8 +2,9 @@ import { execFile } from 'node:child_process'
 import { report } from '../core/ErrorReporter'
 import crypto from 'node:crypto'
 import path from 'node:path'
-import fs from 'node:fs'
+import { promises as fsp } from 'node:fs'
 import { createLogger } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 import { sleep } from '@shared/utils'
 import { dataDir } from '../core/paths'
 import type { IConfigService } from '../contracts'
@@ -85,7 +86,7 @@ export class SearchEngineService {
       }
 
       // Fire-and-forget the launch so a cold image pull doesn't block boot.
-      void this.launch(endpoint)
+      void this.launch(endpoint).catch((err) => swallow(err, 'search.launch_failed', { endpoint }, 'warn'))
     } catch (err) {
       // Without this the agent's web_search tool silently returns nothing, which
       // reads to the user as "the web has no answer" rather than "search never
@@ -109,8 +110,12 @@ export class SearchEngineService {
     if (!this.managed || !this.engine) return
     log.info(`stopping managed SearXNG container (${this.engine})`)
     // Stop (short grace) then force-remove so no stray container/port lingers.
-    await this.runEngine(['stop', '-t', '3', CONTAINER], 15_000).catch(() => undefined)
-    await this.runEngine(['rm', '-f', CONTAINER], 10_000).catch(() => undefined)
+    await this.runEngine(['stop', '-t', '3', CONTAINER], 15_000).catch((err) =>
+      swallow(err, 'search.container_stop_failed', { container: CONTAINER }, 'debug')
+    )
+    await this.runEngine(['rm', '-f', CONTAINER], 10_000).catch((err) =>
+      swallow(err, 'search.container_rm_failed', { container: CONTAINER }, 'debug')
+    )
     this.managed = false
     this.ready = false
   }
@@ -120,14 +125,16 @@ export class SearchEngineService {
   private async launch(endpoint: string): Promise<void> {
     const port = portOf(endpoint)
     try {
-      this.writeSettings()
+      await this.writeSettings()
     } catch (err) {
       log.error('failed to write SearXNG settings:', err)
       return
     }
 
     // Clear any stale container of the same name (crash leftover) before run.
-    await this.runEngine(['rm', '-f', CONTAINER], 10_000).catch(() => undefined)
+    await this.runEngine(['rm', '-f', CONTAINER], 10_000).catch((err) =>
+      swallow(err, 'search.stale_container_rm_failed', { container: CONTAINER }, 'debug')
+    )
 
     log.info(`launching SearXNG (${IMAGE}) via ${this.engine} on port ${port} — first run pulls the image`)
     const run = await this
@@ -157,7 +164,7 @@ export class SearchEngineService {
     }
     this.managed = true
     log.info('SearXNG container started; waiting for it to become ready…')
-    void this.pollReady(endpoint)
+    void this.pollReady(endpoint).catch((err) => swallow(err, 'search.poll_ready_failed', { endpoint }, 'warn'))
   }
 
   private async pollReady(endpoint: string): Promise<void> {
@@ -173,21 +180,21 @@ export class SearchEngineService {
   }
 
   /** Write a JSON-enabled SearXNG config with reliable engines, infoboxes, and outgoing timeouts. */
-  private writeSettings(): void {
-    fs.mkdirSync(this.configDir, { recursive: true })
+  private async writeSettings(): Promise<void> {
+    await fsp.mkdir(this.configDir, { recursive: true })
     const file = path.join(this.configDir, 'settings.yml')
     let secret = crypto.randomBytes(32).toString('hex')
-    if (fs.existsSync(file)) {
-      try {
-        const existing = fs.readFileSync(file, 'utf8')
-        const m = /secret_key:\s*["']([^"']+)["']/.exec(existing)
-        if (m?.[1]) secret = m[1]
-        // If config already has outgoing timeout and enabled bing engine, keep it
-        if (existing.includes('request_timeout') && existing.includes('name: bing')) {
-          return
-        }
-      } catch {
-        // Can't read existing, proceed to rewrite
+    try {
+      const existing = await fsp.readFile(file, 'utf8')
+      const m = /secret_key:\s*["']([^"']+)["']/.exec(existing)
+      if (m?.[1]) secret = m[1]
+      // If config already has outgoing timeout and enabled bing engine, keep it
+      if (existing.includes('request_timeout') && existing.includes('name: bing')) {
+        return
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        log.debug('could not read existing SearXNG settings, rewriting:', err)
       }
     }
     const yml = [
@@ -231,8 +238,8 @@ export class SearchEngineService {
       ''
     ].join('\n')
     try {
-      fs.writeFileSync(file, yml, 'utf8')
-      fs.chmodSync(file, 0o644)
+      await fsp.writeFile(file, yml, 'utf8')
+      await fsp.chmod(file, 0o644)
       log.info('wrote SearXNG settings to', file)
     } catch (err) {
       log.warn('could not write SearXNG settings on host (permissions), container will use internal config', err)
@@ -266,7 +273,8 @@ export class SearchEngineService {
       if (!res.ok) return false
       const ct = res.headers.get('content-type') ?? ''
       return ct.includes('json')
-    } catch {
+    } catch (err) {
+      log.debug('search probe failed:', err)
       return false
     } finally {
       clearTimeout(timer)
@@ -291,7 +299,8 @@ function isLocal(endpoint: string): boolean {
   try {
     const h = new URL(endpoint).hostname.toLowerCase()
     return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0'
-  } catch {
+  } catch (err) {
+    void err
     return false
   }
 }
@@ -301,7 +310,8 @@ function portOf(endpoint: string): number {
     const u = new URL(endpoint)
     if (u.port) return Number(u.port)
     return u.protocol === 'https:' ? 443 : 80
-  } catch {
+  } catch (err) {
+    void err
     return 8888
   }
 }

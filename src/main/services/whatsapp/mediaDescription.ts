@@ -87,7 +87,8 @@ export function recordMediaDescription(
     }
     // No existing asset row: do NOT invent one with an inline storage ref —
     // a description with no file behind it is a memory-book note only (below).
-  } catch {
+  } catch (err) {
+    void err
     wroteAsset = false
   }
 
@@ -100,7 +101,8 @@ export function recordMediaDescription(
       })
       wroteNote = true
     }
-  } catch {
+  } catch (err) {
+    void err
     wroteNote = false
   }
 

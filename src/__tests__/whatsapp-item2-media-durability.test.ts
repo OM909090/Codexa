@@ -172,7 +172,7 @@ describe('(b) full-file hash (not head sample)', () => {
     try {
       const ingestion = makeIngestion()
       const bridge = makeBridge(tmp, ingestion)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const b: any = bridge as any
       // A >1 MiB file whose tail differs from its head: head-sample and
       // full-file hashes disagree, so the registered hash proves which ran.
@@ -220,7 +220,7 @@ describe('(a) tracked arrival prefetch: one download, joined by the turn', () =>
     try {
       const ingestion = makeIngestion()
       const bridge = makeBridge(tmp, ingestion)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const b: any = bridge as any
       const src = join(tmp, 'cdn-arrival.jpg')
       await writeFile(src, Buffer.from('arrival-bytes'))
@@ -301,7 +301,7 @@ describe('(c) tombstone only on definitive declines', () => {
 
   it('exhausted transport retries are recorded TRANSIENT, not tombstoned for 14 days', async () => {
     const runtime = new WhatsAppMcpRuntime(() => {})
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const r: any = runtime as any
     r.proc = { kill: () => {} }
     r.port = 18889
@@ -309,9 +309,9 @@ describe('(c) tombstone only on definitive declines', () => {
     globalThis.fetch = vi.fn(async () => {
       throw new Error('connect ECONNREFUSED 127.0.0.1:18889')
     })
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     const origDelays = (WhatsAppMcpRuntime as any).DOWNLOAD_RETRY_DELAYS_MS
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     
     ;(WhatsAppMcpRuntime as any).DOWNLOAD_RETRY_DELAYS_MS = [5, 5]
     try {
       const res = await runtime.download('TRANS_EXHAUST', '5555555555@s.whatsapp.net')
@@ -320,7 +320,7 @@ describe('(c) tombstone only on definitive declines', () => {
       expect(entry?.transient).toBe(true)
       expect(runtime.isMediaFailed('5555555555@s.whatsapp.net', 'TRANS_EXHAUST')).toBe(true)
     } finally {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       ;(WhatsAppMcpRuntime as any).DOWNLOAD_RETRY_DELAYS_MS = origDelays
       globalThis.fetch = originalFetch
     }
@@ -333,7 +333,7 @@ describe('(d) deliveredMediaIds + lastSeen persist per JID', () => {
     try {
       const ingestion = makeIngestion()
       const bridge1 = makeBridge(tmp, ingestion)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const b1: any = bridge1 as any
       b1.recordDeliveredMedia(JID, 'M1')
       b1.recordDeliveredMedia(JID, 'M2')
@@ -350,7 +350,7 @@ describe('(d) deliveredMediaIds + lastSeen persist per JID', () => {
 
       // A fresh bridge (a restart) hydrates the same record.
       const bridge2 = makeBridge(tmp, ingestion)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const b2: any = bridge2 as any
       expect(b2.deliveredMediaIds.get(JID)).toBeUndefined()
       expect(b2.lastSeen.get(JID)).toBeUndefined()
@@ -473,7 +473,7 @@ describe('(f) transcribe_audio caption-first', () => {
         caption: 'stored voice transcript'
       })
       const bridge = makeBridge(tmp, ingestion)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+       
       const b: any = bridge as any
       b.runtime = {
         download: async () => {

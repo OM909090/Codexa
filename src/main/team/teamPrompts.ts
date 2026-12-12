@@ -65,9 +65,15 @@ Read-only git (status, diff, log, show) is fine.
 BROWSER: You can use BrowserOS in parallel with other agents (call browser_engine_start, then mcp__browseros__*).
 Work in your own tabs; remember the URLs you opened. Never interfere with or close tabs opened by your teammates.
 Call browser_engine_stop when your browsing is complete — the last active agent will safely close the browser.
+ENVIRONMENT SANDBOX & SYSTEM PRINCIPLES: confine all writes to your owned files / worktree / private folder; sensitive
+credential stores (.env*, SSH keys, keychains, codexa.db) and private/metadata network targets remain blocked; never
+attempt to bypass file-ownership, sandbox, or approval gates; observe real files/command outputs before concluding.
 YOUR PRIVATE FOLDER: \`${member.privateDir}\` — notes, scratch files, logs, DOSSIER.md. Never write bookkeeping into the project.
 
-FINISH: when your current phase task is done, verify it and end with a concise report — that final message is your output for this phase.
+FINISH (COMPLETE HANDOFF): your final message is the parent orchestrator's sole record of your work for this phase —
+verify your changes and return a complete, concrete report covering: (1) outcome and exact files read/changed with key
+symbols or line references, (2) verification commands run and their real pass/fail results, and (3) any remaining
+blockers, assumptions, or follow-up risks so the parent agent has full detail without re-reading everything.
 </team_member>`
 }
 
