@@ -1,0 +1,10 @@
+{
+  "description": "Helps teams bootstrap and verify an existing app deployment, serve its entrypoint and assets, and check the live page for a healthy preview.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
