@@ -37,7 +37,7 @@ import {
 import { ProviderBusyError } from './semaphore'
 import { hasImages } from './conversation'
 import { classifyProviderStatus } from './errorKind'
-import { estimateMessageTokens, estimateToolTokens } from './TokenService'
+import { estimateMessageTokens, estimateToolTokens, StreamOutputEstimate, tokenService } from './TokenService'
 import {
   adaptiveWindows,
   isContextOverflowError,
@@ -1232,6 +1232,7 @@ export class ProviderService implements IProviderService {
             format === 'anthropic' ? parseAnthropicStream(resBody, signal) : parseOpenAIStream(resBody, signal)
 
           let sawUsage = false
+          let invalidUsage = false
           let streamedText = 0
           let cleanEnd = false
           let servedModel: string | undefined
@@ -1248,14 +1249,26 @@ export class ProviderService implements IProviderService {
           const bufferForEscalation =
             format === 'openai' && p.type === 'custom' && Array.isArray(tools) && tools.length > 0 && freshUserTurn
           const buffered: ProviderStreamEvent[] = []
+          const outputEstimate = new StreamOutputEstimate()
 
           const processVerifiedEvent = (item: ProviderStreamEvent): ProviderStreamEvent[] => {
             const out: ProviderStreamEvent[] = []
+            outputEstimate.add(item)
             if (item.type === 'text' && typeof item.text === 'string') streamedText += item.text.length
             if (item.type === 'tool_use') toolUses++
             if (item.type === 'error') sawError = true
 
             if (item.type === 'usage' && item.usage) {
+              // The response is external JSON, not a runtime-checked ProviderUsage.
+              // Never let invalid totals train a window or subtract away spend.
+              const u = item.usage
+              const counts = [u.inputTokens, u.outputTokens, u.cachedTokens ?? 0, u.cacheWriteTokens ?? 0, u.reasoningTokens ?? 0]
+              if (counts.some(n => !Number.isSafeInteger(n) || n < 0) ||
+                  (u.cachedTokens ?? 0) + (u.cacheWriteTokens ?? 0) > u.inputTokens ||
+                  (u.reasoningTokens ?? 0) > u.outputTokens) {
+                invalidUsage = true
+                return [{ type: 'notice', message: 'Invalid provider usage totals. Using local estimates for this generation.' }]
+              }
               sawUsage = true
               const itemModel =
                 (typeof item.servedModel === 'string' && item.servedModel.trim() ? item.servedModel.trim() : undefined) ??
@@ -1338,16 +1351,20 @@ export class ProviderService implements IProviderService {
               return
             }
 
-            if (ev.type === 'stop') {
-              cleanEnd = true
-              break
-            }
-
             const streamModel =
               (typeof ev.servedModel === 'string' && ev.servedModel.trim() ? ev.servedModel.trim() : undefined) ??
               (typeof ev.usage?.model === 'string' && ev.usage.model.trim() ? ev.usage.model.trim() : undefined)
             if (streamModel && !servedModel) {
               servedModel = streamModel
+            }
+            if (ev.type === 'stop') {
+              if (streamModel && !sameModelId(model, streamModel)) {
+                servedModel = streamModel
+                modelMismatched = true
+              } else {
+                cleanEnd = true
+              }
+              break
             }
 
             // --- MODEL VERIFICATION: Reject substituted models ---
@@ -1386,7 +1403,9 @@ export class ProviderService implements IProviderService {
             buffered.length = 0
 
             const delay = retryDelayMs(attempt)
-            if (attempt < maxRetries && Date.now() + delay <= retryDeadline) {
+            // Do not concatenate a retry onto an already forwarded tool stream.
+            const canRestart = bufferForEscalation || (!toolUses && !streamedText && !outputEstimate.total())
+            if (canRestart && attempt < maxRetries && Date.now() + delay <= retryDeadline) {
               log.warn(`Provider returned response from different model than requested (${servedModel} instead of ${model}) — rejecting response and resending request (${attempt + 1}/${maxRetries})`)
               yield {
                 type: 'notice',
@@ -1432,72 +1451,72 @@ export class ProviderService implements IProviderService {
             !sawError &&
             toolUses === 0 &&
             !sawUsage &&
+            !invalidUsage &&
             freshUserTurn &&
             streamedText >= 400 &&
             !signal.aborted
+
+          // Each HTTP generation has its own usage. Never merge an estimate for
+          // the first reply with a measured usage block for the forced request.
+          const estimateUsage = (output: StreamOutputEstimate, extraInput: number, started: number): ProviderStreamEvent => {
+            const usage: ProviderUsage = {
+              inputTokens: convo.reduce((n, m) => n + estimateMessageTokens(m), 0) + estimateToolTokens(tools) + extraInput,
+              outputTokens: output.total(),
+              model, requestedModel: model, latencyMs: Date.now() - started, estimated: true
+            }
+            const pricing = this.profiles.get(model)?.pricing
+            if (pricing) usage.costUsd = usageCostUsd(usage, pricing)
+            return { type: 'usage', usage }
+          }
+          if (cleanEnd && !sawUsage) yield estimateUsage(outputEstimate, 0, streamStartedAt)
 
           if (willEscalate) {
             logEvent('provider', 'escalate', { model, host: hostOf(url), tools: tools.length, reason: 'no_tool_no_usage' })
             let recovered = false
             try {
+              const instruction = 'Use one of the available tools now to act on the request above. Respond with the tool call only — no prose.'
               const escalatedMessages = Array.isArray(safeBody.messages)
-                ? [
-                    ...(safeBody.messages as unknown[]),
-                    {
-                      role: 'user',
-                      content:
-                        'Use one of the available tools now to act on the request above. ' +
-                        'Respond with the tool call only — no prose.'
-                    }
-                  ]
+                ? [...safeBody.messages, { role: 'user', content: instruction }]
                 : safeBody.messages
               const escalatedJson = JSON.stringify({
                 ...safeBody,
                 messages: escalatedMessages,
                 tool_choice: 'required'
               })
+              const escStart = Date.now()
               const escRes = await this.gateway.fetchChat(url, headers, escalatedJson, signal, headerTimeoutMs)
               if (escRes.ok && escRes.body) {
+                // Commit the replacement as one validated stream. In particular
+                // an error after tool_use must never expose a partial call.
                 const escBuffered: ProviderStreamEvent[] = []
+                const escOutput = new StreamOutputEstimate()
+                let complete = false
+                let measured = false
                 for await (const ev of parseOpenAIStream(escRes.body, signal)) {
-                  if (signal.aborted) break
-                  if (ev.type === 'text') {
-                    if (toolUses > 0) {
-                      if (typeof ev.text === 'string') streamedText += ev.text.length
-                      yield ev
-                    } else {
-                      escBuffered.push(ev)
+                  if (signal.aborted || ev.type === 'error' || ev.type === 'notice') break
+                  if (ev.servedModel && !sameModelId(model, ev.servedModel)) break
+                  if (ev.type === 'stop') { complete = true; break }
+                  if (ev.type === 'usage' && ev.usage) {
+                    for (const item of processVerifiedEvent(ev)) {
+                      if (item.type === 'usage') measured = true
+                      yield item
                     }
-                  } else if (ev.type === 'reasoning') {
-                    if (toolUses > 0) yield ev
-                    else escBuffered.push(ev)
-                  } else if (ev.type === 'tool_use') {
-                    if (toolUses === 0) {
-                      for (const b of escBuffered) {
-                        if (b.type === 'text' && typeof b.text === 'string') streamedText += b.text.length
-                        yield b
-                      }
-                      escBuffered.length = 0
-                    }
-                    toolUses++
-                    yield ev
-                  } else if (ev.type === 'tool_input') {
-                    yield ev
-                  } else if (ev.type === 'usage' && ev.usage) {
-                    sawUsage = true
-                    const pr = this.profiles.get(model)?.pricing
-                    if (pr) ev.usage.costUsd = usageCostUsd(ev.usage, pr)
-                    ev.usage.model = model
-                    ev.usage.latencyMs = Date.now() - streamStartedAt
-                    const prompt = ev.usage.inputTokens
-                    if (typeof prompt === 'number' && prompt > 0) {
-                      adaptiveWindows.observeAccepted(this.windowKey(model), prompt)
-                    }
-                    yield ev
+                  } else {
+                    escOutput.add(ev)
+                    escBuffered.push(ev)
                   }
                 }
-                recovered = toolUses > 0
-                if (recovered) logEvent('provider', 'escalate_recovered', { model, toolCalls: toolUses })
+                if (complete && !measured) yield estimateUsage(escOutput, tokenService.countText(instruction), escStart)
+                if (complete && escBuffered.some(ev => ev.type === 'tool_use')) {
+                  recovered = true
+                  for (const ev of escBuffered) {
+                    if (ev.type === 'tool_use') toolUses++
+                    yield ev
+                  }
+                  logEvent('provider', 'escalate_recovered', { model, toolCalls: toolUses })
+                } else if (!complete && !signal.aborted) {
+                  yield { type: 'notice', message: 'The replacement tool stream was incomplete or invalid. No replacement call ran.' }
+                }
               } else {
                 await escRes.body?.cancel().catch((err: unknown) => swallow(err, 'provider.escalate_body_cancel', {}, 'debug'))
               }
@@ -1509,25 +1528,6 @@ export class ProviderService implements IProviderService {
             }
           } else if (bufferForEscalation) {
             for (const b of buffered) yield b
-          }
-
-          if (cleanEnd && !sawUsage) {
-            const inputTokens = convo.reduce((n, m) => n + estimateMessageTokens(m), 0) + estimateToolTokens(tools)
-            const outputTokens = Math.ceil(streamedText / 4)
-            if (inputTokens > 0) {
-              const usage: ProviderUsage = {
-                inputTokens,
-                outputTokens,
-                cachedTokens: 0,
-                reasoningTokens: 0,
-                model,
-                latencyMs: Date.now() - streamStartedAt,
-                estimated: true
-              }
-              const pr = this.profiles.get(model)?.pricing
-              if (pr) usage.costUsd = usageCostUsd(usage, pr)
-              yield { type: 'usage', usage }
-            }
           }
 
           logEvent('provider', 'parsed', {

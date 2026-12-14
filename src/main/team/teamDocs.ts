@@ -273,7 +273,7 @@ export function renderPlan(team: TeamView): string {
   if (team.verifierVerdict) {
     lines.push('## Independent Verifier Verdict (Phase 9)', '')
     lines.push(
-      `- **Status:** ${team.verifierVerdict.passed ? '✓ VERIFIED' : '✗ GAPS FOUND'} (${stamp(team.verifierVerdict.checkedAt)})`,
+      `- **Verifier report:** ${team.verifierVerdict.passed ? 'REPORTED PASS' : 'GAPS FOUND'} (${stamp(team.verifierVerdict.checkedAt)})`,
       `- **Summary:** ${team.verifierVerdict.summary}`,
       ''
     )

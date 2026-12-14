@@ -20,7 +20,7 @@
  * digest bounded by a token budget (via the shared TokenService), best-effort
  * durable persistence through the injected {@link DigestStore}.
  */
-import type { ChatMessage, CompactionReport, WorkspaceId } from '@shared/types'
+import { MAX_TOOL_CALLS_PER_TURN, type ChatMessage, type CompactionReport, type WorkspaceId } from '@shared/types'
 import { report } from '../core/ErrorReporter'
 import type { IMemoryService, IDatabaseService, MessageRef, WatermarkStore, WindowSeed } from '../contracts'
 import { tokenService, estimateMessageTokens } from '../provider/TokenService'
@@ -67,7 +67,7 @@ const MAX_CONVERSATIONS = 100
 /** Maximum content size per individual message (characters). */
 const MAX_MESSAGE_CONTENT = 524_288 // 512 KiB per message
 /** Maximum tool results/uses array entries retained per message. */
-const MAX_TOOL_RESULTS_PER_MSG = 50
+const MAX_TOOL_RESULTS_PER_MSG = MAX_TOOL_CALLS_PER_TURN
 
 /**
  * Per-section caps for the structured digest at the BASELINE budget. These are

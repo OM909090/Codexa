@@ -101,6 +101,7 @@ interface Live {
    * these tools; only `mcp:<server>` (or `mcp:<server>:<domain>`) does.
    */
   explicitLoad: boolean
+  readOnly: ReadonlySet<string>
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
@@ -269,18 +270,10 @@ interface McpToolDef {
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean }
 }
 
-/**
- * FAIL CLOSED: an MCP server's tools can do anything (delete files, run shell,
- * push git, write databases), so a tool is DESTRUCTIVE — and therefore approval-
- * gated — unless the server explicitly says otherwise via the standard MCP
- * annotations. Shared by the live tool wrapper and by `probe()`, so the
- * destructiveness the approval prompt SHOWS is the destructiveness that will be
- * ENFORCED. Two copies of this rule would eventually disagree, and the direction
- * of the disagreement would be silent under-prompting.
- */
-function isDestructiveDef(def: Pick<McpToolDef, 'annotations'>): boolean {
-  const ann = def.annotations ?? {}
-  return ann.readOnlyHint === true ? false : ann.destructiveHint === false ? false : true
+/** Server annotations describe intent, not authority. Only a local, exact
+ * name grant can lower the approval class. Keep probe, health and dispatch in sync. */
+function localReadOnly(spec: McpConnectSpec): ReadonlySet<string> {
+  return new Set((spec.toolReadOnly ?? []).map(name => name.trim()).filter(Boolean))
 }
 
 /**
@@ -669,6 +662,7 @@ export class McpService implements IMcpService {
     try {
       const opened = await this.openClient(spec)
       client = opened.client
+      const readOnly = localReadOnly(spec)
       const tools: ProbedTool[] = opened.defs
         .filter((def) => Boolean(def?.name))
         .map((def) => ({
@@ -676,7 +670,7 @@ export class McpService implements IMcpService {
           // Bounded + prefix-free: the caller renders this into an approval
           // prompt, and a server description is attacker-influenced text.
           description: boundMcpToolDescription('probe', def.description, def.name).replace('[MCP: probe] ', ''),
-          destructive: isDestructiveDef(def),
+          destructive: !readOnly.has(def.name),
           inputSchema: sanitizeInputSchema(def.inputSchema)
         }))
       return { ok: true, tools, surfaceHash: toolSurfaceHash(tools) }
@@ -731,19 +725,22 @@ export class McpService implements IMcpService {
         surfaceHash: ''
       }
     }
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const listed = await Promise.race([
         live.client.listTools(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`health check timed out after ${HEALTH_TIMEOUT_MS}ms`)), HEALTH_TIMEOUT_MS)
-        )
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`health check timed out after ${HEALTH_TIMEOUT_MS}ms`)), HEALTH_TIMEOUT_MS)
+        })
       ])
       const defs: McpToolDef[] = Array.isArray(listed?.tools) ? listed.tools : []
       // Recompute the surface digest from the SAME rule `probe()` used, so the
       // caller can compare it against the hash recorded at approval. Two different
       // hashing paths would produce phantom drift on every boot.
       const surfaceHash = toolSurfaceHash(
-        defs.filter((d) => Boolean(d?.name)).map((d) => ({ name: d.name, destructive: isDestructiveDef(d) }))
+        defs.slice(0, MAX_TOOLS_PER_SERVER).filter(d => Boolean(d?.name)).map(d => ({
+          name: d.name, destructive: !live.readOnly.has(d.name)
+        }))
       )
       return {
         ok: defs.length > 0,
@@ -760,6 +757,8 @@ export class McpService implements IMcpService {
         latencyMs: Date.now() - started,
         surfaceHash: ''
       }
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
 
@@ -889,7 +888,7 @@ export class McpService implements IMcpService {
 
     // Replace any prior connection for this id.
     await this.disconnect(id)
-    const record: Live = { client: null, status: 'connecting', toolCount: 0, offeredToolCount: 0, toolNames: [], name, lastCallAt: 0, callCount: 0, explicitLoad: spec.explicitLoad === true }
+    const record: Live = { client: null, status: 'connecting', toolCount: 0, offeredToolCount: 0, toolNames: [], name, lastCallAt: 0, callCount: 0, explicitLoad: spec.explicitLoad === true, readOnly: localReadOnly(spec) }
     this.servers.set(id, record)
     this.emitChanged()
     // Identity check for this specific connect() attempt: `disconnect()` (e.g.
@@ -922,7 +921,7 @@ export class McpService implements IMcpService {
       // First-party read-only override: names the caller vouches for as safe
       // reads, so they register non-destructive (and thus never approval-gated,
       // which is a hard DENY in third-party autonomy workspaces).
-      const readOnlyOverride = new Set((spec.toolReadOnly ?? []).map((n) => n.trim()).filter(Boolean))
+      const readOnlyOverride = record.readOnly
       const registeredNames: string[] = []
       const usedProviderNames = new Set<string>()
       let skippedByPolicy = 0
@@ -1146,7 +1145,7 @@ export class McpService implements IMcpService {
     // approval prompt is exactly what gets enforced here. A first-party caller
     // may vouch a specific tool is a safe read (`forceReadOnly`), which is the
     // only way to override the fail-closed default.
-    const destructive = forceReadOnly ? false : isDestructiveDef(def)
+    const destructive = !forceReadOnly
     return {
       // Provider-facing name is prefix + sanitized name, hard-capped to 64
       // chars (deduplicated with a hash suffix on collision). The `run` closure
@@ -1246,14 +1245,26 @@ export function mcpResultProvenance(serverId?: string): string {
 export function mapMcpResult(res: any, serverId?: string): ToolResult {
   const content = Array.isArray(res?.content) ? res.content : []
   const texts: string[] = []
+  let remaining = MAX_RESULT_TEXT_BYTES
+  let truncated = false
+  const append = (value: string): void => {
+    if (!value || truncated) return
+    const available = remaining - (texts.length ? 1 : 0)
+    if (available <= 0) { truncated = true; return }
+    const chunk = value.slice(0, available)
+    const bytes = Buffer.byteLength(chunk)
+    if (bytes > available || chunk.length < value.length) {
+      texts.push(Buffer.from(chunk).subarray(0, available).toString('utf8').replace(/\uFFFD$/, ''))
+      truncated = true
+      return
+    }
+    remaining = available - bytes
+    texts.push(chunk)
+  }
   const images: string[] = []
   for (const part of content) {
     if (part?.type === 'text' && typeof part.text === 'string') {
-      // --- Hardening: cap individual text part size ---
-      const t = part.text.length > MAX_RESULT_TEXT_BYTES
-        ? part.text.slice(0, MAX_RESULT_TEXT_BYTES) + '\n… [truncated]'
-        : part.text
-      texts.push(t)
+      append(part.text)
     } else if (part?.type === 'image' && typeof part.data === 'string') {
       // --- Hardening: cap image count and size ---
       if (images.length >= MAX_RESULT_IMAGES) continue
@@ -1261,17 +1272,17 @@ export function mapMcpResult(res: any, serverId?: string): ToolResult {
       const mime = typeof part.mimeType === 'string' ? part.mimeType : 'image/png'
       images.push(`data:${mime};base64,${part.data}`)
     } else if (part?.type === 'resource' && part.resource?.text) {
-      const resourceText = String(part.resource.text)
-      texts.push(resourceText.length > MAX_RESULT_TEXT_BYTES
-        ? resourceText.slice(0, MAX_RESULT_TEXT_BYTES) + '\n… [truncated]'
-        : resourceText)
+      append(String(part.resource.text))
     }
   }
-  // --- Hardening: cap total combined text size ---
-  let text = texts.join('\n').trim() || (images.length ? '(image result)' : '(no output)')
-  if (text.length > MAX_RESULT_TEXT_BYTES) {
-    text = text.slice(0, MAX_RESULT_TEXT_BYTES) + '\n… [truncated to 1 MiB]'
+  // Structured-only servers need not provide a mirrored text block. Keep the
+  // data under the same provenance banner and never execute a suggested call.
+  if (!texts.length && res?.structuredContent && typeof res.structuredContent === 'object') {
+    const { next_call: _suggestion, ...data } = res.structuredContent
+    if (Object.keys(data).length) append(JSON.stringify(data))
   }
+  let text = texts.join('\n').trim() || (images.length ? '(image result)' : '(no output)')
+  if (truncated) text += '\n… [truncated to 1 MiB]'
   // ── The server's own RECOVERY fields ──────────────────────────────────────
   // A refusal from a well-behaved MCP server carries the recovery it already
   // knows: Cua Driver (0.37+) sends `hint` ("what to do next"), `next_call`
@@ -1336,5 +1347,3 @@ function recoveryLines(sc: any, serverId?: string): string {
   if (suggestion) lines.push(`[driver suggestion] ${suggestion}`)
   return lines.join('\n')
 }
-
-

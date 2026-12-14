@@ -17,6 +17,7 @@ import type {
   IslandMode,
   VoiceState,
   ChatMessage,
+  ToolExecutionEvidence,
   ChatMediaItem,
   CompactionReport,
   ContextState,
@@ -600,6 +601,7 @@ export interface IProviderService {
 // ── Agent / tools ───────────────────────────────────────────────────────────
 export interface ToolResult {
   text: string
+  execution?: ToolExecutionEvidence
   images?: string[]
   /**
    * The line-level change this tool made to a file (how many lines it added
@@ -637,6 +639,8 @@ export interface ToolResult {
 }
 
 export interface IToolRegistry {
+  catalogRevision?(): number
+  registeredAt?(name: string): number | undefined
   /** Project visible tools for a workspace. `activeGroups` (optional) gates the
    *  heavy lazy tool groups: omitted ⇒ full catalog (catalog ENUMERATION only —
    *  manifests, indexes, menus; no production run offers tools this way, the
@@ -1837,8 +1841,15 @@ export interface IChatService {
   ): Promise<{ ok: boolean; message: string }>
 }
 
+export interface ApprovalContext {
+  ownerPrivileged?: boolean
+  conversationId?: string
+  scope?: string
+  ownerRelay?: boolean
+}
+
 export interface IApprovalService {
-  request(req: ToolApprovalRequest, signal?: AbortSignal): Promise<boolean>
+  request(req: ToolApprovalRequest, signal?: AbortSignal, context?: ApprovalContext): Promise<boolean>
   respond(taskId: string, toolId: string, approved: boolean): void
   /**
    * Is any approval prompt currently parked (optionally: for this workspace)?
@@ -2177,6 +2188,7 @@ export interface SessionPersistence {
    *  base row exactly as before. */
   recordUsageEvent(d: {
     sessionId: string
+    estimated?: boolean
     workspace: WorkspaceId
     inputTokens: number
     outputTokens: number

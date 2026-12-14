@@ -1594,6 +1594,11 @@ export async function createBackend(container = new Container()): Promise<Backen
       getProjectRoot: () => projectRoot.path,
       homeDir: homeDefault,
       maxParallel: () => config.get().limits.subAgentMaxParallel,
+      approveVerifyCommand: (command, cwd, { workspace, taskId, toolId, signal }) =>
+        approval.request({
+          workspace, taskId, toolId, toolName: 'run_command', destructive: true,
+          toolInput: { command, cwd }, reason: 'Run the subagent acceptance check in its working directory.'
+        }, signal),
       createWorktree: async (repoRoot, branch) => {
         const res = await workspaceGit.createWorktree(repoRoot, { branch })
         return { ok: res.ok, message: res.message, ...(res.path ? { path: res.path } : {}), ...(res.branch ? { branch: res.branch } : {}) }

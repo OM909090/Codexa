@@ -75,12 +75,8 @@ export interface Tool {
    * advance"), which is what stops false completion: a write that threw
    * silently, a send with a dropped ack, a persist that never landed.
    *
-   * Conservative by contract: only EXPLICIT negative evidence (the file is
-   * gone, the content is absent) fails. An observation that itself errors
-   * (transient read failure) PASSES with a logged warning — a failed read is
-   * not proof of absence, and failing closed here would convert real successes
-   * into errors. Tools without a `readBack` keep current behavior; their gap
-   * is tracked in the verification matrix, never silently claimed.
+   * A thrown observation is inconclusive, not proof of absence or success.
+   * The caller must reconcile the effect before deciding whether to retry.
    */
   readBack?(input: Record<string, unknown>, result: ToolResult): Promise<{ observed: boolean; detail?: string }>
   run(input: Record<string, unknown>, signal: AbortSignal, ctx?: ToolExecutionContext): Promise<ToolResult>

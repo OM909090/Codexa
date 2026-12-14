@@ -72,7 +72,7 @@ export interface CompactionSummaryResult {
    * totals (never to the live-context meter — the summary request is not part of
    * the conversation context). Absent when the provider reported no usage.
    */
-  usage?: { inputTokens: number; outputTokens: number; reasoningTokens?: number; cachedTokens?: number; costUsd?: number }
+  usage?: { inputTokens: number; outputTokens: number; reasoningTokens?: number; cachedTokens?: number; costUsd?: number; estimated?: boolean }
 }
 
 /**
@@ -236,7 +236,7 @@ export async function summarizeForCompaction(
     // The summarizer's own token spend. Accumulated across the (at most two)
     // effort attempts, because every attempt is billed — the caller adds this to
     // the CUMULATIVE session totals so a compaction's cost is never invisible.
-    const usage = { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cachedTokens: 0, costUsd: 0 }
+    const usage = { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cachedTokens: 0, costUsd: 0, estimated: false }
     try {
       // Reduced effort (and, on the retry, none) so the output allowance is spent
       // on the SUMMARY rather than on thinking tokens — see SUMMARY_EFFORTS.
@@ -254,6 +254,7 @@ export async function summarizeForCompaction(
         else if (ev.type === 'usage' && ev.usage) {
           if (ev.usage.model) model = ev.usage.model
           usage.inputTokens += ev.usage.inputTokens ?? 0
+          usage.estimated ||= ev.usage.estimated === true
           usage.outputTokens += ev.usage.outputTokens ?? 0
           usage.reasoningTokens += ev.usage.reasoningTokens ?? 0
           usage.cachedTokens += ev.usage.cachedTokens ?? 0

@@ -20,6 +20,8 @@ const DIVERGENCE_TOLERANCE = 1
 type SessionStatus = SessionStateEntry['status']
 
 interface SessionRecord {
+  activeTask?: string
+  activity?: string
   entry: SessionEntry
   messages: SessionMessage[]
   status: SessionStatus
@@ -52,12 +54,6 @@ export class SessionService implements ISessionService {
    *  transcript can show which stretch of a conversation was spoken. */
   private readonly islandTasks = new Set<string>()
   private usage: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 }
-  /**
-   * Latest human-readable activity per workspace (e.g. the tool the session is
-   * currently running), derived ONLY from real agent events — never fabricated.
-   * Absent when nothing is actively running for that workspace.
-   */
-  private readonly activityByWorkspace = new Map<WorkspaceId, string>()
   /**
    * Last-emitted `activity:changed` signature per workspace, so the event fires
    * only when a field the frontend cares about actually changed
@@ -345,6 +341,8 @@ export class SessionService implements ISessionService {
   }
 
   bindTask(taskId: string, sessionId: string): void {
+    const prior = this.taskSession.get(taskId)
+    if (prior && prior !== sessionId) throw new Error('Task is already bound to another session')
     this.taskSession.set(taskId, sessionId)
   }
 
@@ -370,42 +368,21 @@ export class SessionService implements ISessionService {
     const sid = this.taskSession.get(taskId)
     if (!sid) return undefined
     const source = sourceOverride ?? (this.islandTasks.has(taskId) ? 'voice-island' : undefined)
-    const rec = this.records.get(sid)
-    const sm: SessionMessage = { role: message.role, content: message.content, createdAt: Date.now() }
-    if (message.images && message.images.length > 0) sm.images = message.images
-    if (message.reasoning) sm.reasoning = message.reasoning
-    if (message.toolUses && message.toolUses.length > 0) sm.toolUses = message.toolUses
-    if (message.toolResults && message.toolResults.length > 0) sm.toolResults = message.toolResults
-    if (source) sm.source = source
-    // The agent run this turn belongs to. The restored timeline is rebuilt
-    // from these rows, and the per-generation file REVERT is keyed by exactly
-    // this id — without it a reopened session lost the Revert control (the
-    // rebuilt task ids were synthetic) and a revert call would target a
-    // bogus generation.
-    sm.taskId = taskId
-    if (rec) rec.messages.push(sm)
-    const meta = buildMeta(message, source, taskId)
-    const id = this.persistMessage({
-      sessionId: sid,
-      role: message.role,
-      content: message.content,
-      ...(meta ? { meta } : {})
-    })
-    // The row id rides on the in-memory transcript too, so a re-adoption from
-    // the live record (not just from the store) can honour the watermark.
-    if (id !== undefined) sm.id = id
-    return id !== undefined ? { sessionId: sid, id } : undefined
+    return this.appendTurn(sid, message, source, taskId)
   }
 
   append(sessionId: string, message: ChatMessage, source?: string): MessageRef | undefined {
+    return this.appendTurn(sessionId, message, source)
+  }
+
+  private appendTurn(sessionId: string, message: ChatMessage, source?: string, taskId?: string): MessageRef | undefined {
     const rec = this.records.get(sessionId)
-    const msg: SessionMessage = { role: message.role, content: message.content, createdAt: Date.now() }
-    if (message.images && message.images.length > 0) msg.images = message.images
-    if (source) msg.source = source
+    // Revert uses taskId; compaction uses the returned row id as its watermark.
+    const msg: SessionMessage = { ...message, createdAt: Date.now(), ...(source ? { source } : {}), ...(taskId ? { taskId } : {}) }
     if (rec) {
       rec.messages.push(msg)
       // First user line becomes the session title.
-      if (rec.entry.title === 'New session' && message.role === 'user' && message.content.trim()) {
+      if (!taskId && rec.entry.title === 'New session' && message.role === 'user' && message.content.trim()) {
         rec.entry.title = message.content.trim().slice(0, 60)
         this.store?.insertSession({
           id: sessionId,
@@ -415,7 +392,7 @@ export class SessionService implements ISessionService {
         })
       }
     }
-    const meta = buildMeta(message, source)
+    const meta = buildMeta(message, source, taskId)
     const id = this.persistMessage({
       sessionId,
       role: message.role,
@@ -451,7 +428,10 @@ export class SessionService implements ISessionService {
       if (sid === sessionId) this.activeByWorkspace.delete(workspace)
     }
     for (const [taskId, sid] of this.taskSession) {
-      if (sid === sessionId) this.taskSession.delete(taskId)
+      if (sid === sessionId) {
+        this.taskSession.delete(taskId)
+        this.islandTasks.delete(taskId)
+      }
     }
     this.store?.deleteSession(sessionId)
     // Drop the durable journal too — the session is gone, so its recovery log
@@ -900,17 +880,22 @@ export class SessionService implements ISessionService {
     const sid = this.taskSession.get(ev.taskId)
 
     switch (ev.type) {
-      case 'started':
-        if (sid) this.taskSession.set(ev.taskId, sid)
+      case 'started': {
+        const rec = sid ? this.records.get(sid) : undefined
+        if (!rec) break
+        rec.activeTask = ev.taskId
+        rec.activity = undefined
         this.setStatus(ev.workspace, sid, 'running')
         break
+      }
       case 'tool_call': {
         const rec = sid ? this.records.get(sid) : undefined
-        if (rec) rec.toolCount += 1
+        if (!rec || (rec.activeTask && rec.activeTask !== ev.taskId)) break
+        rec.toolCount += 1
         // The tool the workspace's session is now running IS its live activity
         // (genuine data — the tool name straight off the event). Push it over
         // the activity spine so a "what's it doing" view updates in real time.
-        this.activityByWorkspace.set(ev.workspace, ev.name)
+        rec.activity = ev.name
         this.emitActivity(ev.workspace)
         break
       }
@@ -946,6 +931,7 @@ export class SessionService implements ISessionService {
           // own workspace (not the session's), which is always correct here.
           this.store?.recordUsageEvent({
             sessionId: boundSid,
+            estimated: ev.estimated === true,
             workspace: ev.workspace,
             inputTokens: ev.inputTokens,
             outputTokens: ev.outputTokens,
@@ -967,10 +953,11 @@ export class SessionService implements ISessionService {
         // orchestrator via appendForTask as they happen, so nothing to append
         // here — just unbind the task and update status.
         this.taskSession.delete(ev.taskId)
-        // A finished turn is no longer running a tool — clear its live activity
-        // BEFORE the status emit so the pushed snapshot reflects idle, not a
-        // stale tool name.
-        this.activityByWorkspace.delete(ev.workspace)
+        this.islandTasks.delete(ev.taskId)
+        const rec = sid ? this.records.get(sid) : undefined
+        if (!rec || (rec.activeTask && rec.activeTask !== ev.taskId)) break
+        rec.activeTask = undefined
+        rec.activity = undefined
         // EVERY abnormal stop is an error, not just the one literally named
         // 'error'. Checking `reason === 'error'` alone reported
         // `context_exhausted`, `rate_limited`, `tool_failure`, `model_error` and
@@ -992,6 +979,7 @@ export class SessionService implements ISessionService {
   private setStatus(workspace: WorkspaceId, sid: string | undefined, status: SessionStatus): void {
     const rec = sid ? this.records.get(sid) : undefined
     if (rec) rec.status = status
+    if (sid !== this.activeByWorkspace.get(workspace)) return
     this.bus.emit('agent:event', {
       type: 'session_status',
       workspace,
@@ -1012,7 +1000,7 @@ export class SessionService implements ISessionService {
       sessionId,
       status: rec.status,
       title: rec.entry.title,
-      activity: this.activityByWorkspace.get(workspace),
+      activity: rec.activity,
       channel: workspace === 'telegram' || workspace === 'whatsapp' ? workspace : undefined,
       updatedAt: Date.now()
     }

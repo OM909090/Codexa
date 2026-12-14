@@ -28,9 +28,8 @@ function noteMalformed(data: string): void {
   const now = Date.now()
   if (now - lastMalformedLogAt < MALFORMED_LOG_INTERVAL_MS) return
   const suppressed = malformedSinceLastLog - 1
-  const preview = data.length > 120 ? `${data.slice(0, 120)}…` : data
   log.warn(
-    `skipping malformed SSE JSON fragment${suppressed > 0 ? ` (+${suppressed} more suppressed)` : ''}: ${preview}`
+    `skipping malformed SSE JSON fragment (${data.length} characters)${suppressed > 0 ? ` (+${suppressed} more suppressed)` : ''}`
   )
   lastMalformedLogAt = now
   malformedSinceLastLog = 0
@@ -142,7 +141,8 @@ async function* readChunks(
  * Stops on `data: [DONE]`. Non-JSON or non-data lines are skipped.
  */
 export async function* parseSSE(
-  body: ReadableStream<Uint8Array> | NodeJS.ReadableStream
+  body: ReadableStream<Uint8Array> | NodeJS.ReadableStream,
+  integrity?: { done: boolean; malformed: boolean }
 ): AsyncGenerator<unknown> {
   const decoder = new TextDecoder()
   let buffer = ''
@@ -170,7 +170,10 @@ export async function* parseSSE(
       lastDataAt = Date.now()
 
       const data = line.slice('data:'.length).trim()
-      if (data === '[DONE]') return
+      if (data === '[DONE]') {
+        if (integrity) integrity.done = true
+        return
+      }
       if (data === '') continue
 
       try {
@@ -179,6 +182,7 @@ export async function* parseSSE(
         // Keep consuming the stream, but surface the fact that a fragment was
         // dropped (rate-limited) — silent skips hide real provider/proxy bugs.
         void err
+        if (integrity) integrity.malformed = true
         noteMalformed(data)
       }
     }
@@ -198,11 +202,13 @@ export async function* parseSSE(
   const tail = buffer.replace(/\r$/, '').trim()
   if (tail.startsWith('data:')) {
     const data = tail.slice('data:'.length).trim()
+    if (data === '[DONE]' && integrity) integrity.done = true
     if (data !== '' && data !== '[DONE]') {
       try {
         yield JSON.parse(data)
       } catch (err) {
         void err
+        if (integrity) integrity.malformed = true
         noteMalformed(data)
       }
     }

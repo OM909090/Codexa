@@ -92,7 +92,7 @@ export interface NarrationResult {
   /** The line, or null when the narrator chose silence / produced nothing. */
   text: string | null
   error?: string
-  usage?: { inputTokens: number; outputTokens: number; costUsd?: number; model?: string; cachedTokens?: number }
+  usage?: { inputTokens: number; outputTokens: number; costUsd?: number; model?: string; cachedTokens?: number; estimated?: boolean }
 }
 
 /**
@@ -110,7 +110,7 @@ export async function narrate(
   let text = ''
   let streamed = 0
   let decided: 'speak' | 'silent' | null = null
-  const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0, cachedTokens: 0 }
+  const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0, cachedTokens: 0, estimated: false }
   let model: string | undefined
   let error: string | undefined
 
@@ -150,6 +150,7 @@ export async function narrate(
         flush()
       } else if (ev.type === 'usage' && ev.usage) {
         usage.inputTokens += ev.usage.inputTokens ?? 0
+        usage.estimated ||= ev.usage.estimated === true
         usage.outputTokens += ev.usage.outputTokens ?? 0
         usage.costUsd += ev.usage.costUsd ?? 0
         usage.cachedTokens += ev.usage.cachedTokens ?? 0
@@ -167,6 +168,7 @@ export async function narrate(
     ? {
         inputTokens: usage.inputTokens,
         outputTokens: usage.outputTokens,
+        ...(usage.estimated ? { estimated: true } : {}),
         ...(usage.costUsd ? { costUsd: usage.costUsd } : {}),
         ...(usage.cachedTokens ? { cachedTokens: usage.cachedTokens } : {}),
         ...(model ? { model } : {})

@@ -160,7 +160,9 @@ describe('the __workspace channel cannot be forged from model output', () => {
     const src = readFileSync(join(__dirname, '../main/agent/Orchestrator.ts'), 'utf8')
     expect(src).toMatch(/if \(!k\.startsWith\('__'\)\) (?:modelInput|out)\[k\] = v/)
     // …and the injected value comes from the run's own workspace variable.
-    expect(src).toContain('__workspace: workspace')
+    expect(src).toContain('attachLegacyContextFields(modelInput, toolCtx)')
+    const helpers = readFileSync(join(__dirname, '../main/agent/toolDispatchHelpers.ts'), 'utf8')
+    expect(helpers).toContain('__workspace: ctx.workspace')
   })
 
 })

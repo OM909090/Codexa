@@ -121,6 +121,7 @@ export class LiveConversation {
         workspace: d.workspace,
         inputTokens: result.usage.inputTokens,
         outputTokens: result.usage.outputTokens,
+        ...(result.usage.estimated ? { estimated: true } : {}),
         ...(result.usage.costUsd ? { costUsd: result.usage.costUsd } : {}),
         ...(result.usage.model ? { model: result.usage.model } : {}),
         ...(result.usage.cachedTokens ? { cachedTokens: result.usage.cachedTokens } : {}),

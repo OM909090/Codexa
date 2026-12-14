@@ -715,12 +715,14 @@ export function createTeamTools(teams: TeamService): Tool[] {
       workspaces: codeOnly,
       destructive: false,
       async run(input) {
-        return {
-          text: teams.collabSubmitVerdict(str(input.__taskId), {
-            passed: Boolean(input.passed),
-            summary: str(input.summary)
-          })
+        if (typeof input.passed !== 'boolean' || !str(input.summary).trim()) {
+          return { text: 'Provide a boolean passed value and a non-empty evidence summary.', isError: true }
         }
+        const text = teams.collabSubmitVerdict(str(input.__taskId), {
+          passed: input.passed,
+          summary: str(input.summary)
+        })
+        return { text, isError: text.startsWith('Refused:') }
       }
     }
   ]

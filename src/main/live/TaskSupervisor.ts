@@ -336,7 +336,15 @@ export class TaskSupervisor implements ILiveRunHooks {
         run.lastError = err instanceof Error ? err.message : String(err)
         log.warn('background task run threw', { ordinal: view.ordinal, err: run.lastError })
       })
-      .finally(() => this.onRunEnded(run, controller.signal.aborted ? 'cancelled' : 'error'))
+      .finally(() => {
+        const reason = controller.signal.aborted ? 'cancelled' : 'error'
+        // Cancellation during directory setup never enters Orchestrator.run,
+        // so it cannot emit the usual terminal event to release this binding.
+        if (!run.ended && this.deps.session.sessionForTask?.(runId) === sessionId) {
+          this.deps.bus.emit('agent:event', { type: 'done', taskId: runId, workspace: view.workspace, reason })
+        }
+        this.onRunEnded(run, reason)
+      })
   }
 
   private sandboxFor(

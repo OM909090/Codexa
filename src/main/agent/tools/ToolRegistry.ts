@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
+import { WORKSPACE_IDS, type ToolExecutionEvidence, type WorkspaceId } from '@shared/types'
 import { isOwnerPrivilegedInput } from '@shared/waMaster'
 import { createLogger, logEvent } from '@shared/logger'
 import { swallow } from '@shared/swallow'
@@ -35,6 +35,12 @@ export const TOOL_OUTPUT_CEILING_CHARS = 16_000
  */
 export class ToolRegistry implements IToolRegistry {
   private readonly tools = new Map<string, Tool>()
+  private generation = 0
+  private registrations = new Map<string, number>()
+
+  /** Invalidate derived catalogs on replacement as well as name changes. */
+  catalogRevision(): number { return this.generation }
+  registeredAt(name: string): number | undefined { return this.registrations.get(name) }
 
   constructor(private readonly timeoutMs: number = DEFAULT_TIMEOUT_MS) {}
 
@@ -46,6 +52,7 @@ export class ToolRegistry implements IToolRegistry {
       log.warn(`tool name collision: "${tool.name}" is being overwritten`)
     }
     this.tools.set(tool.name, tool)
+    this.registrations.set(tool.name, ++this.generation)
   }
 
   registerAll(tools: Tool[]): void {
@@ -54,13 +61,14 @@ export class ToolRegistry implements IToolRegistry {
 
   /** Remove a tool (used to unregister MCP tools when a server disconnects). */
   unregister(name: string): void {
-    this.tools.delete(name)
+    this.registrations.delete(name)
+    if (this.tools.delete(name)) this.generation++
   }
 
   /** Remove every tool whose name starts with `prefix` (e.g. `mcp__github__`). */
   unregisterByPrefix(prefix: string): void {
     for (const name of [...this.tools.keys()]) {
-      if (name.startsWith(prefix)) this.tools.delete(name)
+      if (name.startsWith(prefix)) this.unregister(name)
     }
   }
 
@@ -154,7 +162,10 @@ export class ToolRegistry implements IToolRegistry {
       return { text: `Unknown tool: ${name}`, isError: true }
     }
 
-    const ownerPrivileged = ctx?.ownerRelay === true || isOwnerPrivilegedInput(input)
+    const ownerPrivileged = isOwnerPrivilegedInput(ctx ? {
+      __workspace: ctx.workspace, __scope: ctx.scope,
+      __conversationId: ctx.conversationId, __ownerRelay: ctx.ownerRelay
+    } : input)
 
     const rawWorkspace = ctx?.workspace ?? input.__workspace
     const workspace = WORKSPACE_IDS.find((w) => w === rawWorkspace)
@@ -171,45 +182,55 @@ export class ToolRegistry implements IToolRegistry {
 
     const resolvedCtx = ctx ?? extractLegacyContext(input, workspace)
     const startedAt = Date.now()
-    logEvent('tool', 'start', { name })
+    const receipt = (result: ToolResult, outcome: ToolExecutionEvidence['outcome']): ToolResult => ({
+      ...result, execution: { startedAt, finishedAt: Date.now(), outcome, ...(result.code ? { code: result.code } : {}) }
+    })
+    const trace = { name, taskId: resolvedCtx?.taskId, toolId: resolvedCtx?.toolId, workspace }
+    logEvent('tool', 'start', trace)
     try {
       const intentSnapshot: Record<string, unknown> = Object.freeze({ ...input })
-      const result = tool.longRunning
-        ? await tool.run(intentSnapshot, signal, resolvedCtx)
-        : await this.withTimeout(tool, intentSnapshot, signal, resolvedCtx)
-      if (!result.isError && tool.readBack) {
-        let observation: { observed: boolean; detail?: string }
+      const perform = async (child: AbortSignal): Promise<ToolResult> => {
+        const result = await tool.run(intentSnapshot, child, resolvedCtx)
+        if (child.aborted) return { text: `Tool ${name} interrupted; outcome unknown. Verify before retrying.`, isError: true, code: 'INTERRUPTED' }
+        if (typeof result?.text !== 'string') return { text: `Tool ${name} returned an invalid result. Verify the effect before continuing.`, isError: true, code: 'INVALID_RESULT' }
+        if (result.isError || !tool.readBack) return result
         try {
-          observation = await tool.readBack(intentSnapshot, result)
-        } catch (err) {
-          logEvent('tool', 'readback_unavailable', { name }, 'warn')
-          swallow(err, 'tool.readback_failed', { name }, 'warn')
-          observation = { observed: true }
-        }
-        if (!observation.observed) {
+          const observation = await tool.readBack(intentSnapshot, result)
+          if (observation.observed === true) return result
           const text =
             `Tool ${name} reported success, but its effect was NOT observed` +
             `${observation.detail ? ` (${observation.detail})` : ''}. ` +
-            `Do not advance on this result — retry the call or verify manually.`
-          logEvent('tool', 'effect_unobserved', { name }, 'warn')
-          return { ...result, text, isError: true }
+            `Do not advance on this result — verify manually before retrying.`
+          logEvent('tool', 'effect_unobserved', trace, 'warn')
+          return { ...result, text, isError: true, code: 'NOT_OBSERVED' }
+        } catch (err) {
+          logEvent('tool', 'readback_unavailable', trace, 'warn')
+          swallow(err, 'tool.readback_failed', { name }, 'warn')
+          return {
+            ...result, isError: true, code: 'UNVERIFIED',
+            text: `Tool ${name} reported success but its effect is unverified. Do not retry automatically; check the system of record.`
+          }
         }
       }
+      const result = tool.longRunning ? await perform(signal) : await this.withTimeout(tool, signal, perform)
+      const outcome = result.isError
+        ? ['UNVERIFIED', 'TIMEOUT', 'INTERRUPTED', 'INVALID_RESULT'].includes(result.code ?? '') ? 'unknown' : 'failed'
+        : tool.readBack ? 'observed' : 'reported'
       logEvent(
         'tool',
         result.isError ? 'error' : 'end',
         {
-          name,
+          ...trace,
           ms: Date.now() - startedAt,
           ok: !result.isError,
-          ...(result.isError && result.text ? { error: result.text } : {})
+          outcome
         },
         result.isError ? 'warn' : 'debug'
       )
-      return applyOutputCeiling(name, tool, input, result)
+      return receipt(applyOutputCeiling(name, tool, input, result), outcome)
     } catch (err) {
-      logEvent('tool', 'error', { name, ms: Date.now() - startedAt, error: errorMessage(err) }, 'warn')
-      return { text: `Tool ${name} failed: ${errorMessage(err)}`, isError: true }
+      logEvent('tool', 'error', { ...trace, ms: Date.now() - startedAt }, 'warn')
+      return receipt({ text: `Tool ${name} failed: ${errorMessage(err)}`, isError: true }, 'unknown')
     }
   }
 
@@ -221,9 +242,8 @@ export class ToolRegistry implements IToolRegistry {
 
   private withTimeout(
     tool: Tool,
-    input: Record<string, unknown>,
     parentSignal: AbortSignal,
-    ctx?: ToolExecutionContext
+    perform: (signal: AbortSignal) => Promise<ToolResult>
   ): Promise<ToolResult> {
     const controller = new AbortController()
     const onAbort = (): void => controller.abort()
@@ -236,13 +256,14 @@ export class ToolRegistry implements IToolRegistry {
       timer = setTimeout(() => {
         controller.abort()
         resolve({
-          text: `Tool ${tool.name} timed out after ${timeoutMs}ms`,
+          text: `Tool ${tool.name} timed out after ${timeoutMs}ms. Outcome unknown; verify before retrying.`,
+          code: 'TIMEOUT',
           isError: true
         })
       }, timeoutMs)
     })
 
-    const execution = tool.run(input, controller.signal, ctx)
+    const execution = perform(controller.signal)
     execution.catch((err) =>
       swallow(err, 'tool.rejected_after_timeout', { name: tool.name, timeoutMs }, 'warn')
     )
@@ -386,5 +407,3 @@ function applyOutputCeiling(
     return { ...result, text: kept + footer }
   }
 }
-
-

@@ -243,8 +243,10 @@ export interface TeamServiceDeps {
   isParentActive?: (sessionId: string) => boolean
   /** Rebuild memory window for a child session on resume after restart. */
   rehydrateScope?: (key: string, sessionId: string) => void
-  /** Optional explicit user approval gate before running a member's verify_command (BUG-169). */
-  approveVerifyCommand?: (command: string, cwd: string) => Promise<boolean>
+  /** No gate means no authority to run a model-proposed acceptance command. */
+  approveVerifyCommand?: (command: string, cwd: string, context: {
+    workspace: WorkspaceId; taskId: string; toolId: string; signal: AbortSignal
+  }) => Promise<boolean>
 }
 
 interface MemberRec extends TeamMemberView {
@@ -283,6 +285,7 @@ interface TeamRec {
    *  a reload mid-verification follows the existing restart rules (the
    *  team is marked failed as interrupted). */
   verifying?: boolean
+  verificationController?: AbortController
   /** Monotonic epoch bumped whenever parent interrupts or re-opens refine; prevents stale async Merge Train from clobbering state. */
   collabEpoch?: number
   /** Two-stage Council synchronization barrier when multiple squads exist ('squads' -> 'chair'). */
@@ -370,6 +373,7 @@ export class TeamService implements ITeamRunHooks {
     for (const u of this.unsubs) u()
     for (const c of this.controllers.values()) c.abort()
     for (const rec of this.teams.values()) {
+      rec.verificationController?.abort()
       if (rec.wakeTimer) clearTimeout(rec.wakeTimer)
       this.flush(rec)
     }
@@ -2659,7 +2663,8 @@ export class TeamService implements ITeamRunHooks {
 
     t.collabPhase = 'complete'
     t.boardOwner = 'runtime'
-    for (const it of t.planItems ?? []) it.status = 'verified'
+    // A verifier's report is evidence of review, not a host-observed pass of
+    // every acceptance check. Keep per-item integration state intact.
     for (const m of t.members) {
       if (m.status === 'holding' || m.status === 'pending') {
         m.status = 'done'
@@ -2673,7 +2678,7 @@ export class TeamService implements ITeamRunHooks {
       from: 'system',
       kind: 'verdict',
       channel: 'system',
-      text: `Phase 10 Complete — Verifier verdict: ${verdict.passed ? 'VERIFIED' : 'COMPLETED WITH GAPS NOTED'}. ${verdict.summary}`
+      text: `Phase 10 Complete — Verifier reported ${verdict.passed ? 'a pass' : 'unresolved gaps'}. ${verdict.summary}`
     })
 
     // Deliver the single concise, evidence-backed summary to the thin Orchestrator (and wake parent now that the run is complete)
@@ -2758,15 +2763,16 @@ export class TeamService implements ITeamRunHooks {
       `• ${this.budgetLine(rec)}`,
       `• Lifecycle: Triage → Audit (${workers.length} dossiers) → Council → Worker Review (${t.reviewRound ?? 1} round(s)${t.planFrozenWithObjections ? ', frozen WITH UNRESOLVED OBJECTIONS' : ' to 100% ACK'}) → Freeze → Mobilize (Lead: ${lead?.name ?? 'n/a'}) → Execution (${mobilized.length} joined) → Merge Train (\`${t.integrationBranch}\`) → Independent Verifier.`,
       `• Files Modified (${allFiles.length}): ${allFiles.length > 0 ? allFiles.join(', ') : 'none'}`,
-      `• Lead Worker Summary: ${(lead?.report ?? 'All assigned work orders completed.').slice(0, 16_000)}`,
+      `• Lead Worker Summary: ${(lead?.report ?? 'No report recorded.').slice(0, 16_000)}`,
       ...(t.planFrozenWithObjections ? [`• Unresolved objections at freeze: ${t.planFrozenWithObjections.unresolved.join(' | ')}`] : []),
-      `• Independent Verifier Verdict: ${t.verifierVerdict?.passed === true ? 'VERIFIED' : 'GAPS NOTED'} — ${t.verifierVerdict?.summary ?? 'No explicit verdict recorded.'}`
+      `• Independent Verifier Verdict: ${t.verifierVerdict?.passed === true ? 'REPORTED PASS' : 'GAPS NOTED'} — ${t.verifierVerdict?.summary ?? 'No explicit verdict recorded.'}`,
+      'Worker and verifier reports are claims, not runtime proof. Check the integrated result before claiming success.'
     ].join('\n')
   }
 
   private checkFinished(rec: TeamRec): void {
     const t = rec.t
-    if (t.status !== 'running') return
+    if (t.status !== 'running' || rec.verifying) return
     if (!t.members.every((m) => isTerminalMemberStatus(m.status))) return
     // Default-mode verification (F3/F10): before the team is marked done,
     // verify every member that reported done — re-read its changed files,
@@ -2778,7 +2784,6 @@ export class TeamService implements ITeamRunHooks {
     if (
       t.mode !== 'collaborative' &&
       !t.defaultVerification &&
-      !rec.verifying &&
       t.members.some((m) => m.status === 'done')
     ) {
       rec.verifying = true
@@ -2834,20 +2839,26 @@ export class TeamService implements ITeamRunHooks {
    */
   private async runDefaultVerification(rec: TeamRec): Promise<void> {
     const t = rec.t
+    const controller = new AbortController()
+    rec.verificationController = controller
     const results: DefaultMemberVerification[] = []
     let branches: DefaultBranchCheck[] = []
     let errorNote: string | undefined
     try {
       for (const m of t.members) {
         if (m.status !== 'done') continue
-        results.push(await this.verifyDefaultMember(rec, m))
+        controller.signal.throwIfAborted()
+        results.push(await this.verifyDefaultMember(rec, m, controller.signal))
       }
+      controller.signal.throwIfAborted()
       if (t.isolation === 'worktree') branches = await this.checkDefaultBranches(rec)
     } catch (err) {
       errorNote = err instanceof Error ? err.message : String(err)
       log.warn(`team ${t.teamId}: default-mode verification errored`, errorNote)
     }
-    const outcome: DefaultTeamVerification['outcome'] = errorNote
+    rec.verificationController = undefined
+    if (!this.teams.has(t.teamId)) return
+    const outcome: DefaultTeamVerification['outcome'] = errorNote || controller.signal.aborted
       ? 'failed'
       : results.some((r) => r.outcome === 'failed')
         ? 'failed'
@@ -2896,8 +2907,7 @@ export class TeamService implements ITeamRunHooks {
    *    programmatic file-read seam in the runtime — the collab verifier is
    *    an agent that reads files with its own tools — so this reuses the
    *    service's own read path instead of inventing one.
-   * 2. Run its verify_command (owner-supplied at launch, so
-   *    owner-authorized like the member running it itself) via
+   * 2. Authorize its verify_command under the workspace policy before using
    *    `runShellCommand` with a 120 s timeout in the member's root, refused
    *    when it matches FORBIDDEN_GIT. No verify_command given ⇒ recorded
    *    as "no verify command given", never invented.
@@ -2909,7 +2919,7 @@ export class TeamService implements ITeamRunHooks {
    * `passed`. Acceptance prose is recorded for the lead — it is not
    * machine-checked.
    */
-  private async verifyDefaultMember(rec: TeamRec, m: MemberRec): Promise<DefaultMemberVerification> {
+  private async verifyDefaultMember(rec: TeamRec, m: MemberRec, signal: AbortSignal): Promise<DefaultMemberVerification> {
     const t = rec.t
     const root = this.memberRoot(t, m)
     const warnings: string[] = []
@@ -3010,22 +3020,24 @@ export class TeamService implements ITeamRunHooks {
       }
       unfinished.push('Verify command refused (git mutation) — acceptance checks were not run')
     } else {
-      const approved = this.deps.approveVerifyCommand
-        ? await this.deps.approveVerifyCommand(verifyCommand, root).catch((err) => {
+      const approved = this.deps.approveVerifyCommand && !signal.aborted
+        ? await this.deps.approveVerifyCommand(verifyCommand, root, {
+            workspace: t.workspace, taskId: t.parentRunId, toolId: `verify:${t.teamId}:${m.agentId}`, signal
+          }).catch((err) => {
             swallow(err, 'team.verify_approval_failed', { agentId: m.agentId })
             return false
           })
-        : true
-      if (!approved) {
+        : false
+      if (!approved || signal.aborted) {
         verifyResult = {
           ran: false,
           ok: false,
           output: '',
-          reason: 'verify command refused: owner approval was denied'
+          reason: 'verify command refused: approval denied, unavailable or cancelled'
         }
         unfinished.push('Verify command was not approved — acceptance checks were not run')
       } else {
-        const res = await runShellCommand(root, verifyCommand, DEFAULT_VERIFY_TIMEOUT_MS)
+        const res = await runShellCommand(root, verifyCommand, DEFAULT_VERIFY_TIMEOUT_MS, signal)
         const output = `${res.stdout}\n${res.stderr}`.trim().slice(-MAX_VERIFY_OUTPUT_CHARS)
         verifyResult = {
           ran: true,
@@ -3458,6 +3470,10 @@ export class TeamService implements ITeamRunHooks {
     const rec = this.teams.get(teamId)
     if (!rec) return { ok: false, message: 'No such team.' }
     let n = 0
+    if (!agentId && rec.verificationController) {
+      rec.verificationController.abort()
+      n++
+    }
     for (const m of rec.t.members) {
       if (agentId && m.agentId !== agentId && m.name.toLowerCase() !== agentId.toLowerCase()) continue
       // F8 — a watchdog-blocked member can be stopped too: it is not running,
@@ -4609,8 +4625,11 @@ export class TeamService implements ITeamRunHooks {
     if (rec.t.collabPhase !== 'verify') {
       return `Refused: collab_submit_verdict is only valid during Phase 9 Verify (current phase: "${rec.t.collabPhase ?? 'audit'}").`
     }
+    if (typeof input.passed !== 'boolean' || typeof input.summary !== 'string' || !input.summary.trim()) {
+      return 'Refused: verdict requires a boolean passed value and a non-empty evidence summary.'
+    }
     rec.t.verifierVerdict = {
-      passed: Boolean(input.passed),
+      passed: input.passed,
       summary: input.summary.trim().slice(0, 4000),
       checkedAt: this.now()
     }

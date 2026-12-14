@@ -22,6 +22,7 @@
  * budgeting is content-aware and identical everywhere (no scattered chars/4).
  */
 import type { ChatMessage } from '@shared/types'
+import type { ProviderStreamEvent } from '../contracts'
 import { createLogger } from '@shared/logger'
 
 /** Estimation seam. Implementations must be synchronous and cheap. */
@@ -134,6 +135,27 @@ export class TokenService implements ITokenService {
 
 /** Shared default instance. Consumers may inject their own for testing. */
 export const tokenService: ITokenService = new TokenService()
+
+/** Count only observable output when usage is absent. Group deltas so a
+ * provider that sends one character per frame isn't charged one token each. */
+export class StreamOutputEstimate {
+  private pending = ''
+  private counted = 0
+
+  add(event: ProviderStreamEvent): void {
+    if (event.type === 'text' || event.type === 'reasoning') this.pending += event.text ?? ''
+    if (event.type === 'tool_use') this.pending += event.toolName ?? ''
+    if (event.type === 'tool_use' || event.type === 'tool_input') this.pending += event.inputJson ?? ''
+    if (this.pending.length >= 4096) {
+      this.counted += tokenService.countText(this.pending)
+      this.pending = ''
+    }
+  }
+
+  total(): number {
+    return this.counted + tokenService.countText(this.pending)
+  }
+}
 
 // ── Per-turn / per-tool token estimators (merged from the former tokens.ts) ──
 // Both defer every count to the shared tokenService above, so budgeting is

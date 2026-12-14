@@ -3,9 +3,8 @@
  *
  * For non-privileged WhatsApp runs NOTHING except compaction may shrink
  * context. Pins, in one file:
- *   (a) per-step history windowing — a WhatsApp run keeps the FULL durable
- *       history at step 1+ (the Orchestrator call-site guard); the
- *       owner-privileged wa-master and other workspaces still window;
+ *   (a) all roles preserve the sequential prefix before wire fitting; only
+ *       ordinary WhatsApp gets the extra compaction-only wire guarantee;
  *   (b) fitToContext — with `preserveHistory` the wire fitter never drops
  *       oldest turns; without the flag it still drops to fit;
  *   (c) pruneOldImages — with `keepAllImages` a WhatsApp turn's images all
@@ -284,7 +283,7 @@ describe('Orchestrator per-step windowing on WhatsApp runs', () => {
     expect(calls[0]!.opts?.keepAllImages).toBe(true)
   })
 
-  it('wa-master (owner-privileged): still windows at step 1+, like any owner turn', async () => {
+  it('wa-master retains its prefix at step 1 but allows normal owner wire fitting', async () => {
     const calls: StreamCall[] = []
     const events: BusEvent[] = []
     const orch = newOrchestrator(makeRecordingProvider(calls), new LongHistoryMemory(longHistory()), makeBus(events))
@@ -297,13 +296,14 @@ describe('Orchestrator per-step windowing on WhatsApp runs', () => {
     })
     expect(calls.length).toBeGreaterThanOrEqual(2)
     const step1 = calls[1]!.messages
-    expect(step1.some((m) => m.content === 'earliest request: add tests')).toBe(false)
+    expect(step1.some((m) => m.content === 'earliest request: add tests')).toBe(true)
+    expect(step1.slice(0, calls[0]!.messages.length)).toEqual(calls[0]!.messages)
     // …and the wire was NOT told to preserve history for the owner turn.
     expect(calls[0]!.opts?.preserveHistory).toBeUndefined()
     expect(calls[0]!.opts?.keepAllImages).toBeUndefined()
   })
 
-  it('assistant workspace: still windows at step 1+ (no behaviour change)', async () => {
+  it('assistant retains its prefix at step 1 but allows normal owner wire fitting', async () => {
     const calls: StreamCall[] = []
     const events: BusEvent[] = []
     const orch = newOrchestrator(makeRecordingProvider(calls), new LongHistoryMemory(longHistory()), makeBus(events))
@@ -315,7 +315,8 @@ describe('Orchestrator per-step windowing on WhatsApp runs', () => {
     })
     expect(calls.length).toBeGreaterThanOrEqual(2)
     const step1 = calls[1]!.messages
-    expect(step1.some((m) => m.content === 'earliest request: add tests')).toBe(false)
+    expect(step1.some((m) => m.content === 'earliest request: add tests')).toBe(true)
+    expect(step1.slice(0, calls[0]!.messages.length)).toEqual(calls[0]!.messages)
     expect(calls[0]!.opts?.preserveHistory).toBeUndefined()
   })
 })

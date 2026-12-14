@@ -389,7 +389,8 @@ export class DatabaseService implements IDatabaseService {
     // idx_calls_status_created covering index, drop redundant idx_messages_session
     // (shadowed by idx_messages_session_created), and stop creating deprecated
     // ukg_memory_index on fresh installs.
-    const SCHEMA_VERSION = 45
+    // 46: nullable usage provenance. Historical rows have no reliable source tag.
+    const SCHEMA_VERSION = 46
     /**
      * Schema version the one-off post-migration VACUUM belongs to.
      *
@@ -1110,6 +1111,7 @@ export class DatabaseService implements IDatabaseService {
     this.addColumnIfMissing('usage_events', 'cached_tokens', 'INTEGER DEFAULT 0')
     this.addColumnIfMissing('usage_events', 'reasoning_tokens', 'INTEGER DEFAULT 0')
     this.addColumnIfMissing('usage_events', 'latency_ms', 'INTEGER DEFAULT 0')
+    this.addColumnIfMissing('usage_events', 'estimated', 'INTEGER')
 
     // 24 → 25: the FULL SKILL.md body gets its own column, deliberately kept OUT
     // of `install_json`.

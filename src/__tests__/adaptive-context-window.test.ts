@@ -299,7 +299,7 @@ describe('the estimated no-usage fallback must NOT feed the adaptive window (F4 
   )
 
   it('the estimated-usage fallback block emits usage but never calls observeAccepted', () => {
-    const start = providerSrc.indexOf('if (cleanEnd && !sawUsage)')
+    const start = providerSrc.indexOf('const estimateUsage =')
     expect(start, 'fallback-usage block not found — did the anchor move?').toBeGreaterThan(-1)
     const end = providerSrc.indexOf("logEvent('provider', 'parsed'", start)
     expect(end, 'end anchor not found').toBeGreaterThan(start)
@@ -311,9 +311,10 @@ describe('the estimated no-usage fallback must NOT feed the adaptive window (F4 
   })
 
   it('every real observeAccepted call site reads a provider-reported usage figure', () => {
-    // Both remaining call sites take `ev.usage.inputTokens` (a measured value);
-    // the estimate path has none. Guards against a new estimate-fed site.
+    // Primary and forced responses now share one measured observation path.
+    // provider-tool-escalation.test.ts also exercises both paths behaviorally.
     const callSites = providerSrc.split('observeAccepted(').length - 1
-    expect(callSites, 'expected exactly the two provider-reported acceptance sites').toBe(2)
+    expect(callSites, 'expected a single provider-reported acceptance site').toBe(1)
+    expect(providerSrc).toContain('const prompt = item.usage.inputTokens')
   })
 })

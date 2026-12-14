@@ -17,6 +17,7 @@
  */
 import { describe, expect, it, vi, afterEach } from 'vitest'
 import { ProviderGateway } from '../main/provider/gateway'
+import { adaptiveWindows } from '../main/provider/adaptiveWindow'
 import { ProviderService } from '../main/provider/ProviderService'
 import { defaultSettings } from '../shared/settings'
 import type { IConfigService, ProviderStreamEvent } from '../main/contracts'
@@ -120,6 +121,7 @@ describe('ProviderService tool-choice escalation (bare / emulated endpoints)', (
   it('retries with tool_choice:"required" and recovers the tool call when a bare endpoint answers in prose with no usage', async () => {
     // Attempt 1: long prose, NO usage, no tool. Attempt 2 (forced): a tool call.
     const { spy, chatBodies } = chatStub([textStream(LONG_PROSE), toolStream('read_file')])
+    const accepted = vi.spyOn(adaptiveWindows, 'observeAccepted')
     vi.stubGlobal('fetch', spy)
 
     const svc = new ProviderService(stubConfig(), new ProviderGateway(() => 0))
@@ -139,6 +141,51 @@ describe('ProviderService tool-choice escalation (bare / emulated endpoints)', (
     // replaces it, so the turn reads as "act", not "here are my tools, tell me
     // what to do".
     expect(events.some((e) => e.type === 'text')).toBe(false)
+    const usage = events.flatMap(e => e.usage ?? [])
+    expect(usage).toHaveLength(2)
+    expect(usage.every(u => u.estimated && u.outputTokens > 0)).toBe(true)
+    expect(usage[1]!.inputTokens).toBeGreaterThan(usage[0]!.inputTokens)
+    expect(accepted).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['error after tool_use', sse({ error: { message: 'generation interrupted' } })],
+    ['abnormal stop', sse({ choices: [{ delta: {}, finish_reason: 'length' }] }) + DONE],
+    ['unframed EOF', ''],
+    ['malformed frame', 'data: {invalid\n\n' + DONE],
+    ['substitution on final frame', sse({ model: 'vendor/replacement', choices: [] }) + DONE]
+  ])('keeps the original answer without exposing a forced call on %s', async (_, end) => {
+    const partial = toolStream('read_file').split('\n\n')[0] + '\n\n'
+    const { spy, chatBodies } = chatStub([textStream(LONG_PROSE), partial + end])
+    vi.stubGlobal('fetch', spy)
+    const svc = new ProviderService(stubConfig(), new ProviderGateway(() => 0))
+    const events = await collect(svc.stream(FRESH_USER, TOOLS, new AbortController().signal))
+    expect(chatBodies).toHaveLength(2)
+    expect(events.some(e => e.type === 'tool_use' || e.type === 'tool_input')).toBe(false)
+    expect(events.find(e => e.type === 'text')?.text).toBe(LONG_PROSE)
+    expect(events.at(-1)?.type).toBe('stop')
+  })
+
+  it('rejects substitution reported only on the terminal frame of the primary stream', async () => {
+    const { spy } = chatStub([toolStream('read_file').replace(DONE, sse({ model: 'vendor/replacement', choices: [] }) + DONE)])
+    vi.stubGlobal('fetch', spy)
+    const svc = new ProviderService(stubConfig(), new ProviderGateway(() => 0))
+    const events = await collect(svc.stream(FRESH_USER, TOOLS, new AbortController().signal))
+    expect(events.at(-1)).toMatchObject({ type: 'error', kind: 'model_mismatch' })
+    expect(events.some(e => e.type === 'tool_use')).toBe(false)
+  })
+
+  it('does not train the context window or force execution on inconsistent usage', async () => {
+    const accepted = vi.spyOn(adaptiveWindows, 'observeAccepted')
+    const usage = { prompt_tokens: 20, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 200 } }
+    const { spy, chatBodies } = chatStub([textStream(LONG_PROSE).replace(DONE, sse({ usage }) + DONE)])
+    vi.stubGlobal('fetch', spy)
+    const svc = new ProviderService(stubConfig(), new ProviderGateway(() => 0))
+    const events = await collect(svc.stream(FRESH_USER, TOOLS, new AbortController().signal))
+    expect(chatBodies).toHaveLength(1)
+    expect(accepted).not.toHaveBeenCalled()
+    expect(events.find(e => e.type === 'usage')?.usage?.estimated).toBe(true)
+    expect(events.some(e => e.type === 'notice' && e.message?.includes('Invalid provider usage'))).toBe(true)
   })
 
   it('preserves narration when the bare endpoint calls a tool on the first attempt (no escalation; buffered output flushed in order)', async () => {
@@ -171,6 +218,7 @@ describe('ProviderService tool-choice escalation (bare / emulated endpoints)', (
   })
 
   it('does NOT escalate a healthy provider that reports usage (no second request, no forced tool)', async () => {
+    const accepted = vi.spyOn(adaptiveWindows, 'observeAccepted')
     // Attempt 1: prose + a usage chunk = a real provider giving a final answer.
     const { spy, chatBodies } = chatStub([textStream(LONG_PROSE, { usage: true }), toolStream('read_file')])
     vi.stubGlobal('fetch', spy)
@@ -180,6 +228,7 @@ describe('ProviderService tool-choice escalation (bare / emulated endpoints)', (
 
     expect(chatBodies).toHaveLength(1) // never retried
     expect(events.some((e) => e.type === 'tool_use')).toBe(false)
+    expect(accepted).toHaveBeenCalledExactlyOnceWith(expect.any(String), 20)
     expect(events.at(-1)).toEqual({ type: 'stop' })
   })
 

@@ -386,6 +386,8 @@ export async function* parseAnthropicStream(
    *  this a truncated Anthropic turn was a SILENT mid-work stop (the OpenAI path
    *  has always surfaced its `finish_reason`). */
   let stopReason: string | null = null
+  let sawTool = false
+  const integrity = { done: false, malformed: false }
   /**
    * The model the SERVER says produced this response (`message.model`).
    *
@@ -411,7 +413,7 @@ export async function* parseAnthropicStream(
     ...(servedModel ? { servedModel } : {})
   })
   try {
-    for await (const parsed of parseSSE(body)) {
+    for await (const parsed of parseSSE(body, integrity)) {
       const ev = parsed as AnthropicStreamEvent
       switch (ev.type) {
         case 'message_start':
@@ -432,6 +434,7 @@ export async function* parseAnthropicStream(
         case 'content_block_start': {
           const startKey = blockKey(ev.index)
           if (ev.content_block?.type === 'tool_use') {
+            sawTool = true
             const toolId = ev.content_block.id ?? `tool_${ev.index ?? 0}`
             openBlocks.set(startKey, { toolId, inputComplete: false })
             lastBlockIndex = startKey
@@ -447,6 +450,10 @@ export async function* parseAnthropicStream(
             // worked. Emit a non-empty inline input as the block's arguments and
             // mark the block complete so its (redundant) deltas are ignored.
             const inline = ev.content_block.input
+            if (inline !== undefined && (!inline || typeof inline !== 'object' || Array.isArray(inline))) {
+              yield { type: 'error', kind: 'permanent', message: 'Invalid inline provider tool arguments.' }
+              return
+            }
             if (inline && typeof inline === 'object' && !Array.isArray(inline) && Object.keys(inline).length > 0) {
               const entry = openBlocks.get(startKey)
               if (entry) entry.inputComplete = true
@@ -522,8 +529,12 @@ export async function* parseAnthropicStream(
           // the OpenAI finish_reason notice; `end_turn`/`tool_use`/`stop_sequence`
           // are normal and stay silent.
           const note = noticeForAnthropicStop(stopReason)
-          if (note) yield { type: 'notice', message: note }
           if (inputTokens || outputTokens || cachedTokens || cacheWriteTokens) yield usageEvent()
+          if (sawTool && (note || integrity.malformed)) {
+            yield { type: 'error', kind: 'permanent', message: 'Incomplete or malformed provider tool stream. No call was dispatched.' }
+            return
+          }
+          if (note) yield { type: 'notice', message: note }
           yield { type: 'stop', ...(servedModel ? { servedModel } : {}) }
           return
         }
@@ -532,6 +543,10 @@ export async function* parseAnthropicStream(
       }
     }
     if (inputTokens || outputTokens || cachedTokens || cacheWriteTokens) yield usageEvent()
+    if (sawTool && (integrity.malformed || noticeForAnthropicStop(stopReason) || (!stopReason && !integrity.done))) {
+      yield { type: 'error', kind: 'permanent', message: 'Provider tool stream ended without a valid terminal frame.' }
+      return
+    }
     // The served model rides on the terminal event too, so it survives a
     // response that reports no usage at all.
     yield { type: 'stop', ...(servedModel ? { servedModel } : {}) }

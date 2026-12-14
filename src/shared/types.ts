@@ -330,9 +330,22 @@ export interface ChatMediaItem {
   caption?: string
 }
 
+/** A turn must fit the same number of calls in dispatch, memory and replay. */
+export const MAX_TOOL_CALLS_PER_TURN = 50
+export const MAX_TOOL_INPUT_BYTES = 524_288
+
+export interface ToolExecutionEvidence {
+  startedAt: number
+  finishedAt: number
+  outcome: 'reported' | 'observed' | 'failed' | 'unknown' | 'cached'
+  code?: string
+}
+
 /** The result of a tool call, paired back by `toolUseId` (Anthropic `tool_result`). */
 export interface ToolResultPayload {
   toolUseId: string
+  /** Local receipt, never a model-authored assertion. Older rows have none. */
+  execution?: ToolExecutionEvidence
   content: string
   isError?: boolean
   /**

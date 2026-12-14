@@ -2,14 +2,8 @@ import { createLogger, logEvent } from '@shared/logger'
 import type { ToolApprovalRequest } from '@shared/ipc'
 import { autonomyFor, type WorkspaceId } from '@shared/types'
 import { isOwnerPrivilegedInput } from '@shared/waMaster'
-import type { IApprovalService, IEventBus } from '../contracts'
-
-export interface ApprovalContext {
-  ownerPrivileged?: boolean
-  conversationId?: string
-  scope?: string
-  ownerRelay?: boolean
-}
+import type { ApprovalContext, IApprovalService, IEventBus } from '../contracts'
+export type { ApprovalContext }
 
 const log = createLogger('chat:approval')
 
@@ -89,9 +83,9 @@ export class ApprovalService implements IApprovalService {
       req.ownerPrivileged === true ||
       isOwnerPrivilegedInput({
         __workspace: req.workspace,
-        __conversationId: context?.conversationId ?? req.conversationId ?? req.toolInput?.__conversationId,
-        __scope: context?.scope ?? req.scope ?? req.toolInput?.__scope,
-        __ownerRelay: context?.ownerRelay ?? req.ownerRelay ?? req.toolInput?.__ownerRelay
+        __conversationId: context?.conversationId ?? req.conversationId,
+        __scope: context?.scope ?? req.scope,
+        __ownerRelay: context?.ownerRelay ?? req.ownerRelay
       })
 
     if (autonomy === 'deny' || (req.workspace === 'whatsapp' && !ownerPrivileged)) {

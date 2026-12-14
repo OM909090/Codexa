@@ -25,6 +25,7 @@ export interface ToolExecutionContext {
 
 export interface BuildToolContextParams {
   memoryKey: string
+  sessionId?: string
   workspace: WorkspaceId
   taskId: string
   toolId: string
@@ -40,7 +41,7 @@ export function buildToolExecutionContext(params: BuildToolContextParams): ToolE
   const conversationId = params.memoryKey.includes('#')
     ? params.memoryKey.slice(params.memoryKey.indexOf('#') + 1)
     : ''
-  const sessionId = sessionIdForScopeKey(params.memoryKey) ?? conversationId
+  const sessionId = params.sessionId ?? sessionIdForScopeKey(params.memoryKey) ?? conversationId
   return Object.freeze({
     scope: params.memoryKey,
     workspace: params.workspace,

@@ -82,14 +82,15 @@ export function buildVerifyCommandInvocation(
 export function runShellCommand(
   cwd: string,
   command: string,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<{ ok: boolean; exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }> {
   const inv = buildVerifyCommandInvocation(cwd, command)
   return new Promise((resolve) => {
     execFile(
       inv.executable,
       inv.args,
-      { cwd, env: inv.env, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
+      { cwd, env: inv.env, signal, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {
         const e = err as (NodeJS.ErrnoException & { killed?: boolean }) | null
         const timedOut = Boolean(e && (e.code === 'ETIMEDOUT' || e.killed))

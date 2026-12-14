@@ -60,6 +60,7 @@ function open(): { db: DatabaseSync; svc: DatabaseService } {
   addColumnIfMissing(db, 'usage_events', 'reasoning_tokens', 'INTEGER DEFAULT 0')
   addColumnIfMissing(db, 'usage_events', 'latency_ms', 'INTEGER DEFAULT 0')
   addColumnIfMissing(db, 'usage_events', 'purpose', 'TEXT')
+  addColumnIfMissing(db, 'usage_events', 'estimated', 'INTEGER')
   return { db, svc: { raw: db } as unknown as DatabaseService }
 }
 
@@ -157,6 +158,15 @@ describe('MessageRepository returns the durable row id', () => {
 })
 
 describe('UsageRepository.lastTurn skips the compaction summarizer', () => {
+  it('keeps legacy, measured and estimated usage distinct in the durable ledger', () => {
+    const { db, svc } = open()
+    const repo = new UsageRepository(svc)
+    for (const estimated of [undefined, false, true]) {
+      repo.insertEvent({ sessionId: 's', workspace: 'code', estimated, inputTokens: 12, outputTokens: 3 })
+    }
+    expect(db.prepare('SELECT estimated FROM usage_events ORDER BY id').all().map(r => r.estimated)).toEqual([null, 0, 1])
+  })
+
   it('seeds the gauge from the last TURN, not the summarizer call that followed it', () => {
     const { svc } = open()
     const repo = new UsageRepository(svc)

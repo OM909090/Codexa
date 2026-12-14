@@ -273,6 +273,8 @@ describe('Collaborative Mode (Code Workspace Only)', () => {
     expect(res.team.isolation).toBe('shared') // Graceful fallback when git worktree failed
     expect(res.team.leadAgentId).toBe('worker-api')
     expect(res.team.verifierVerdict?.passed).toBe(true)
+    expect(res.team.planItems?.length).toBeGreaterThan(0)
+    expect(res.team.planItems?.some(item => item.status === 'verified')).toBe(false)
     expect(svc.doc(res.team.teamId, 'plan')).toContain('PLAN-1')
     expect(svc.doc(res.team.teamId, 'contracts')).toContain('RouteSpec')
     expect(svc.doc(res.team.teamId, 'dossiers')).toContain('Audited key module exports')
@@ -670,4 +672,3 @@ describe('Collaborative Mode (Code Workspace Only)', () => {
     expect(ipcShared).toContain("teamPromoteIntegration: 'team:promote-integration'")
   })
 })
-

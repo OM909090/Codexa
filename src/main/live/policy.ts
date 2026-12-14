@@ -1,4 +1,5 @@
 import type { LiveGrant } from './events'
+import { LAUNCH_COLLAB_TOOL, SPAWN_SUBAGENTS_TOOL, TEAM_LEAD_TOOL_NAMES, TEAM_TOOL_NAMES } from '@shared/team'
 
 /**
  * LIVE RUNTIME — who may call what.
@@ -62,6 +63,10 @@ const WORKER_NEVER: ReadonlySet<string> = new Set([
   'ask_questions',
   // no recursion: a worker does not spawn workers or relay to other workspaces
   'message_agent',
+  SPAWN_SUBAGENTS_TOOL,
+  LAUNCH_COLLAB_TOOL,
+  ...TEAM_LEAD_TOOL_NAMES,
+  ...TEAM_TOOL_NAMES,
   // no scheduling future runs from a background task
   'schedule_wake',
   // installing software is an owner decision

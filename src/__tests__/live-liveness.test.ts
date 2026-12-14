@@ -15,7 +15,7 @@ import { TaskSupervisor } from '../main/live/TaskSupervisor'
 import { createLiveMainTools, createLiveWorkerTools } from '../main/live/LiveTools'
 import { buildCapabilityManifest, mainAssistantPrompt } from '../main/live/prompts'
 import { formatDuration } from '../main/live/events'
-import type { IOrchestrator, IProviderService, ProviderCallOptions, ProviderStreamEvent } from '../main/contracts'
+import type { IEventBus, IOrchestrator, IProviderService, ProviderCallOptions, ProviderStreamEvent } from '../main/contracts'
 
 /**
  * "RUNNING" IS NOT "PROGRESSING"
@@ -44,7 +44,7 @@ const KEY_PREFIX = 'assistant#'
 
 function setup() {
   const base = mkdtempSync(path.join(tmpRoot, 's-'))
-  const bus = new EventBus()
+  const bus: IEventBus = new EventBus()
   const session = new SessionService(null, bus)
   const memory = new MemoryService(null)
   const store = new TaskStore(null)
@@ -83,7 +83,7 @@ function setup() {
   const delegate = () => {
     const r = supervisor.delegate({ conversationKey: key, workspace: 'assistant', parentRunId: 'main-1', goal: 'Check whether the Kaggle notebook is running.', title: 'kaggle check', grants: [] })
     if (!r.ok) throw new Error(r.error)
-    return { view: r.view, runId: runs[runs.length - 1]!.taskId }
+    return r.view
   }
   let runId = ''
   const emit = (e: Record<string, unknown>): void => {
@@ -92,14 +92,19 @@ function setup() {
   return {
     bus,
     store,
+    session,
+    runs,
+    delegate,
     supervisor,
     key,
     lines,
     advance: (ms: number) => void (t += ms),
-    start: () => {
-      const d = delegate()
-      runId = d.runId
-      return d
+    start: async () => {
+      const view = delegate()
+      // The supervisor creates the worker directories before entering the run.
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      runId = runs[0]!.taskId
+      return { view, runId }
     },
     emit,
     types: (taskId: string) => store.events(taskId).map((e) => e.type)
@@ -107,9 +112,22 @@ function setup() {
 }
 
 describe('a running task says what it is doing', () => {
-  it('tracks tool, model wait and provider retries, and reports one stall per quiet spell', () => {
+  it('seals the child binding exactly once on cancellation before worker startup', async () => {
     const h = setup()
-    const { view } = h.start()
+    const terminals: string[] = []
+    h.bus.on('agent:event', ev => { if (ev.type === 'done') terminals.push(ev.taskId) })
+    const view = h.delegate()
+    expect(h.supervisor.cancel(h.key, '1').ok).toBe(true)
+    await vi.waitFor(() => expect(h.store.view(view.taskId)?.status).toBe('cancelled'))
+    expect(h.runs).toHaveLength(0)
+    expect(terminals).toHaveLength(1)
+    expect(h.session.sessionForTask(terminals[0]!)).toBeUndefined()
+    h.supervisor.shutdown()
+  })
+
+  it('tracks tool, model wait and provider retries, and reports one stall per quiet spell', async () => {
+    const h = setup()
+    const { view } = await h.start()
     h.emit({ type: 'tool_call', toolId: 't1', name: 'browser_engine_start', input: {} })
     expect(h.supervisor.liveness(view.taskId)).toBe('using browser_engine_start (0s) · 1 tool call in 0s')
     h.advance(1_000)
@@ -155,9 +173,9 @@ describe('a running task says what it is doing', () => {
     expect(log).toMatch(/info \[live:supervisor\] task #1 is moving again after 2m 30s without progress/)
   })
 
-  it('names a tool that never returns', () => {
+  it('names a tool that never returns', async () => {
     const h = setup()
-    const { view } = h.start()
+    const { view } = await h.start()
     h.emit({ type: 'tool_call', toolId: 'n1', name: 'mcp__browseros__navigate', input: { url: 'https://www.kaggle.com/code' } })
     h.advance(120_000)
     h.supervisor.checkStalls()
@@ -169,7 +187,7 @@ describe('a running task says what it is doing', () => {
 
   it('waiting for the owner or for a shared engine is not a stall', async () => {
     const h = setup()
-    const { view, runId } = h.start()
+    const { view, runId } = await h.start()
     const asked = h.supervisor.ask(runId, 'Which notebook — the Chatterbox one?', {}, new AbortController().signal)
     expect(h.store.view(view.taskId)!.status).toBe('waiting_input')
     h.advance(10 * 60_000)
@@ -197,9 +215,9 @@ describe('a running task says what it is doing', () => {
     expect(h.lines.join('\n')).not.toMatch(/Chatterbox one\?/)
   })
 
-  it('check_tasks shows the pulse and the recent steps', () => {
+  it('check_tasks shows the pulse and the recent steps', async () => {
     const h = setup()
-    const { view } = h.start()
+    const { view } = await h.start()
     h.emit({ type: 'tool_call', toolId: 'a', name: 'browser_engine_start', input: {} })
     h.emit({ type: 'tool_result', toolId: 'a', result: 'ok' })
     h.emit({ type: 'tool_call', toolId: 'b', name: 'mcp__browseros__tabs', input: {} })
@@ -212,9 +230,9 @@ describe('a running task says what it is doing', () => {
     expect(view.taskId).toBeTruthy()
   })
 
-  it('logs how a task ended and why', () => {
+  it('logs how a task ended and why', async () => {
     const h = setup()
-    const { view } = h.start()
+    const { view } = await h.start()
     h.emit({ type: 'tool_call', toolId: 'a', name: 'browser_engine_start', input: {} })
     h.emit({ type: 'tool_result', toolId: 'a', result: 'ok' })
     h.advance(6 * 60_000)

@@ -55,6 +55,8 @@ export interface UsageDelta {
 /** A single ledger entry: a usage delta stamped with its workspace + time. */
 export interface UsageEvent extends UsageDelta {
   workspace: WorkspaceId
+  /** Absent on legacy events; false for provider counts, true for local estimates. */
+  estimated?: boolean
   createdAt?: number
   /** Resolved model id that produced the response (per-model metrics). */
   model?: string
@@ -141,9 +143,9 @@ export class UsageRepository {
     )
     this.insertEventStmt = db.raw.prepare(
       `INSERT INTO usage_events
-         (session_id, workspace, input_tokens, output_tokens, cost_usd, model, cached_tokens, reasoning_tokens, latency_ms, purpose, created_at)
+         (session_id, workspace, input_tokens, output_tokens, cost_usd, model, cached_tokens, reasoning_tokens, latency_ms, purpose, estimated, created_at)
        VALUES
-         (@sessionId, @workspace, @inputTokens, @outputTokens, @costUsd, @model, @cachedTokens, @reasoningTokens, @latencyMs, @purpose, @createdAt)`
+         (@sessionId, @workspace, @inputTokens, @outputTokens, @costUsd, @model, @cachedTokens, @reasoningTokens, @latencyMs, @purpose, @estimated, @createdAt)`
     )
     // Per-workspace totals for a single local `YYYY-MM` bucket. created_at is
     // stored in epoch-millis, so divide by 1000 for the unixepoch modifier.
@@ -240,6 +242,7 @@ export class UsageRepository {
       reasoningTokens: safeTokens(ev.reasoningTokens),
       latencyMs: safeTokens(ev.latencyMs),
       purpose: ev.purpose ?? null,
+      estimated: ev.estimated === undefined ? null : Number(ev.estimated),
       createdAt: ev.createdAt ?? Date.now()
     })
   }

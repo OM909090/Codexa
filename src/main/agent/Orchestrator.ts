@@ -1,5 +1,5 @@
 import { isMasterConversation } from '@shared/waMaster'
-import { COMPACTION_NOTICE_PREFIX, isHardIsolatedWorkspace, sessionIdForScopeKey, type AgentEvent, type ChatMediaItem, type ChatMessage, type CompactionReport, type ContextState, type ToolResultPayload, type WorkspaceId } from '@shared/types'
+import { MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_INPUT_BYTES, COMPACTION_NOTICE_PREFIX, isHardIsolatedWorkspace, sessionIdForScopeKey, type AgentEvent, type ChatMediaItem, type ChatMessage, type CompactionReport, type ContextState, type ToolResultPayload, type WorkspaceId } from '@shared/types'
 import { MAX_CHAT_MEDIA_PER_MESSAGE } from '@shared/attachmentLimits'
 import { TEAM_NOTE_SOURCE } from '@shared/team'
 import type { EpisodeOutcome, ToolApprovalRequest } from '@shared/ipc'
@@ -62,6 +62,7 @@ import {
   evaluateToolDispatchPolicy
 } from './toolDispatchHelpers'
 import { TOOL_OUTPUT_CEILING_CHARS } from './tools/ToolRegistry'
+import { BATCH_READS, CODE_BATCH, batchDefinition, codeModeVisible, runCodeBatch } from './codeMode'
 import {
   dedupKeyFor,
   dedupMarker,
@@ -83,12 +84,11 @@ import {
   mcpSelectorOf,
   mcpSingleToolOf,
   mcpToolLocalName,
-  isWorkspaceCoreTool,
   normalizeGroups,
   toolGroupOf,
   type LazyGroupId
 } from './tools/toolGroups'
-import { MCP_DOMAIN_PARTITION_THRESHOLD, toolSurfaceHash } from './mcp/McpService'
+import { MCP_DOMAIN_PARTITION_THRESHOLD } from './mcp/McpService'
 import { mcpToolEntriesFromDefs, renderMcpToolIndex } from './mcp/mcpToolIndex'
 
 /** Shared empty group set = CORE-tools-only baseline for a conversation
@@ -240,9 +240,6 @@ const DEFAULT_MAX_TOKENS = 2_000_000
  * stops. 0 in settings = unlimited.
  */
 const DEFAULT_SESSION_TOKEN_BUDGET = 20_000_000
-
-/** Maximum size of a single tool input JSON (bytes) before rejection. */
-const MAX_TOOL_INPUT_BYTES = 524_288 // 512 KiB
 
 /** Tool-input keys that name a filesystem path, harvested into the episode's
  *  `filesTouched` trail. Covers the built-in file/search/shell tools' schemas. */
@@ -433,10 +430,18 @@ function orchestratorSleep(ms: number, signal: AbortSignal): Promise<boolean> {
   })
 }
 
+interface TurnCatalog {
+  revision?: number
+  offered: ReadonlySet<string>
+  batchOffered: boolean
+  codeMode: boolean
+}
+
 interface PendingToolCall {
   id: string
   name: string
   inputJson: string
+  bytes: number
 }
 
 /**
@@ -1056,11 +1061,8 @@ export class Orchestrator implements IOrchestrator {
    * per-tool allow/deny are already enforced — the index can never name a
    * tool the workspace cannot call.
    *
-   * CACHE KEY: `${workspace}:${toolSurfaceHash(names)}`, recomputed from the
-   * live registry on every call. A connect/disconnect (which emits
-   * `mcp:tools-changed` and re-registers tools) changes the name set, so the
-   * key changes and the stale rendering is never reused — no separate
-   * invalidation subscription needed. Bounded to 8 entries (oldest evicted)
+   * A registry revision includes same-name schema/description replacements.
+   * Registries without a revision are never cached. Bounded to 8 entries
    * so a fleet that churns cannot grow the map without bound. Best-effort:
    * a failure renders '' (prior behaviour — no index block) rather than
    * breaking the turn.
@@ -1069,11 +1071,14 @@ export class Orchestrator implements IOrchestrator {
 
   private mcpToolIndexFor(workspace: WorkspaceId): string {
     try {
+      const revision = this.tools.catalogRevision?.()
+      const offeredCounts = this.getMcpOfferedCounts?.() ?? {}
+      const key = `${workspace}:${revision}:${JSON.stringify(offeredCounts)}`
+      const cached = this.mcpIndexCache.get(key)
+      if (cached !== undefined) return cached
       const defs = this.tools.listFor(workspace, undefined, undefined, false) as Array<{ function?: { name?: string; description?: string } }>
       const entries = mcpToolEntriesFromDefs(defs)
       if (entries.length === 0) return ''
-      const hash = toolSurfaceHash(entries.map((e) => ({ name: e.name, destructive: false })))
-      const offeredCounts = this.getMcpOfferedCounts?.() ?? {}
       // Per-server schema-token estimate (the creative extra): what each
       // server's FULL schemas would cost if blanket-loaded, from the defs
       // already in hand — the index header prints it so the saving Code Mode
@@ -1094,15 +1099,8 @@ export class Orchestrator implements IOrchestrator {
         const tokens = estimateToolTokens(serverDefs)
         if (tokens > 0) schemaTokens[server] = tokens
       }
-      // The offered counts are part of the key: a reconnect that changes the
-      // offered total without changing the registered names must still
-      // re-render the header (same name-hash staleness rule as descriptions
-      // already had — the key only grows by the small counts map).
-      const key = `${workspace}:${hash}:${JSON.stringify(offeredCounts)}`
-      const cached = this.mcpIndexCache.get(key)
-      if (cached !== undefined) return cached
       const rendered = renderMcpToolIndex(entries, workspace, { offeredCounts, schemaTokens })
-      this.mcpIndexCache.set(key, rendered)
+      if (revision !== undefined) this.mcpIndexCache.set(key, rendered)
       while (this.mcpIndexCache.size > 8) {
         const oldest = this.mcpIndexCache.keys().next().value
         if (oldest === undefined) break
@@ -1900,6 +1898,7 @@ export class Orchestrator implements IOrchestrator {
             // failure and repeated.
             if (done) {
               return {
+                ...done,
                 toolUseId: c.id,
                 content:
                   `Tool ${c.name} already produced this result, then the run stopped before it ` +
@@ -1909,7 +1908,7 @@ export class Orchestrator implements IOrchestrator {
             }
             return {
               toolUseId: c.id,
-              content: `Tool ${c.name} did not complete: ${owed.note}`,
+              content: `Tool ${c.name} did not complete: ${owed.note}. Outcome unknown; verify any effect before repeating.`,
               isError: true
             }
           })
@@ -2040,32 +2039,8 @@ export class Orchestrator implements IOrchestrator {
           }
         }
 
-        // PER-STEP HISTORY WINDOWING (audit O-01). Step 0 sends the full
-        // context exactly as today. From step 1 on, the request carries a
-        // VERIFIED TAIL — the current prompt plus the most recent turns,
-        // verbatim — instead of the whole transcript, with the windowed-out
-        // turns named in a CONTEXT NOTICE on the first history turn (see
-        // windowHistoryForStep). Only THIS step's request is trimmed: the live
-        // `messages` array and durable memory keep the full history, so the
-        // next turn — and any rebuild after a compaction or resume — still
-        // sees it all. The system prompt (digest, Code Mode index) and the
-        // tool catalog are never windowed. `streamTurn` measures what it is
-        // handed, so the ledger calibration and the fresh-input budget charge
-        // follow the windowed request, not the full history.
-        //
-        // WHATSAPP COMPACTION-ONLY CONTEXT: a NON-PRIVILEGED WhatsApp run
-        // never windows. Nothing except compaction may shrink its context, so
-        // step 1+ keeps the full durable history. This is the safer variant of
-        // the guard, not a pure bypass: a run that grows past the threshold is
-        // shrunk by COMPACTION, not by dropping — the turn-start seam fires at
-        // 85% of usable, the mid-run check below re-compacts between steps,
-        // and a request that still does not fit is rejected by the provider as
-        // a context overflow, which auto-resumes through compaction (plus the
-        // wire fitter's `preserveHistory` refusal — see `streamTurn`). An
-        // unbounded context cannot silently overflow the provider window: the
-        // overflow is a loud, recoverable stop, never a quiet trim. The
-        // owner-privileged wa-master is an owner turn and keeps normal
-        // windowing behaviour.
+        // Non-privileged WhatsApp also sets preserveHistory at the wire
+        // boundary. Other roles allow the provider's final fit-to-window pass.
         // MONOTONIC SEQUENTIAL HISTORY FOR PROMPT CACHING & CONTEXT CONTINUITY:
         // Never slice/drop history mid-turn on step >= 1. Dropping history down
         // to a 32k tail on step 1 caused input tokens to plunge (e.g. 50% → 20%),
@@ -2104,6 +2079,7 @@ export class Orchestrator implements IOrchestrator {
             estimatedSent: turn.sentTokens,
             ...(turn.model ? { model: turn.model } : {}),
             estimated: turn.usageEstimated,
+            upstreamTruncated: turn.upstreamTruncated,
             hasImages: turn.sentImages
           })
           // Sync calibrated context_state to renderer immediately after observing
@@ -2388,7 +2364,7 @@ export class Orchestrator implements IOrchestrator {
           }
           let result: ToolResult
           try {
-            result = await this.handleToolCall(taskId, workspace, call, signal, memKey, live, toolAllowed, opts.ownerRelay, voiceTurn, steps)
+            result = await this.handleToolCall(taskId, workspace, call, signal, memKey, live, toolAllowed, opts.ownerRelay, voiceTurn, steps, opts.sessionId, turn.catalog)
           } catch (err) {
             result = { text: `Tool ${call.name} threw: ${errorMessage(err)}`, isError: true }
           }
@@ -2432,7 +2408,12 @@ export class Orchestrator implements IOrchestrator {
           // Redact secret-shaped substrings, then cap the size that enters the
           // LIVE context so one huge read can't bloat every subsequent turn.
           const safeText = capLiveResult(redactSecretsInText(result.text))
-          toolResults[idx] = { toolUseId: call.id, content: safeText, isError: result.isError, images: result.images, ...(result.media?.length ? { media: result.media } : {}), ...(result.diffs?.length ? { diffs: result.diffs.map((d) => ({ path: d.path, added: d.added, removed: d.removed, ...(d.before !== undefined ? { before: d.before } : {}), ...(d.after !== undefined ? { after: d.after } : {}), ...(d.line !== undefined ? { line: d.line } : {}) })) } : {}) }
+          toolResults[idx] = {
+            toolUseId: call.id, content: safeText, isError: result.isError, images: result.images,
+            ...(result.execution ? { execution: result.execution } : {}),
+            ...(result.media?.length ? { media: result.media } : {}),
+            ...(result.diffs?.length ? { diffs: result.diffs.map(d => ({ ...d })) } : {})
+          }
           if (result.images?.length) {
             // Retain the newest frame for this scope so a later rebuild (auto-resume
             // after context exhaustion, or a follow-up task on the same scope) can
@@ -2825,6 +2806,7 @@ export class Orchestrator implements IOrchestrator {
     text: string
     reasoning: string
     toolCalls: PendingToolCall[]
+    catalog?: TurnCatalog
     errored: boolean
     errorMessage?: string
     errorKind?: ProviderErrorKind
@@ -2854,6 +2836,12 @@ export class Orchestrator implements IOrchestrator {
     // apply; either way any explicitly-activated group survives (applyToolTier).
     const tier = minimalTools ? MINIMAL_TOOL_NAMES : coreToolsOnly ? CORE_TOOL_NAMES : null
     const toolDefs = this.offeredToolDefs(workspace, activeGroups, { noVision, tier, allow: toolAllowed, ownerPrivileged, codeMode })
+    const catalog: TurnCatalog = {
+      revision: this.tools.catalogRevision?.(),
+      offered: new Set(toolDefs.map(toolName)),
+      batchOffered: toolDefs.includes(batchDefinition),
+      codeMode
+    }
     if (tier) {
       log.debug(minimalTools ? 'small model window — minimal tools (+ any active group)' : 'trivial/compact turn — core tools (+ any active group)', {
         taskId,
@@ -2871,7 +2859,7 @@ export class Orchestrator implements IOrchestrator {
      * the condition once, so a provider adapter that omits ids under parallel tool
      * use is diagnosable instead of producing intermittently wrong tool calls.
      */
-    let ambiguousToolInput = false
+    let invalidToolStream: string | undefined
     // Live-artifact cursors keyed by tool-call id: when the model calls the
     // `render_document` tool, its streamed input is mirrored to a dedicated dock
     // pane AS IT IS TYPED (Canvas-style). Contained entirely to that one tool —
@@ -2988,24 +2976,31 @@ export class Orchestrator implements IOrchestrator {
         case 'tool_use': {
           flushThought()
           flushText()
-          const id = event.toolId ?? `tool_${pending.length}`
-          // DEDUPE by id. A repeated `content_block_start` for the same tool id
-          // (seen from translating proxies) used to push a SECOND pending entry
-          // sharing one id — and because attribution looks the id up with `find`,
-          // every delta landed on the FIRST entry while the second stayed empty.
-          // The result was one call with doubled JSON (`{...}{...}` → parse error)
-          // and one with no arguments at all ("Provide `path`…"), i.e. exactly the
-          // two symptoms of the malformed-tool-call loop — plus two tool_use blocks
-          // sharing a tool_use_id, which the API forbids. Restart the accumulator
-          // instead: the newest start wins and the arguments stay on one call.
-          const existing = pending.find((p) => p.id === id)
+          if (invalidToolStream) break
+          const id = event.toolId?.trim() ? event.toolId : `tool_${pending.length}`
+          const existing = pending.find(p => p.id === id)
           const initialJson = event.inputJson ?? ''
+          const bytes = Buffer.byteLength(initialJson)
+          if (!existing && pending.length >= MAX_TOOL_CALLS_PER_TURN) {
+            invalidToolStream = `More than ${MAX_TOOL_CALLS_PER_TURN} tool calls in a single turn.`
+            break
+          }
+          if (bytes > MAX_TOOL_INPUT_BYTES || id.length > 512 || (event.toolName?.length ?? 0) > 512) {
+            invalidToolStream = 'Tool call exceeds the input size limit.'
+            break
+          }
           if (existing) {
+            // Translating proxies can restart the same block, but not change its identity.
+            if (event.toolName && existing.name && existing.name !== event.toolName) {
+              invalidToolStream = 'Conflicting tool names for a single call ID.'
+              break
+            }
             existing.name = event.toolName ?? existing.name
             existing.inputJson = initialJson
+            existing.bytes = bytes
             logEvent('orchestrator', 'tool_use_restarted', { taskId, workspace, toolId: id }, 'warn')
           } else {
-            pending.push({ id, name: event.toolName ?? '', inputJson: initialJson })
+            pending.push({ id, name: event.toolName ?? '', inputJson: initialJson, bytes })
           }
           if ((event.toolName ?? '') === ARTIFACT_TOOL) {
             const st = newArtifactStreamState()
@@ -3030,37 +3025,21 @@ export class Orchestrator implements IOrchestrator {
           break
         }
         case 'tool_input': {
-          // Route by id when the provider names the call. The fallback to "the
-          // newest pending call" is kept ONLY while there is exactly one candidate.
-          //
-          // With two or more calls open, that fallback is a guess between them, and
-          // a wrong guess writes one call's arguments onto another — silently, and
-          // with security consequences: the approval prompt shows the arguments the
-          // user is asked about, so a cross-wire can execute a path/command the user
-          // never saw. The previous code acknowledged this in a comment and kept
-          // guessing anyway.
-          //
-          // When it is genuinely ambiguous we now attribute nothing and record the
-          // drop; the turn then fails loudly below (`ambiguousToolInput`) with an
-          // explicit "retry one tool at a time" message instead of executing a call
-          // with another call's arguments. (An earlier version of this comment
-          // claimed `repairToolPairs` synthesizes an error result for a call with
-          // unusable arguments — it does not; it only drops unpaired blocks.)
-          let current = event.toolId ? pending.find((p) => p.id === event.toolId) : undefined
+          if (invalidToolStream) break
+          // Only a genuinely unlabelled fragment can use the single-call fallback.
+          const current = event.toolId ? pending.find(p => p.id === event.toolId)
+            : pending.length === 1 ? pending[0] : undefined
           if (!current) {
-            if (pending.length === 1) {
-              current = pending[0]
-            } else if (pending.length > 1) {
-              ambiguousToolInput = true
-              logEvent(
-                'orchestrator',
-                'tool_input_unattributable',
-                { taskId, workspace, pending: pending.length, hasId: Boolean(event.toolId) },
-                'warn'
-              )
-            }
+            invalidToolStream = 'The model streamed tool arguments that could not be matched to a specific tool call.'
+            logEvent('orchestrator', 'tool_input_unattributable', { taskId, workspace, pending: pending.length }, 'warn')
+            break
           }
-          if (current && event.inputJson) {
+          if (event.inputJson) {
+            current.bytes += Buffer.byteLength(event.inputJson)
+            if (current.bytes > MAX_TOOL_INPUT_BYTES) {
+              invalidToolStream = 'Streamed tool arguments exceed the input size limit.'
+              break
+            }
             current.inputJson += event.inputJson
             // Mirror render_document's streamed input to its live dock pane.
             const st = artifactStates.get(current.id)
@@ -3197,18 +3176,9 @@ export class Orchestrator implements IOrchestrator {
       if (shouldClose) this.emit({ type: 'artifact_close', taskId, workspace, artifactId })
     }
 
-    // An unattributable `tool_input` delta means at least one of this turn's
-    // parallel calls is missing arguments it was sent. Surface it as a stream
-    // ERROR rather than executing the calls: half of them would run with
-    // incomplete input, and — because the approval prompt renders the arguments
-    // the user is asked to approve — a cross-wired call can execute a path or
-    // command the user never saw. The model gets a clear reason and retries.
-    if (ambiguousToolInput) {
-      const detail =
-        'The model streamed tool arguments that could not be matched to a specific tool call ' +
-        `(${pending.length} calls were open and the provider did not label the arguments). ` +
-        'No tool was run. Retry with ONE tool call at a time.'
-      log.warn(`tool arguments were unattributable across ${pending.length} parallel calls — refusing to execute`)
+    if (invalidToolStream) {
+      const detail = `${invalidToolStream} No tool was run. Retry with ONE tool call at a time.`
+      log.warn('refusing invalid tool stream', { taskId, detail })
       // Emitted HERE: `runReactLoop` relies on streamTurn having already emitted
       // the error for every `errored` turn, so without this the user saw the turn
       // simply stop. Typed `permanent` because an auto-resume replays the same
@@ -3275,6 +3245,7 @@ export class Orchestrator implements IOrchestrator {
       text,
       reasoning,
       toolCalls: pending,
+      catalog,
       errored,
       errorMessage: streamErrorMessage,
       errorKind: streamErrorKind,
@@ -3409,24 +3380,7 @@ export class Orchestrator implements IOrchestrator {
     // than silently present. Non-MCP tools are unaffected, and when Code Mode
     // is off this block runs not at all.
     if (opts.codeMode) {
-      defs = defs.filter((d) => {
-        const name = toolName(d)
-        if (!name.startsWith('mcp__')) return true
-        if (isWorkspaceCoreTool(name, workspace)) return true
-        const sel = mcpSelectorOf(name)
-        if (sel && ENGINE_MCP_SERVERS.has(sel.server)) return true
-        // Unreachable from run(): activeGroupsFor never returns undefined, so
-        // a Code Mode run always has an explicit set here. Kept so a direct
-        // or test caller enumerating the full catalog keeps prior behaviour
-        // instead of silently dropping every MCP tool.
-        if (activeGroups === undefined) return true
-        const local = mcpToolLocalName(name)
-        for (const g of activeGroups) {
-          if (sel && (g === `mcp:${sel.server}` || g === `mcp:${sel.server}:${sel.domain}`)) return true
-          if (sel && local !== undefined && g.toLowerCase() === `mcp:${sel.server}:${sel.domain}:${local}`.toLowerCase()) return true
-        }
-        return false
-      })
+      defs = defs.filter(d => codeModeVisible(toolName(d), workspace, activeGroups))
     }
     if (defs.some((d) => toolName(d) === LOAD_TOOLS_NAME)) {
       // The menu is built from the FULL catalog enumeration — this listFor
@@ -3448,7 +3402,17 @@ export class Orchestrator implements IOrchestrator {
         ? defs.map((d) => (toolName(d) === LOAD_TOOLS_NAME ? loader : d))
         : defs.filter((d) => toolName(d) !== LOAD_TOOLS_NAME)
     }
-    return applyToolTier(defs, opts.tier)
+    const offered = applyToolTier(defs, opts.tier)
+    if (opts.codeMode && !opts.tier && allow(CODE_BATCH) && !this.tools.has(CODE_BATCH) &&
+        BATCH_READS.every(name => offered.some(d => toolName(d) === name) && this.batchReadAllowed(name))) {
+      offered.push(batchDefinition)
+    }
+    return offered
+  }
+
+  private batchReadAllowed(name: string): boolean {
+    return isParallelSafeAware(this.tools) && this.tools.isParallelSafe(name) &&
+      isDestructiveAware(this.tools) && !this.tools.isDestructive(name)
   }
 
   /**
@@ -3807,12 +3771,14 @@ export class Orchestrator implements IOrchestrator {
      *  read a file, and so a dedup hit can name the step that ran the call.
      *  Absent for direct callers — both caches treat it as "unknown step" and
      *  fail safe (the read cache does not record without it). */
-    step?: number
+    step?: number,
+    sessionId?: string,
+    catalog?: TurnCatalog
   ): Promise<ToolResult> {
     // Lazy tool-group loader: intercepted HERE rather than dispatched to the
     // registry, because activation is per-conversation state the Orchestrator
     // owns (keyed by memKey). It widens the very next step's tool catalog.
-    if (call.name === LOAD_TOOLS_NAME && toolAllowed(LOAD_TOOLS_NAME)) {
+    if (call.name === LOAD_TOOLS_NAME && toolAllowed(LOAD_TOOLS_NAME) && !call.input[PARSE_ERROR_KEY]) {
       return this.handleLoadTools(taskId, workspace, call, memoryKey, ownerRelay)
     }
     // Repair a mangled tool name BEFORE anything keys off it. A model commonly
@@ -3841,6 +3807,7 @@ export class Orchestrator implements IOrchestrator {
     const corr = currentCorrelation()
     const toolCtx = buildToolExecutionContext({
       memoryKey,
+      sessionId,
       workspace,
       taskId,
       toolId: call.id,
@@ -3862,6 +3829,7 @@ export class Orchestrator implements IOrchestrator {
       input: modelInput
     })
 
+    const batch = call.name === CODE_BATCH && Boolean(catalog?.batchOffered) && !live && (workspace === 'code' || workspace === 'assistant')
     const policyDenial = evaluateToolDispatchPolicy({
       taskId,
       toolName: call.name,
@@ -3869,7 +3837,7 @@ export class Orchestrator implements IOrchestrator {
       rawInput: call.input,
       parseErrorKey: PARSE_ERROR_KEY,
       toolAllowed,
-      registry: this.tools,
+      registry: call.name === CODE_BATCH ? { has: () => batch } : this.tools,
       teamHooks: this.teamHooks,
       live,
       unknownToolHelp
@@ -3916,14 +3884,8 @@ export class Orchestrator implements IOrchestrator {
         toolInput: publicInput(input),
         ...(reason ? { reason } : {})
       }
-      const approvalWithCtx = this.approval as unknown as {
-        request: (r: ToolApprovalRequest, s: AbortSignal, ctx?: { __workspace?: WorkspaceId; __conversationId?: string; __scope?: string; __ownerRelay?: boolean }) => Promise<boolean>
-      }
-      const approved = await approvalWithCtx.request(req, signal, {
-        __workspace: workspace,
-        __conversationId: conversationId,
-        __scope: memoryKey,
-        ...(ownerRelay ? { __ownerRelay: true } : {})
+      const approved = await this.approval.request(req, signal, {
+        conversationId, scope: memoryKey, ownerRelay
       })
       if (!approved) {
         const text = `Tool ${call.name} was cancelled by the user. Do not retry it; continue without this tool or ask what they'd like instead.`
@@ -4002,6 +3964,15 @@ export class Orchestrator implements IOrchestrator {
       })
       return { text, isError: true }
     }
+    // A server can reconnect while the model streams, approval is pending,
+    // or the task waits for a lease. An old grant cannot name a new handler.
+    const replaced = catalog?.revision !== undefined && (this.tools.registeredAt?.(call.name) ?? 0) > catalog.revision
+    const undisclosed = catalog?.codeMode && call.name.startsWith('mcp__') && !catalog.offered.has(call.name)
+    if (replaced || undisclosed || !toolAllowed(call.name)) {
+      const text = `Tool ${call.name} is no longer authorized by this turn's catalog. Nothing ran. Check available tools before continuing.`
+      this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
+      return { text, isError: true, code: 'CATALOG_CHANGED' }
+    }
     // ── PER-RUN RESULT DEDUP (audit R2) ───────────────────────────────────
     // An identical pure read already ran in this run: answer from the cache
     // instead of re-executing. Placed AFTER the approval / veto / gate /
@@ -4025,10 +3996,20 @@ export class Orchestrator implements IOrchestrator {
     const dedupKey = dedupEligible ? dedupKeyFor(call.name, modelInput) : undefined
     const dedupHit = dedupKey !== undefined ? this.toolResultCache.get(taskId, dedupKey) : undefined
     let rawResult: ToolResult
-    if (dedupHit) {
+    if (batch) {
+      rawResult = await runCodeBatch(call.id, modelInput, signal, (id, { tool, ...args }, child) => {
+        if (!this.batchReadAllowed(tool)) {
+          return Promise.resolve({ text: `Read capability ${tool} is no longer available.`, isError: true })
+        }
+        // Re-enter the full gate with a fresh operation id and no batch grant.
+        return this.handleToolCall(taskId, workspace, { id, name: tool, input: args }, child,
+          memoryKey, live, toolAllowed, ownerRelay, voiceTurn, step, sessionId, catalog)
+      })
+    } else if (dedupHit) {
       logEvent('tool', 'dedup_hit', { name: call.name, fromStep: dedupHit.step }, 'debug')
       rawResult = {
         ...dedupHit.result,
+        execution: { startedAt: Date.now(), finishedAt: Date.now(), outcome: 'cached' },
         text: `${dedupMarker(dedupHit.step)}\n${dedupHit.result.text}`
       }
     } else {
@@ -4040,8 +4021,8 @@ export class Orchestrator implements IOrchestrator {
       // would return — drop the run's dedup entries so the next identical
       // call re-executes against current state. An MCP success counts too: a
       // server may have mutated state its `destructive` flag does not
-      // describe. A failed call changed nothing, so it invalidates nothing.
-      if (!rawResult.isError && (destructive || call.name.startsWith('mcp__'))) {
+      // describe. Even an error may follow a partial write or a lost response.
+      if (destructive || call.name.startsWith('mcp__')) {
         this.toolResultCache.clearTask(taskId)
       }
     }
@@ -4394,7 +4375,7 @@ export class Orchestrator implements IOrchestrator {
   private emitSummaryUsage(
     taskId: string,
     workspace: WorkspaceId,
-    usage: { inputTokens: number; outputTokens: number; reasoningTokens?: number; cachedTokens?: number; costUsd?: number },
+    usage: { inputTokens: number; outputTokens: number; reasoningTokens?: number; cachedTokens?: number; costUsd?: number; estimated?: boolean },
     model?: string,
     sessionId?: string
   ): void {
@@ -4409,6 +4390,7 @@ export class Orchestrator implements IOrchestrator {
       ...(model ? { model } : {}),
       ...(typeof usage.cachedTokens === 'number' ? { cachedTokens: usage.cachedTokens } : {}),
       ...(typeof usage.reasoningTokens === 'number' ? { reasoningTokens: usage.reasoningTokens } : {}),
+      ...(usage.estimated ? { estimated: true } : {}),
       purpose: 'compaction',
       ...(sessionId ? { sessionId } : {})
     })
@@ -4602,7 +4584,7 @@ function parseInput(json: string): Record<string, unknown> {
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>
     }
-    return { value: parsed }
+    return { [PARSE_ERROR_KEY]: true }
   } catch (err) {
     // Non-empty but malformed JSON: DON'T silently return {} — that runs the
     // tool with empty args (e.g. a delete/write with defaults). Flag it so the
@@ -4860,6 +4842,7 @@ export function compactToolResults(m: ChatMessage): ChatMessage {
     content: m.content ?? '',
     toolResults: m.toolResults.map((r) => ({
       toolUseId: r.toolUseId,
+      ...(r.execution ? { execution: r.execution } : {}),
       content: r.content ? (summarizeLargeToolResult(r.content) ?? r.content) : r.content,
       isError: r.isError,
       // The IMAGES are dropped here (base64, megabytes, stale the moment they
@@ -4996,5 +4979,3 @@ function applyToolTier<T>(defs: T[], smallSet: ReadonlySet<string> | null): T[] 
     return smallSet.has(name) || toolGroupOf(name) !== null
   })
 }
-
-

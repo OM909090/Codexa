@@ -59,6 +59,8 @@ export interface CalibrationSample {
   model?: string
   /** True when the provider reported NO usage and main estimated it locally. */
   estimated?: boolean
+  /** A partial prompt is not a measurement of the full request's tokenizer. */
+  upstreamTruncated?: boolean
   /** The request carried images: their real cost varies by provider and detail,
    *  so the flat local charge makes the ratio meaningless for that call. */
   hasImages?: boolean
@@ -143,7 +145,7 @@ export class ContextLedger {
     const e = this.entry(scope)
     const real = Number.isFinite(sample.realInput) ? Math.floor(sample.realInput) : 0
     if (real > 0) e.lastInputTokens = real
-    if (sample.estimated) return false
+    if (sample.estimated || sample.upstreamTruncated) return false
     // Skip image-carrying requests ONLY when prompt is small (< 10,000 tokens)
     // where image tile variance can noticeably distort calibration. When >= 10,000 tokens,
     // text overwhelmingly dominates (>95%), so image tile variance is negligible.

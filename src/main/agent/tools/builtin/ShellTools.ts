@@ -737,6 +737,10 @@ export function createShellTools(
               cwd,
               ...(sandbox ? { strict: true, writable: sandbox.writeRoots } : {})
             })
+        if (sandbox && !sandboxed) {
+          resolve({ text: 'The required background command sandbox is unavailable. Nothing ran.', isError: true })
+          return
+        }
         const spawnCommand = sandboxed?.command ?? shell
         const spawnArgs = sandboxed?.args ?? args
 

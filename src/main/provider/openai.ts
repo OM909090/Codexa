@@ -5,7 +5,7 @@
  * lets the agent — which always reasons in Anthropic tool style — talk to any
  * OpenAI-compatible provider (Minimax, OpenAI, Groq, DeepSeek, …).
  */
-import type { ChatMessage } from '@shared/types'
+import { MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_INPUT_BYTES, type ChatMessage } from '@shared/types'
 import type { ProviderSettings } from '@shared/settings'
 import type { ProviderStreamEvent } from '../contracts'
 import { tokenService, estimateToolTokens, estimateMessageTokens } from './TokenService'
@@ -299,12 +299,16 @@ export async function* parseOpenAIStream(
   // make) silently failed. Keying by index WHEN PRESENT and otherwise by `id`
   // keeps both worlds correct, and an `id → key` alias lets a later id-only
   // continuation of an index-started call still find its accumulator.
-  const tools = new Map<string, ToolAcc>()
+  const tools = new Map<string, ToolAcc & { bytes: number }>()
+  const integrity = { done: false, malformed: false }
   const idAlias = new Map<string, string>()
   let lastKey: string | undefined
   const keyFor = (tc: { index?: number; id?: string }): string => {
     if (typeof tc.index === 'number') {
       const k = `i${tc.index}`
+      if (tc.id && idAlias.has(tc.id) && idAlias.get(tc.id) !== k) {
+        throw new Error('Provider reassigned a tool ID to a different call.')
+      }
       if (tc.id) idAlias.set(tc.id, k)
       lastKey = k
       return k
@@ -316,8 +320,7 @@ export async function* parseOpenAIStream(
       lastKey = k
       return k
     }
-    // A pure argument continuation with neither index nor id belongs to the most
-    // recently touched call.
+    if (tools.size > 1) throw new Error('Cannot attribute a parallel tool argument fragment.')
     return lastKey ?? (lastKey = 'i0')
   }
   // Buffer the latest usage and emit ONE usage event at stop: some providers
@@ -359,7 +362,7 @@ export async function* parseOpenAIStream(
   }
 
   try {
-    for await (const parsed of parseSSE(body)) {
+    for await (const parsed of parseSSE(body, integrity)) {
       const chunk = parsed as ChatCompletionChunk
       // MID-STREAM FAILURE, checked BEFORE anything else in the frame.
       //
@@ -403,8 +406,13 @@ export async function* parseOpenAIStream(
             const key = keyFor(tc)
             let acc = tools.get(key)
             if (!acc) {
-              acc = { emitted: false, argBuf: '' }
+              if (tools.size >= MAX_TOOL_CALLS_PER_TURN) throw new Error('Too many provider tool calls.')
+              acc = { emitted: false, argBuf: '', bytes: 0 }
               tools.set(key, acc)
+            }
+            if ((tc.id && acc.id && tc.id !== acc.id) ||
+                (tc.function?.name && acc.name && tc.function.name !== acc.name)) {
+              throw new Error('Provider changed tool identity within a call.')
             }
             if (tc.id) acc.id = tc.id
             if (tc.function?.name) acc.name = tc.function.name
@@ -412,6 +420,9 @@ export async function* parseOpenAIStream(
             yield* flush(key, acc)
             const args = tc.function?.arguments
             if (args) {
+              if (typeof args !== 'string') throw new Error('Invalid provider tool argument fragment.')
+              acc.bytes += Buffer.byteLength(args)
+              if (acc.bytes > MAX_TOOL_INPUT_BYTES) throw new Error('Provider tool arguments exceed the size limit.')
               // THE interleaving case: the call's identity (index or id) tells us
               // which parallel call this fragment belongs to, so alternating
               // fragments never land on whichever tool started most recently.
@@ -470,7 +481,12 @@ export async function* parseOpenAIStream(
     //   • `content_filter` — suppressed by the provider's filter
     // Both previously ended in an unqualified `stop`, indistinguishable from a
     // complete answer, so a truncated reply looked finished.
-    if (finishReason && finishReason !== 'stop' && finishReason !== 'tool_calls') {
+    const abnormal = finishReason && finishReason !== 'stop' && finishReason !== 'tool_calls'
+    if (tools.size && (integrity.malformed || abnormal || (!finishReason && !integrity.done))) {
+      yield { type: 'error', kind: 'permanent', message: 'Incomplete or malformed provider tool stream. No call was dispatched.' }
+      return
+    }
+    if (finishReason && abnormal) {
       yield { type: 'notice', message: noticeForFinishReason(finishReason), ...(servedModel ? { servedModel } : {}) }
     }
     // The served model rides on the terminal event too, so it is available even

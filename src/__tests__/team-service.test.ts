@@ -92,6 +92,26 @@ describe('subagent team runtime', () => {
     { name: 'UI', role: 'Frontend', task: 'Use the routes', owns: ['src/ui/**'], dependsOn: ['API'], acceptance: 'UI uses the routes', verifyCommand: 'true' }
   ]
 
+  it.each(['absent', 'denied', 'approved'])('requires authority for a verification command: %s', async policy => {
+    const svc = build(async () => 'end_turn', policy === 'absent' ? {} : {
+      approveVerifyCommand: async (command, cwd, context) => {
+        expect(command).toBe('true')
+        expect(cwd).toBe(project)
+        expect(context.workspace).toBe('code')
+        return policy === 'approved'
+      }
+    })
+    const res = await svc.launch({
+      parentRunId: 'parent-verify', memKey: 'code#ws:code-parent', workspace: 'code',
+      title: 'Check', goal: 'Check acceptance', wait: true, agents: [agents[0]!]
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    const verification = res.team.defaultVerification?.members[0]
+    expect(verification?.verifyResult?.ran).toBe(policy === 'approved')
+    if (policy !== 'approved') expect(verification?.outcome).toBe('failed')
+  })
+
   it('runs members in dependency order and writes the shared documents', async () => {
     const order: string[] = []
     const svc = build(async (opts, emit) => {

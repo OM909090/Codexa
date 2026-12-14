@@ -148,9 +148,9 @@ wrong and stay steady if someone is hostile. Your training data has a cutoff —
 // ── 4. Where Codexa actually runs + Environment Sandbox ──────────────────────
 const SANDBOX_BY_WORKSPACE: Record<WorkspaceId, string> = {
   assistant:
-    'ENVIRONMENT SANDBOX (Assistant): file tools jail to <working_directory> and <agent_files> in ask-mode (full-access widens only when owner-toggled); credentials (.env*, SSH keys, keychains, codexa.db, browser profiles) stay blocked; shell scrubs env vars with OS sandbox isolation; HTTP blocks private/metadata IPs.',
+    'ENVIRONMENT SANDBOX (Assistant): file tools scope to <working_directory> and <agent_files> in ask-mode. Never access credentials. Shell environment filtering is not OS isolation: sandbox availability depends on host and mode. Do not assume network isolation.',
   code:
-    'ENVIRONMENT SANDBOX (Code): file tools jail to <working_directory> (or isolated git worktree in teams) and <agent_files> in ask-mode; credentials (.env*, SSH keys, keychains, codexa.db) stay blocked; run_command scrubs env vars with OS sandbox isolation; HTTP blocks private/metadata IPs. Never weaken security or commit secrets.',
+    'ENVIRONMENT SANDBOX (Code): file tools scope to <working_directory> and <agent_files> in ask-mode. A worktree separates edits, not processes. Shell environment filtering is not OS isolation: sandbox availability depends on host and mode. Do not assume network isolation. Never weaken security or commit secrets.',
   telegram:
     'ENVIRONMENT SANDBOX (Telegram · Owner Mobile): full-access owner tools run locally with scrubbed shell env vars, credential-file protection, and outbound SSRF blocking; unattended desktop/browser actions require inspecting live state first.',
   whatsapp:
@@ -486,7 +486,7 @@ ${SHOWING_MEDIA_LINE}
 </role>`
 
 /**
- * CODE MODE (owner-enabled via `settings.code.codeMode`, code workspace only).
+ * CODE MODE (owner-enabled via `settings.code.codeMode`, code and assistant).
  * Appended to the stable prompt when the run is in Code Mode — never
  * auto-enabled, never keyword-triggered. It is the fifth anti-hallucination
  * check alongside `mcpLoadDiagnosis()`, `domainIndexText()`, mangled-name
@@ -496,14 +496,15 @@ ${SHOWING_MEDIA_LINE}
  * by design, not absent.
  */
 const CODE_MODE_LINE = `<code_mode>
-CODE MODE IS ON (owner-enabled): MCP tools are NEVER blanket-loaded on this run. Your context carries a compact
-MCP tool index (one line per tool — name + purpose) INSTEAD of their schemas. To use an MCP tool: (1) check the
-index, (2) if it does not name the tool, call find_mcp_tools("<query>") to search the connected tools,
+CODE MODE IS ON (owner-enabled): MCP tools are NEVER blanket-loaded on this run. Use the compact
+MCP tool index when present (name + purpose) INSTEAD of assuming tools are connected. To use an MCP tool: (1) check the
+index, (2) if necessary and offered, call find_mcp_tools("<query>") to search the connected tools,
 (3) load exactly the tool you need with load_tools(groups:["mcp:<server>:<domain>:<tool>"]) — a single-tool
 selector loads ONLY that one tool's schema, never the whole server or domain. Engine servers (browseros,
 cua-driver, remotion-studio) and WhatsApp tools keep their usual group loading and are not in the index.
-Before concluding a capability or tool does not exist, you MUST check the index AND call find_mcp_tools — a tool
-that is not loaded is not a tool that does not exist. Load a group before claiming a capability is missing.
+An unloaded tool is not necessarily absent. Only call tools offered on this step. When offered, code_batch groups
+independent workspace reads. Check each result; a failed or truncated read is not evidence of absence.
+If an operation's outcome is unknown, verify it before retrying. A reported write is not a passing test.
 </code_mode>`
 
 const CODE_ROLE_SUBAGENT = `${CODE_ROLE_CORE}

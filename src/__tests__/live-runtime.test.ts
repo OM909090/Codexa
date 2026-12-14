@@ -613,7 +613,8 @@ describe('live policy and prompts', () => {
     expect(workerMayUse('mcp__cua-driver__click', ['computer'])).toBe(true)
     expect(workerMayUse('whatsapp_send_message', [])).toBe(false)
     expect(workerMayUse('whatsapp_send_message', ['messaging'])).toBe(true)
-    for (const never of ['ask_questions', 'delegate_task', 'schedule_wake', 'install_mcp_server']) {
+    for (const never of ['ask_questions', 'delegate_task', 'schedule_wake', 'install_mcp_server',
+      'spawn_subagents', 'launch_collaborative_team', 'resume_subagents', 'collab_submit_verdict']) {
       expect(workerMayUse(never, ['computer', 'messaging', 'project_write'])).toBe(false)
     }
     expect(isLiveOnlyTool('report_progress')).toBe(true)

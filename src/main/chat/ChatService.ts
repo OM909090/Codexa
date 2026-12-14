@@ -395,6 +395,9 @@ export class ChatService implements IChatService {
       else resolvedSessionId = this.session.latestForWorkspace(workspace) ?? this.session.create(workspace).sessionId
       this.freshSessionNext.delete(workspace)
     }
+    // Resolve ownership before taking the queue slot so a replacement has
+    // the same session id in its queue, memory scope and renderer events.
+    if (resolvedSessionId) resolvedSessionId = this.ownedSession(resolvedSessionId, workspace)
     const key = resolvedSessionId
       ? this.scopeKeyFor(workspace, resolvedSessionId)
       : conversationId
@@ -484,14 +487,13 @@ export class ChatService implements IChatService {
     // key refers to — is skipped entirely.
     let sessionId = this.sessionByKey.get(key)
     if (!sessionId && resolvedSessionId) {
-      sessionId = resolvedSessionId
       // ADOPT it: the resolution chain below is skipped on this path, and adoption
       // is what REHYDRATES the persisted transcript into this conversation's live
       // memory window. Without it a resumed session (after a restart, or when the
       // key is seen for the first time this process) started with an EMPTY window
       // even though its history was on disk — the agent had no record of the
       // conversation it was continuing.
-      this.adoptConversation(key, sessionId, workspace)
+      sessionId = this.adoptConversation(key, resolvedSessionId, workspace)
     }
     if (!sessionId) {
       // First prefer an exact durable conversation binding. This is essential
@@ -499,16 +501,14 @@ export class ChatService implements IChatService {
       // rebuilding all in-memory services after a restart.
       const bound = this.session.sessionForConversation(key)
       if (bound) {
-        this.adoptConversation(key, bound, workspace)
-        sessionId = bound
+        sessionId = this.adoptConversation(key, bound, workspace)
       } else if (!conversationId) {
         // Backward-compatible recovery for sessions created before durable
         // bindings existed. Bare workspaces resume their most recently-active
         // persisted session instead of silently creating a new conversation.
         const latest = this.session.latestForWorkspace(workspace)
         if (latest) {
-          this.adoptConversation(key, latest, workspace)
-          sessionId = latest
+          sessionId = this.adoptConversation(key, latest, workspace)
         }
       }
       if (!sessionId) {
@@ -1318,10 +1318,7 @@ export class ChatService implements IChatService {
     for (const key of cleared) this.sessionByKey.delete(key)
   }
 
-  /** Hydrate one logical conversation without broadcasting `session:history`.
-   * Channel conversations resume in the backend without unexpectedly replacing
-   * the desktop renderer's currently-open transcript. */
-  private adoptConversation(key: string, sessionId: string, workspace: WorkspaceId): void {
+  private ownedSession(sessionId: string, workspace: WorkspaceId): string {
     // ISOLATION GATE (probe 4 — crossWorkspaceIsolation/adoptionPreservesIsolation).
     // A session adopted here rehydrates its WHOLE transcript into this
     // conversation's live window, so adopting a session owned by ANOTHER
@@ -1332,13 +1329,17 @@ export class ChatService implements IChatService {
     // the wrong conversation. Same recovery shape as bindConversationResilient.
     const owner = this.session.workspaceForSession?.(sessionId)
     if (owner !== undefined && !adoptionPreservesIsolation(owner, workspace)) {
-      log.warn('refusing cross-workspace session adoption — starting fresh', { key, sessionId, owner, workspace })
+      log.warn('refusing cross-workspace session adoption — starting fresh', { sessionId, owner, workspace })
       logEvent('session', 'adoption_refused', { owner, workspace }, 'warn')
-      const fresh = this.session.create(workspace).sessionId
-      this.sessionByKey.set(key, fresh)
-      this.session.bindConversation(key, fresh, workspace)
-      return
+      return this.session.create(workspace).sessionId
     }
+    return sessionId
+  }
+
+  /** Hydrate without broadcasting history to the currently open desktop view. */
+  private adoptConversation(key: string, candidate: string, workspace: WorkspaceId): string {
+    const sessionId = this.ownedSession(candidate, workspace)
+    if (candidate !== sessionId) this.memory.reset(key)
     // Relationship check (probe 4): for a session-scoped key the embedded
     // session must agree with the adopted one, else history grafts across
     // conversations. Fail-loud (warn) but proceed — the isolation gate above
@@ -1352,6 +1353,7 @@ export class ChatService implements IChatService {
     // reset() here used to erase a session's compacted older context on every
     // restart.
     this.rehydrateWindow(key, sessionId, this.session.messages(sessionId))
+    return sessionId
   }
 
   /**
@@ -1373,7 +1375,7 @@ export class ChatService implements IChatService {
       }
       from = lastFolded + 1
     }
-    const replay = messages.slice(from)
+    const replay = recoverToolTrail(messages.slice(from))
     if (typeof this.memory.adoptWindow === 'function') {
       // The request the retained rows continue: the newest owner prompt among the
       // folded rows. Used only if the replayed window opens mid tool-chain.
@@ -1565,6 +1567,35 @@ export class ChatService implements IChatService {
 }
 
 /** A persisted transcript row as the live-window turn it was remembered as. */
+// Project unknown outcomes for interrupted requests before wire normalization
+// drops their unmatched calls. Never write synthetic observations to the journal.
+function recoverToolTrail(rows: SessionMessage[]): SessionMessage[] {
+  const replay: SessionMessage[] = []
+  for (let i = 0; i < rows.length; i++) {
+    const request = rows[i]!
+    replay.push(request)
+    if (request.role !== 'assistant' || !request.toolUses?.length) continue
+    const next = rows[i + 1]
+    const paired = next?.role === 'user' && next.toolResults?.length &&
+      (!request.taskId || !next.taskId || request.taskId === next.taskId) ? next : undefined
+    const answered = new Set(paired?.toolResults?.map(r => r.toolUseId))
+    const missing = request.toolUses.filter(call => !answered.has(call.id))
+    if (!missing.length) continue
+    if (paired) i++
+    replay.push({
+      ...(paired ?? { role: 'user', content: '' }),
+      toolResults: [
+        ...(paired?.toolResults ?? []),
+        ...missing.map(call => ({
+          toolUseId: call.id, isError: true,
+          content: `Interrupted ${call.name}: outcome unknown. Verify the effect before continuing; do not automatically repeat this operation.`
+        }))
+      ]
+    })
+  }
+  return replay
+}
+
 function toChatMessage(m: SessionMessage): ChatMessage {
   return {
     role: m.role,

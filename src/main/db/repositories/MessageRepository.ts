@@ -209,8 +209,8 @@ export function clampMeta(meta: string | undefined): string | null {
  *   2. the inline images (base64 data URLs — megabytes, and already dropped
  *      from the durable copy of a tool result);
  *   3. the images of the turn itself.
- * Returns null when even the stripped blob does not fit (the caller then
- * stores NULL, exactly as before).
+ *   4. oversized argument/result bodies, with an explicit omission marker.
+ * The journal already receives the original metadata before this projection.
  */
 function slimMeta(meta: string): string | null {
   let parsed: Record<string, unknown>
@@ -246,7 +246,35 @@ function slimMeta(meta: string): string | null {
     const out = JSON.stringify(candidate)
     return Buffer.byteLength(out, 'utf8') <= MAX_META_BYTES ? out : null
   }
-  return fits(withoutImages)
+  const stripped = fits(withoutImages)
+  if (stripped) return stripped
+
+  // A batch of individually bounded tool outputs can still exceed the row
+  // budget. Keep every pairing and failure flag, shrinking previews together.
+  const { taskId, source, toolUses, toolResults } = withoutImages
+  if (Array.isArray(toolResults)) {
+    for (const chars of [4096, 1024, 256, 0]) {
+      const compact = toolResults.map(r => {
+        if (!r || typeof r !== 'object') return r
+        const body = typeof r.content === 'string' ? r.content : JSON.stringify(r.content ?? '')
+        const content = body.length <= chars ? body :
+          `${body.slice(0, chars)}\n[truncated on restore: ${body.length - chars} characters omitted; verify before relying on this result]`
+        return chars ? { ...r, content } : { toolUseId: r.toolUseId, isError: r.isError, execution: r.execution, content }
+      })
+      const candidate = fits({ taskId, source, toolResults: compact })
+      if (candidate) return candidate
+    }
+  }
+  if (Array.isArray(toolUses)) {
+    return fits({ taskId, source, toolUses }) ?? fits({
+      taskId, source,
+      toolUses: toolUses.map(t => ({
+        id: t?.id, name: t?.name,
+        input: { omitted: 'Oversized historical arguments. Do not replay.' }
+      }))
+    })
+  }
+  return null
 }
 
 function normalizeRole(role: string | null): ChatRole {
