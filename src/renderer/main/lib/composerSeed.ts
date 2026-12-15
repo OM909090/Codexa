@@ -11,6 +11,13 @@ export interface ComposerSeed {
   workspace?: WorkspaceId
   text: string
   images?: string[]
+  /**
+   * Append `images` to the composer's CURRENT attachments instead of replacing
+   * the draft (the default Edit-message reload). `text` is ignored in this
+   * mode — used when the user marks up an image in the editor/viewer and sends
+   * the annotated copy to the chat without losing their typed draft.
+   */
+  appendImages?: boolean
 }
 
 type Listener = (seed: ComposerSeed) => void

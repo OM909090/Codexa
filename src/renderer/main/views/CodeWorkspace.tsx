@@ -39,6 +39,7 @@ import type { GitAheadBehind, GitBranches, GitWorktreeInfo } from '@shared/gitTy
 import type { CodeExecMode } from '@shared/team'
 import { parseSessionWorkspace } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
+import { beginFileDrag } from '../lib/fileDrag'
 import { errorText } from '../lib/format'
 import { useAgentStream } from '../hooks/useAgentStream'
 import { deriveAgentActivity } from '../lib/agentActivity'
@@ -2140,6 +2141,11 @@ export function CodeWorkspace() {
               key={p}
               role="tab"
               tabIndex={0}
+              draggable
+              title={`${p} — drag onto the chat composer to attach`}
+              onDragStart={(e) =>
+                beginFileDrag(e, p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p) ? p : root ? `${root.replace(/\/+$/, '')}/${p}` : p)
+              }
               aria-selected={activeTab === 'file' && activePath === p}
               className={`cdx-code__tab ${activeTab === 'file' && activePath === p ? 'active' : ''}`}
               onClick={() => void openFile(p).catch((err) => swallow(err, 'ui.open_file_failed', { path: p }, 'warn'))}
@@ -2425,7 +2431,7 @@ export function CodeWorkspace() {
               onClose={() => { setDiff(null); setActiveTab('file') }}
             />
           ) : activePath && mediaKind ? (
-            <MediaPreview path={activePath} kind={mediaKind} onReveal={revealInFolder} />
+            <MediaPreview path={activePath} kind={mediaKind} onReveal={revealInFolder} workspace="code" />
           ) : activePath ? (
             <Editor
               theme="vs-dark"

@@ -1,9 +1,13 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, ExternalLink, Image as ImageIcon, Loader2, Music, Video } from 'lucide-react'
+import { AlertTriangle, ExternalLink, Image as ImageIcon, Loader2, Music, Pencil, Video } from 'lucide-react'
 import { mimeForPath, type MediaKind } from '@shared/fileKind'
+import type { WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { basename, errorText, formatBytes } from '../lib/format'
+import { composerSeed } from '../lib/composerSeed'
 import { Button } from './Button'
+import { ImageMarkerModal } from './ImageMarkerModal'
+import { pushToast } from './Toast'
 import './MediaPreview.css'
 
 /**
@@ -21,15 +25,27 @@ import './MediaPreview.css'
 export function MediaPreview({
   path,
   kind,
-  onReveal
+  onReveal,
+  workspace
 }: {
   path: string
   kind: MediaKind
   onReveal?: (path: string) => void
+  /** Workspace whose chat composer receives a marked-up copy (see below). */
+  workspace?: WorkspaceId
 }) {
   const [url, setUrl] = useState<string | null>(null)
   const [size, setSize] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // The annotated copy (data URL) — shown in place of the blob preview after
+  // a marking save; the file on disk is never modified.
+  const [markedUrl, setMarkedUrl] = useState<string | null>(null)
+  const [marking, setMarking] = useState(false)
+
+  useEffect(() => {
+    setMarkedUrl(null)
+    setMarking(false)
+  }, [path])
 
   useEffect(() => {
     let objectUrl: string | null = null
@@ -97,6 +113,11 @@ export function MediaPreview({
           {basename(path)}
         </span>
         {size !== null && <span className="cdx-media__size">{formatBytes(size)}</span>}
+        {kind === 'image' && (
+          <Button size="xs" variant="ghost" leading={<Pencil size={13} />} onClick={() => setMarking(true)} title="Mark up this image, then send the marked copy to the chat">
+            Mark up
+          </Button>
+        )}
         {onReveal && (
           <Button size="xs" variant="ghost" iconOnly onClick={() => onReveal(path)} aria-label="Reveal in File Manager" title="Reveal in File Manager">
             <ExternalLink size={13} />
@@ -104,7 +125,7 @@ export function MediaPreview({
         )}
       </div>
       <div className="cdx-media__stage">
-        {kind === 'image' && <img className="cdx-media__img" src={url} alt={basename(path)} />}
+        {kind === 'image' && <img className="cdx-media__img" src={markedUrl ?? url} alt={basename(path)} />}
         {kind === 'video' && <video className="cdx-media__video" src={url} controls />}
         {kind === 'audio' && (
           <div className="cdx-media__audio">
@@ -113,6 +134,21 @@ export function MediaPreview({
           </div>
         )}
       </div>
+      {marking && kind === 'image' && (
+        <ImageMarkerModal
+          src={markedUrl ?? url}
+          name={basename(path)}
+          onClose={() => setMarking(false)}
+          onSave={(dataUrl) => {
+            setMarkedUrl(dataUrl)
+            setMarking(false)
+            // Send the marked copy to the chat composer of this workspace
+            // (append — the draft and its other attachments are untouched).
+            composerSeed.emit({ workspace, text: '', images: [dataUrl], appendImages: true })
+            pushToast('Marked image attached to the chat composer', 'success', 3000)
+          }}
+        />
+      )}
     </div>
   )
 }

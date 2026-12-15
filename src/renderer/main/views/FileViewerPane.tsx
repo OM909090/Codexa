@@ -5,6 +5,8 @@ import type { OpenFile, WorkspaceId } from '@shared/types'
 import { PaneClip } from '../components/PaneClip'
 import { SafeMarkdown } from '../components/SafeMarkdown'
 import { ImageMarkerModal } from '../components/ImageMarkerModal'
+import { composerSeed } from '../lib/composerSeed'
+import { pushToast } from '../components/Toast'
 import './FileViewerPane.css'
 
 /**
@@ -62,6 +64,11 @@ export function FileViewerPane({
           onSave={(dataUrl) => {
             setMarked(dataUrl)
             setMarking(false)
+            // Also send the marked copy to this workspace's chat composer
+            // (append — draft untouched), so marking in any viewer works the
+            // same as marking a chat attachment. The file on disk is unchanged.
+            composerSeed.emit({ workspace, text: '', images: [dataUrl], appendImages: true })
+            pushToast('Marked image attached to the chat composer', 'success', 3000)
           }}
         />
       )}

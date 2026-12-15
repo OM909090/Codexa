@@ -76,7 +76,14 @@ export function sanitizeAttachments(v: unknown, security: AttachmentSanitizer): 
   }
   for (const raw of v.slice(0, MAX_ATTACHMENTS)) {
     if (typeof raw !== 'object' || raw === null) continue
-    const a = security.sanitize(raw) as Record<string, unknown>
+    // Read fields DIRECTLY — never deep-sanitize the entry. The runtime
+    // sanitizer truncates strings at 1 MiB (InputSanitizer.MAX_STRING_LENGTH),
+    // which sliced any image over ~768 KB in half mid-base64 before this
+    // firewall's own 16 MiB cap ever applied — corrupt image at send time.
+    // We only read known scalar keys and build fresh output objects below, so
+    // there is no merge surface for prototype pollution; name/mime are clamped
+    // and dataUrl/text are shape+size validated per kind underneath.
+    const a = raw as Record<string, unknown>
     const name = typeof a.name === 'string' ? security.clamp(a.name, 256) : 'attachment'
     const mime = typeof a.mime === 'string' ? security.clamp(a.mime, 128) : ''
 

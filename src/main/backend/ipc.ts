@@ -254,6 +254,7 @@ export function registerIpc(c: Container): void {
   const DEFAULT_RATE_OVERRIDES: Readonly<Record<string, number>> = {
     [IPC.logClient]: 600,
     [IPC.fileListDir]: 600,
+    [IPC.fileReadMedia]: 600,
     [IPC.whiteboardPullDraw]: 600,
     [IPC.terminalInput]: 2000
   }
@@ -1313,7 +1314,7 @@ export function registerIpc(c: Container): void {
     return { matches, truncated, scannedFiles }
   })
   handle(IPC.fileReadMedia, async (e, p: string, kind: unknown) => {
-    rl(e, 'file:read-media', 30)
+    rl(e, 'file:read-media', 600)
     const k = kind === 'image' || kind === 'video' || kind === 'audio' ? kind : 'image'
     return file.readMedia(str(p), k)
   })

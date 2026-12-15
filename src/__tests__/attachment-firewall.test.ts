@@ -84,4 +84,30 @@ describe('sanitizeAttachments — IPC attachment firewall', () => {
     expect(out.length).toBeLessThanOrEqual(12)
     expect(out.length).toBeGreaterThan(1)
   })
+
+  it('does not truncate a multi-MB image data URL (runtime sanitizer caps strings at 1 MiB)', () => {
+    // A double that mimics InputSanitizer's real behavior (slice strings at
+    // 1 MiB) — the passthrough double above hid this bug: deep-sanitizing the
+    // entry cut any image over ~768 KB in half mid-base64, so valid photos
+    // reached the provider/send path corrupt. The firewall must read the
+    // dataUrl without deep-sanitizing it (its own 16 MiB cap is the bound).
+    const truncating: AttachmentSanitizer = {
+      sanitize: (v) => {
+        const walk = (x: unknown): unknown =>
+          typeof x === 'string'
+            ? x.slice(0, 1_048_576)
+            : Array.isArray(x)
+              ? x.map(walk)
+              : x && typeof x === 'object'
+                ? Object.fromEntries(Object.entries(x as Record<string, unknown>).map(([k, val]) => [k, walk(val)]))
+                : x
+        return walk(v)
+      },
+      clamp: passthrough.clamp
+    }
+    const big = `data:image/jpeg;base64,${Buffer.alloc(900_000, 7).toString('base64')}` // ~1.2 MB data URL
+    const out = sanitizeAttachments([{ name: 'big.jpg', mime: 'image/jpeg', kind: 'image', dataUrl: big }], truncating)
+    expect(out).toHaveLength(1)
+    expect(out[0]!.dataUrl).toBe(big)
+  })
 })

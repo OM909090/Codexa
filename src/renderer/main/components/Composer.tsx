@@ -44,6 +44,9 @@ import { useDictation } from '../hooks/useDictation'
 import { useInstalledSkills } from '../hooks/useInstalledSkills'
 import { clipBus } from '../lib/clipBus'
 import { composerSeed } from '../lib/composerSeed'
+import { fileDragPath } from '../lib/fileDrag'
+import { mediaKindForPath } from '@shared/fileKind'
+import { codexa, hasBridge } from '../lib/api'
 import { attachmentReadPlan } from '../lib/attachmentPlan'
 // The SAME limits the backend firewall enforces — one declaration in `shared/`, so
 // the client-side check and the authoritative boundary check cannot drift apart.
@@ -557,9 +560,32 @@ export function Composer({
 
   // Load a previously-sent user message back into the composer: replace attachments cleanly
   // (revoking old blob URLs and enforcing MAX_ATTACHMENTS so repeated Edit clicks never duplicate images).
+  // `appendImages` seeds (editor marking → chat) instead APPEND to the current draft without
+  // touching the typed text — the marked copy joins whatever is already staged.
   useEffect(() => {
     return composerSeed.on((seed) => {
       if (seed.workspace && seed.workspace !== workspace) return
+      if (seed.appendImages && seed.images && seed.images.length > 0) {
+        const room = MAX_ATTACHMENTS - attachmentsRef.current.length
+        if (room <= 0) {
+          pushToast(`You can attach up to ${MAX_ATTACHMENTS} files per message. Remove one to add another.`, 'error', 4200)
+          return
+        }
+        const additions = seed.images.slice(0, room).map((dataUrl, i) => {
+          const mime = /^data:([^;,]+)/.exec(dataUrl)?.[1] ?? 'image/png'
+          const name = `marked-${i + 1}.${mime.split('/')[1] ?? 'png'}`
+          return {
+            id: `mark-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+            name,
+            isImage: true,
+            url: dataUrl,
+            prebuilt: { name, mime, kind: 'image' as const, dataUrl }
+          }
+        })
+        setAttachments((prev) => [...prev, ...additions])
+        ref.current?.focus()
+        return
+      }
       setValue(seed.text)
       const seedImages = seed.images
       if (seedImages && seedImages.length > 0) {
@@ -857,9 +883,42 @@ export function Composer({
     }
   }
 
+  // Stage a workspace file dragged in from an editor tab / viewer (custom
+  // CODEXA_FILE_DRAG_MIME payload carrying its absolute path): read the bytes
+  // through the same jailed IPC the previews use, then run the file through
+  // the EXACT addFiles staging (vision gating, size/total caps, read plan).
+  const stageDroppedPath = async (absPath: string): Promise<void> => {
+    const name = absPath.split(/[\\/]/).pop() || 'file'
+    try {
+      if (!hasBridge) return
+      const mediaKind = mediaKindForPath(absPath)
+      if (!mediaKind && attachmentReadPlan('', name) === 'text') {
+        const text = await codexa.readFile(absPath)
+        addFiles([new File([text], name, { type: 'text/plain' })])
+        return
+      }
+      const res = await codexa.readMediaFile(absPath, mediaKind ?? 'image')
+      const bytes = new Uint8Array(res.bytes)
+      const lower = name.toLowerCase()
+      const mime = lower.endsWith('.pdf')
+        ? 'application/pdf'
+        : lower.endsWith('.docx')
+          ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          : res.mime
+      addFiles([new File([bytes.buffer], name, { type: mime })])
+    } catch (err) {
+      pushToast(`Could not attach ${name}: ${err instanceof Error ? err.message : String(err)}`, 'error', 5000)
+    }
+  }
+
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault()
     setDragOver(false)
+    const dragPath = fileDragPath(e.dataTransfer)
+    if (dragPath) {
+      void stageDroppedPath(dragPath)
+      return
+    }
     if (e.dataTransfer.files.length > 0) addFiles(e.dataTransfer.files)
   }
 

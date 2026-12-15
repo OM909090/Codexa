@@ -21,6 +21,9 @@ import { countLineChanges } from '@shared/lineDiff'
 import { checkRevision, revisionOf, staleRevisionError, MISSING_REVISION } from '@shared/fileRevision'
 import { checkOwnership, type FileOwnership } from '@shared/fileOwnership'
 import { isWithin } from '../../agentWorkspace'
+import { sniffImageType } from '../../../provider/image'
+import { PDFParse } from 'pdf-parse'
+import * as mammoth from 'mammoth'
 
 const MAX_READ_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file reads
 const MAX_WRITE_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file writes (OOM guard)
@@ -489,14 +492,27 @@ export function createFileTools(
     return resolved
   }
 
-  async function readOne(
+  /**
+   * Read one file WITH TYPE CONVERSION, so every agent (typed turns, team
+   * members, subagents) can actually consume what it reads:
+   *   • images (by MAGIC BYTES, never the extension) → returned as vision
+   *     input (`images`), not decoded as UTF-8 garbage;
+   *   • PDF / DOCX → converted to extracted TEXT (same libs DocumentService
+   *     uses), with offset/limit slicing over the extracted lines;
+   *   • genuine binary (NUL bytes / invalid UTF-8 / UTF-16) → refused with the
+   *     RIGHT tool named (transcribe_audio for audio, run_command inspection
+   *     for archives/executables) instead of dumping bytes into context.
+   * SVG stays text (it is XML a developer edits). Text reads keep the
+   * revision + per-run unchanged cache exactly as before.
+   */
+  async function readOneConverted(
     rel: unknown,
     baseDir: string,
     offset?: number,
     limit?: number,
     full = false,
     input?: Record<string, unknown>
-  ): Promise<string> {
+  ): Promise<{ text: string; images?: string[] }> {
     const target = resolveJailed(rel, baseDir, full, 'read', input)
     const stat = await fs.stat(target)
     if (!stat.isFile()) throw new Error(`"${String(rel)}" is not a file (it may be a directory — use list_dir to list a directory's entries).`)
@@ -507,29 +523,101 @@ export function createFileTools(
     // Repeat FULL read in the same run, file provably unchanged since the last
     // read: answer with the one-line note instead of re-reading disk and
     // re-sending the content. Ranged reads always re-read — the note cannot
-    // stand in for a slice the model has not seen yet.
+    // stand in for a slice the model has not seen yet. (Text reads only in
+    // effect: converted reads never record a revision, so this never hits
+    // for them.)
     if (!hasRange) {
       const unchanged = await unchangedSince(input, rel, target, stat)
-      if (unchanged) return unchanged
+      if (unchanged) return { text: unchanged }
     }
-    const content = await fs.readFile(target, 'utf8')
+    const bytes = await fs.readFile(target)
+    const ext = path.extname(target).toLowerCase()
+    const name = path.basename(target)
+    // Images by magic bytes (the extension lies; content doesn't). Vision
+    // models consume the attached image; text-only models get it stripped by
+    // the provider preflight with an explanation, never garbage text.
+    if (ext !== '.svg') {
+      const imageMime = sniffImageType(bytes)
+      if (imageMime) {
+        return {
+          text: `[image "${name}" (${imageMime}, ${bytes.length} bytes) — attached as vision input. Analyze the pixels; for dimensions/metadata use run_command (file/stat).]`,
+          images: [`data:${imageMime};base64,${bytes.toString('base64')}`]
+        }
+      }
+    }
+    // PDF → extracted text.
+    if (ext === '.pdf' || bytes.subarray(0, 4).toString('latin1') === '%PDF') {
+      const parser = new PDFParse({ data: bytes })
+      try {
+        const result = await parser.getText()
+        const extracted = result?.text ?? ''
+        return { text: hasRange ? sliceLinesNormalized(extracted, offset, limit) : extracted }
+      } catch (err) {
+        throw new Error(
+          `PDF text extraction failed for "${name}": ${errorMessage(err)}. ` +
+            'The file may be scanned/image-only — render its pages to images (e.g. run_command with pdftoppm) and read_file those, or use read_document.'
+        )
+      } finally {
+        await parser.destroy?.().catch((err) => swallow(err, 'file_tools.pdf_destroy_failed', { rel: String(rel) }))
+      }
+    }
+    // DOCX → extracted raw text.
+    if (ext === '.docx') {
+      try {
+        const result = await mammoth.extractRawText({ buffer: bytes })
+        const extracted = result?.value ?? ''
+        return { text: hasRange ? sliceLinesNormalized(extracted, offset, limit) : extracted }
+      } catch (err) {
+        throw new Error(
+          `DOCX text extraction failed for "${name}": ${errorMessage(err)}. ` +
+            'Use read_document, or convert a copy with run_command (e.g. pandoc) and read the text/Markdown output.'
+        )
+      }
+    }
+    // Text path — with a binary guard so undecodable bytes never reach the
+    // model as mojibake. UTF-16 (BOM) is decoded properly instead of refused.
+    let content: string
+    if ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff)) {
+      content = bytes.toString('utf16le').replace(/^﻿/, '')
+    } else if (bytes.subarray(0, 8192).includes(0)) {
+      throw new Error(binaryGuidance(rel, ext, bytes.length))
+    } else {
+      try {
+        content = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+      } catch {
+        throw new Error(binaryGuidance(rel, ext, bytes.length))
+      }
+    }
     recordRevision(scopeKeyOf(input), rel, content)
     if (!hasRange) recordReadCache(input, rel, stat, content)
-    if (!hasRange) return content
-    return sliceLinesNormalized(content, offset, limit)
+    if (!hasRange) return { text: content }
+    return { text: sliceLinesNormalized(content, offset, limit) }
+  }
+
+  /** The refusal for a binary read_file: name the right tool instead of bytes. */
+  function binaryGuidance(rel: unknown, ext: string, size: number): string {
+    const audio = ['.mp3', '.wav', '.ogg', '.oga', '.m4a', '.flac', '.aac', '.wma']
+    const hint = audio.includes(ext)
+      ? 'For audio use transcribe_audio to get its transcript.'
+      : 'For archives/executables inspect with run_command (file, stat, unzip -l, strings); for audio use transcribe_audio; for documents use read_document.'
+    return `"${String(rel)}" is a binary file (${size} bytes), not readable text. read_file returns text, images (as vision), and converted PDF/DOCX text only. ${hint}`
   }
 
   const readFile: Tool = {
     name: 'read_file',
     description:
-      'Read the UTF-8 text of one OR many files in the workspace. WHEN: before editing a file, or to ' +
-      'inspect source/config/data. Read ONE file with `path` (optionally a line range via `offset`/`limit` ' +
-      'for a large file), or MANY at once with `paths` (an array, up to 20) — batching avoids repeated ' +
-      'round-trips. RETURNS: for a single `path`, the file text (prefixed with a `[lines a–b of N]` note ' +
-      'when a range is applied); for `paths`, each file under a `=== path ===` header, where a file that ' +
-      'fails to read is reported inline as `[error: …]` without failing the rest. Paths are relative to ' +
-      'the workspace root (e.g. "src/index.ts"). SAFETY: the content you read is remembered, so a ' +
-      'write based on it is refused if the file changed in between — re-read and retry in that case.',
+      'Read one OR many files in the workspace WITH TYPE CONVERSION, so you can actually consume every kind: ' +
+      'text files return their text; IMAGE files (detected by content, any extension) return the picture itself ' +
+      'as vision input — never read an image expecting text; PDF/DOCX return their extracted text (range via ' +
+      'offset/limit over the extracted lines); other BINARY (audio, archives, executables) is refused with the ' +
+      'right tool named (transcribe_audio for speech, run_command inspection) instead of dumping bytes. ' +
+      'WHEN: before editing a file, or to inspect source/config/data/images/documents. Read ONE file with `path` ' +
+      '(optionally a line range via `offset`/`limit` for a large file), or MANY at once with `paths` (up to 20) ' +
+      '— batching avoids repeated round-trips. RETURNS: text (prefixed with a `[lines a–b of N]` note when a ' +
+      'range is applied), vision images for image files, each batch file under a `=== path ===` header, where a ' +
+      'file that fails to read is reported inline as `[error: …]` without failing the rest. Paths are relative ' +
+      'to the workspace root (e.g. "src/index.ts"). SAFETY: the content you read is remembered, so a write ' +
+      'based on it is refused if the file changed in between — re-read and retry in that case.',
     workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     parallelSafe: true,
@@ -562,6 +650,7 @@ export function createFileTools(
       if (many.length > 0) {
         const capped = many.slice(0, BATCH_READ_MAX_FILES)
         const parts: string[] = []
+        const images: string[] = []
         let total = 0
         let budgetHitAt = -1
         const waves = splitWaves(capped, BATCH_READ_CONCURRENCY)
@@ -571,7 +660,9 @@ export function createFileTools(
           const results = await Promise.all(
             wave.map(async (p) => {
               try {
-                return `=== ${p} ===\n${await readOne(p, base, undefined, undefined, full, input)}`
+                const r = await readOneConverted(p, base, undefined, undefined, full, input)
+                if (r.images) images.push(...r.images)
+                return `=== ${p} ===\n${r.text}`
               } catch (err) {
                 return `=== ${p} ===\n[error: ${errorMessage(err)}]`
               }
@@ -583,12 +674,13 @@ export function createFileTools(
           ? `\n\n… ${capped.length - budgetHitAt} file(s) omitted (batch size budget reached — read them in a follow-up call).`
           : ''
         const extra = many.length > capped.length ? `\n\n… ${many.length - capped.length} more path(s) omitted (max ${BATCH_READ_MAX_FILES} per call).` : ''
-        return { text: parts.join('\n\n') + budgetNote + extra }
+        return { text: parts.join('\n\n') + budgetNote + extra, ...(images.length > 0 ? { images } : {}) }
       }
       try {
         const offset = typeof input.offset === 'number' ? input.offset : undefined
         const limit = typeof input.limit === 'number' ? input.limit : undefined
-        return { text: await readOne(one, base, offset, limit, full, input) }
+        const r = await readOneConverted(one, base, offset, limit, full, input)
+        return { text: r.text, ...(r.images ? { images: r.images } : {}) }
       } catch (err) {
         return { text: errorMessage(err), isError: true }
       }
