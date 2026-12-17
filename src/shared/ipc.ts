@@ -234,6 +234,7 @@ export const IPC = {
   teamDelete: 'team:delete',
   teamClearFinished: 'team:clear-finished',
   teamResume: 'team:resume',
+  teamSetModel: 'team:set-model',
   teamDoc: 'team:doc',
   teamPrivateFiles: 'team:private-files',
   teamReadPrivate: 'team:read-private',
@@ -2011,6 +2012,7 @@ export interface CodexaApi {
   teamDelete(teamId: string): Promise<{ ok: boolean; message: string }>
   teamClearFinished(workspace?: WorkspaceId): Promise<{ ok: boolean; deleted: number; message: string }>
   teamResume(teamId: string, agentId?: string, instruction?: string): Promise<{ ok: boolean; message: string; resumedCount: number }>
+  teamSetModel(teamId: string, agentId: string, model: string, reasoningEffort?: ReasoningEffort): Promise<{ ok: boolean; message: string }>
   teamDoc(teamId: string, doc: import('./team').TeamDocName): Promise<string>
   teamPrivateFiles(teamId: string, agentId: string): Promise<import('./team').TeamPrivateFile[]>
   teamReadPrivate(teamId: string, agentId: string, rel: string): Promise<{ content: string; truncated: boolean } | null>

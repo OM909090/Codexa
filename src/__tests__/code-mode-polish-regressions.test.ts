@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AgentEvent } from '@shared/types'
 import { checkOwnership, type FileOwnership } from '@shared/fileOwnership'
 import { TeamService } from '../main/team/TeamService'
+import { createTeamTools } from '../main/team/TeamTools'
+import { memberPrompt } from '../main/team/teamPrompts'
 import type { IEventBus, IMemoryService, IOrchestrator, ISessionService, RunOptions } from '../main/contracts'
 import {
   mcpToolEntriesFromDefs,
@@ -374,6 +376,234 @@ describe('team budget', () => {
     expect(b?.status).toBe('cancelled')
     expect(b?.stage).toContain('team budget exhausted')
     expect(b?.runs ?? 0).toBe(0)
+  })
+
+  it('launches with unlimitedBudget: no ceilings, no exhaustion, and member runs get no per-run limit', async () => {
+    const seenOpts: RunOptions[] = []
+    const svc = build(async (opts, emit) => {
+      seenOpts.push(opts)
+      // Far beyond the default 16M team ceiling: must not exhaust an unlimited team.
+      emit(usage(opts.taskId, 50_000_000))
+      return 'end_turn'
+    })
+    const res = await svc.launch({
+      parentRunId: 'parent-run-1',
+      memKey: 'assistant#ws:assistant-parent',
+      workspace: 'assistant',
+      title: 'Unlimited budget',
+      goal: 'Run without any team budget limit',
+      wait: true,
+      unlimitedBudget: true,
+      agents: [
+        { name: 'A', task: 'Work freely' },
+        { name: 'B', task: 'Work freely too' }
+      ]
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    const view = svc.get(res.team.teamId)
+    expect(view?.budget?.maxTokens).toBe(0)
+    expect(view?.budget?.maxSteps).toBe(0)
+    expect(view?.budget?.exhausted).toBeFalsy()
+    expect(view?.members.every((m) => m.status === 'done')).toBe(true)
+    expect(res.report).toContain('tokens (unlimited)')
+    expect(res.report).toContain('steps (unlimited)')
+    expect(seenOpts).toHaveLength(2)
+    for (const opts of seenOpts) {
+      expect(opts.taskTokenBudget).toBe(0)
+      expect(opts.maxSteps).toBe(0)
+      expect(opts.ignoreSessionTokenBudget).toBe(true)
+      expect(opts.requestMaxOutput).toBe(true)
+    }
+  })
+
+  it('accepts 0 as unlimited for one dimension and refuses negative budgets', async () => {
+    const seenOpts: RunOptions[] = []
+    const svc = build(async (opts) => {
+      seenOpts.push(opts)
+      return 'end_turn'
+    })
+    const bad = await svc.launch({
+      parentRunId: 'parent-run-1',
+      memKey: 'assistant#ws:assistant-parent',
+      workspace: 'assistant',
+      title: 'Bad budget',
+      goal: 'Should be refused',
+      wait: true,
+      teamTokenBudget: -5,
+      agents: [{ name: 'A', task: 'x' }]
+    })
+    expect(bad.ok).toBe(false)
+    if (!bad.ok) expect(bad.error).toContain('non-negative integer')
+
+    const ok = await svc.launch({
+      parentRunId: 'parent-run-1',
+      memKey: 'assistant#ws:assistant-parent',
+      workspace: 'assistant',
+      title: 'Token unlimited only',
+      goal: 'Unlimited tokens, bounded steps',
+      wait: true,
+      teamTokenBudget: 0,
+      teamStepBudget: 500,
+      agents: [{ name: 'A', task: 'x' }]
+    })
+    expect(ok.ok).toBe(true)
+    if (!ok.ok) return
+    const view = svc.get(ok.team.teamId)
+    expect(view?.budget?.maxTokens).toBe(0)
+    expect(view?.budget?.maxSteps).toBe(500)
+    expect(seenOpts[0]?.taskTokenBudget).toBe(0)
+    expect(seenOpts[0]?.ignoreSessionTokenBudget).toBe(true)
+    expect(seenOpts[0]?.maxSteps).toBeUndefined()
+  })
+
+  it('raising a spent budget with set_team_budget clears exhaustion and auto-resumes members in their own sessions', async () => {
+    const calls: Array<{ sessionId?: string; prompt: string }> = []
+    const svc = build(async (opts, emit) => {
+      calls.push({ sessionId: opts.sessionId, prompt: opts.prompt })
+      if (calls.length === 1) {
+        emit(usage(opts.taskId, 10))
+        return 'end_turn'
+      }
+      emit(usage(opts.taskId, 5))
+      return 'end_turn'
+    })
+    const res = await svc.launch({
+      parentRunId: 'parent-run-1',
+      memKey: 'assistant#ws:assistant-parent',
+      workspace: 'assistant',
+      title: 'Raise budget',
+      goal: 'Continue from the preserved session after budget is raised',
+      wait: true,
+      teamTokenBudget: 10,
+      teamStepBudget: 1000,
+      agents: [{ name: 'A', task: 'Work then resume' }]
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    const before = svc.get(res.team.teamId)
+    expect(before?.budget?.exhausted).toBe(true)
+    expect(before?.members[0]?.status).toBe('cancelled')
+    const firstSession = calls[0]?.sessionId
+    expect(firstSession).toBeTruthy()
+
+    const adjusted = await svc.leadSetBudget('assistant#ws:assistant-parent', { teamTokenBudget: 100 })
+    expect(adjusted).toContain('Budget updated')
+    expect(adjusted).toContain('Resumed 1 agent')
+    await waitFor(() => svc.get(res.team.teamId)?.status === 'done')
+    const after = svc.get(res.team.teamId)
+    expect(after?.budget?.exhausted).toBeFalsy()
+    expect(after?.budget?.maxTokens).toBe(100)
+    expect(after?.members[0]?.status).toBe('done')
+    expect(after?.members[0]?.runs).toBe(2)
+    expect(calls).toHaveLength(2)
+    expect(calls[1]?.sessionId).toBe(firstSession)
+    expect(calls[1]?.prompt).toContain('Continue from exactly where you stopped')
+  })
+
+  it('set_team_budget with unlimited + resume:false only adjusts; resume_subagents then continues the same session', async () => {
+    let calls = 0
+    const sessions: Array<string | undefined> = []
+    const svc = build(async (opts, emit) => {
+      calls++
+      sessions.push(opts.sessionId)
+      if (calls === 1) {
+        emit(usage(opts.taskId, 10))
+        return 'end_turn'
+      }
+      return 'end_turn'
+    })
+    const res = await svc.launch({
+      parentRunId: 'parent-run-1',
+      memKey: 'assistant#ws:assistant-parent',
+      workspace: 'assistant',
+      title: 'Unlimited after spent',
+      goal: 'Remove the limit without auto-resuming yet',
+      wait: true,
+      teamTokenBudget: 10,
+      teamStepBudget: 1000,
+      agents: [{ name: 'A', task: 'Work' }]
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+
+    const paused = await svc.adjustBudget(res.team.teamId, { unlimited: true, resume: false })
+    expect(paused.ok).toBe(true)
+    expect(paused.resumedCount).toBe(0)
+    let view = svc.get(res.team.teamId)
+    expect(view?.budget?.maxTokens).toBe(0)
+    expect(view?.budget?.maxSteps).toBe(0)
+    expect(view?.budget?.exhausted).toBeFalsy()
+    expect(view?.members[0]?.status).toBe('cancelled')
+
+    const resumed = await svc.resume({ teamId: res.team.teamId, by: 'orchestrator' })
+    expect(resumed.ok).toBe(true)
+    await waitFor(() => svc.get(res.team.teamId)?.status === 'done')
+    view = svc.get(res.team.teamId)
+    expect(view?.members[0]?.status).toBe('done')
+    expect(calls).toBe(2)
+    expect(sessions[1]).toBe(sessions[0])
+  })
+
+  it('returns the full member report (up to 64k) in the completion report, lead notice, and check_subagents', async () => {
+    const deep = `REPORT-START-${'x'.repeat(40_000)}-REPORT-END`
+    const svc = build(async (opts, emit) => {
+      emit({ type: 'text_delta', taskId: opts.taskId, workspace: opts.workspace, text: deep } as AgentEvent)
+      return 'end_turn'
+    })
+    const res = await svc.launch({
+      parentRunId: 'parent-run-1',
+      memKey: 'assistant#ws:assistant-parent',
+      workspace: 'assistant',
+      title: 'Deep report',
+      goal: 'Return the deepest possible report',
+      wait: true,
+      teamTokenBudget: 100_000,
+      teamStepBudget: 1000,
+      agents: [{ name: 'Scribe', task: 'Write the deep report' }]
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.report).toContain('REPORT-START-')
+    expect(res.report).toContain('-REPORT-END')
+    const checked = svc.leadCheck('assistant#ws:assistant-parent')
+    expect(checked).toContain('-REPORT-END')
+    expect(checked).toContain('Subagent "Scribe"')
+    const view = svc.get(res.team.teamId)
+    expect(view).toBeTruthy()
+    if (view) expect(memberPrompt(view, view.members[0]!)).toContain('MAXIMUM DEPTH')
+  })
+
+  it('exposes set_team_budget as a lead tool and routes unlimited adjustments through leadSetBudget', async () => {
+    const svc = build(async (opts, emit) => {
+      emit(usage(opts.taskId, 10))
+      return 'end_turn'
+    })
+    const res = await svc.launch({
+      parentRunId: 'parent-run-1',
+      memKey: 'assistant#ws:assistant-parent',
+      workspace: 'assistant',
+      title: 'Tool budget control',
+      goal: 'Adjust budget through the lead tool',
+      wait: true,
+      teamTokenBudget: 10,
+      teamStepBudget: 1000,
+      agents: [{ name: 'A', task: 'Spend the budget' }]
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    const tool = createTeamTools(svc).find((t) => t.name === 'set_team_budget')
+    expect(tool).toBeTruthy()
+    const out = await tool!.run(
+      { __scope: 'assistant#ws:assistant-parent', team_id: res.team.teamId, unlimited: true, resume: false },
+      new AbortController().signal
+    )
+    expect(out.isError).toBeFalsy()
+    expect(out.text).toContain('Budget updated')
+    const view = svc.get(res.team.teamId)
+    expect(view?.budget?.maxTokens).toBe(0)
+    expect(view?.budget?.maxSteps).toBe(0)
+    expect(view?.budget?.exhausted).toBeFalsy()
   })
 })
 

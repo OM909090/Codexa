@@ -525,8 +525,8 @@ export interface ProviderCallOptions {
 
 export interface IProviderService {
   listModels(): Promise<ModelInfo[]>
-  /** Vision capability of the currently-selected model: known yes/no, or unknown. */
-  modelVision(): 'yes' | 'no' | 'unknown'
+  /** Vision capability of the active or specified model: known yes/no, or unknown. */
+  modelVision(model?: string): 'yes' | 'no' | 'unknown'
   /** Context capacity for the active or specified model. */
   contextWindowFor(model?: string): number
   /** Maximum single-response output tokens for the active or specified model. */
@@ -589,7 +589,7 @@ export interface IProviderService {
    * Optional so lightweight provider doubles remain valid (absent ⇒ callers
    * fall back to `outputReserveFor`).
    */
-  fitReserveFor?(model?: string): number
+  fitReserveFor?(model?: string, reasoningEffort?: ReasoningEffort): number
   stream(
     messages: ChatMessage[],
     tools: unknown[],
@@ -745,6 +745,23 @@ export interface RunOptions {
    * detailed findings without hitting a low default output cap.
    */
   requestMaxOutput?: boolean
+  /**
+   * Per-run budget overrides from the launching runtime (team members).
+   * Absent ⇒ the settings limits. `taskTokenBudget` overrides the per-run
+   * fresh-input + output token ceiling; 0 = UNLIMITED. `maxSteps` overrides
+   * the ReAct step ceiling; 0 = UNLIMITED. `ignoreSessionTokenBudget` makes
+   * this run neither charge nor be stopped by the PARENT session's token
+   * budget — used only for members of an unlimited-budget team so no limit
+   * stops them working on the goal the orchestrator gave them.
+   */
+  taskTokenBudget?: number
+  maxSteps?: number
+  ignoreSessionTokenBudget?: boolean
+  /** Explicit model for this run. Team members inherit the parent model unless
+   * TeamService supplies an explicit per-member override. */
+  model?: string
+  /** Optional per-run reasoning override, paired with `model`. */
+  reasoningEffort?: ReasoningEffort
 }
 
 /** Which live-runtime role a run plays. */
@@ -818,6 +835,14 @@ export interface ITeamRunHooks {
   markLeadDelivered?(taskId: string, teamIds: string[]): void
   /** The member's own folders (overrides the session defaults), or null. */
   dirsFor(taskId: string): { privateDir: string; sharedDir: string } | null
+  /** Record the model selected by a parent run. Teams launched by the run
+   * inherit this value unless a team/member model override is configured. */
+  setParentModel?(taskId: string, model: string): void
+  /** Release the transient parent-run model binding when its run terminates. */
+  clearParentModel?(taskId: string): void
+  /** Resolve the current member model policy. Read at every generation
+   * boundary so in-flight subagents can switch models without restarting. */
+  modelFor?(taskId: string): { model?: string; reasoningEffort?: ReasoningEffort } | null
 }
 
 export interface IOrchestrator {
@@ -1901,18 +1926,20 @@ export interface AgentCommRelayInput {
    * behaviour).
    */
   fromConversation?: string
+  /** The initiator's real session id (`__sessionId`), so workspace-session
+   *  report-backs continue the exact originating session. */
+  fromSession?: string
   toWorkspace: WorkspaceId
   /** Per-conversation target: a WhatsApp JID / Telegram chat id. */
   toConversation?: string
   /**
-   * Explicit target SESSION (`ws:<workspace>-<uuid>`) for a multi-session
-   * workspace agent (assistant/code). When set, the relay is delivered
-   * into EXACTLY that session and its cross-session in-flight lock is keyed to it
-   * — so a relay can never land in, or supersede, an unrelated session the owner
-   * happens to have open. Must belong to `toWorkspace` (validated at the tool
-   * boundary) or it is ignored. Absent ⇒ the workspace's main-conversation
-   * routing (prior behaviour). Ignored for channel targets, which are addressed
-   * by `toConversation` (JID/chat id).
+   * Explicit target SESSION id (`ws:<target>-<uuid>`) for ANY workspace with
+   * real sessions: assistant, code, telegram (via its bound chat conversation),
+   * and WhatsApp MASTER sessions (`ws:whatsapp-<uuid>`). When set, the relay runs
+   * in EXACTLY that session and its in-flight lock is keyed to it. Must exist and
+   * belong to `toWorkspace`; otherwise the relay is declined. Absent ⇒ the
+   * default routing (stable per-origin relay session for assistant/code, channel
+   * lane for telegram, worker/master route for WhatsApp).
    */
   toSession?: string
   intent: string
@@ -1930,13 +1957,9 @@ export interface AgentCommRelayInput {
    *  gets an async reply-back). */
   expectReply?: boolean
   /**
-   * Start a FRESH dedicated session on the target instead of reusing the ongoing
-   * per-origin relay thread. This is the ONLY path that deliberately creates a
-   * new target session (e.g. "start a new reel project"), and only when the
-   * caller asks. Default (false/undefined) REUSES one stable thread per origin,
-   * so repeated relays never spawn a session per task. Ignored for a channel
-   * target (telegram/whatsapp), which is addressed by an existing chat, not a
-   * new session.
+   * Start a FRESH dedicated session on the target and return its id (reuse it
+   * with `toSession` for follow-ups). Supported for assistant/code and WhatsApp
+   * master sessions; ignored when `toSession` already names a session.
    */
   newProject?: boolean
 }
@@ -1946,6 +1969,8 @@ export interface AgentCommResult {
   status: AgentCommStatus
   response?: string
   error?: string
+  /** The concrete target session this relay ran in (session-addressed relays). */
+  sessionId?: string
 }
 
 /**
@@ -1958,6 +1983,13 @@ export interface IAgentCommService {
   relay(input: AgentCommRelayInput, signal?: AbortSignal): Promise<AgentCommResult>
   /** Most-recent exchanges (newest first) to seed the UI before live pushes. */
   recent(limit?: number): AgentCommRecord[]
+  /** Discovery: real sessions of a workspace (WhatsApp = master sessions only). */
+  listWorkspaceSessions?(
+    workspace: WorkspaceId,
+    limit?: number
+  ): Promise<
+    Array<{ id: string; title: string; createdAt: number; updatedAt: number; messageCount: number; active?: boolean; master?: boolean }>
+  >
 }
 
 export interface ISessionService {
@@ -2020,6 +2052,12 @@ export interface ISessionService {
   /** Persisted session assigned to a logical conversation key such as
    * `whatsapp#<jid>`. This is what preserves per-contact identity on restart. */
   sessionForConversation(key: string): string | undefined
+  /** Latest logical conversation key bound to one session, or undefined. */
+  conversationForSession?(sessionId: string): string | undefined
+  /** Sessions bound under a conversation-key prefix for a workspace, newest activity first. */
+  listConversationSessions?(workspace: WorkspaceId, keyPrefix: string): ConversationSessionBinding[]
+  /** Update a session's base title (auto-title / master-session first message). */
+  setTitle?(sessionId: string, title: string): void
   /** Assign a logical conversation key to one durable session. */
   bindConversation(key: string, sessionId: string, workspace: WorkspaceId): void
   messages(sessionId: string): SessionMessage[]
@@ -2124,6 +2162,16 @@ export interface ISessionService {
  * workspace's single "active session" slot, and its creation is announced on
  * `session:childCreated` rather than the context-wiping `session:created`.
  */
+export interface ConversationSessionBinding {
+  conversationKey: string
+  sessionId: string
+  workspace: WorkspaceId
+  updatedAt: number
+  messageCount: number
+  lastActivityAt: number
+  session: SessionEntry
+}
+
 export interface NewSessionOptions {
   parentSessionId?: string
   /** The subagent's id within its run. */
@@ -2155,6 +2203,12 @@ export interface SessionPersistence {
   latestForWorkspace(workspace: WorkspaceId): string | undefined
   /** Durable logical-conversation lookup (for per-contact/channel continuity). */
   sessionForConversation(key: string): string | undefined
+  /** Latest logical conversation key bound to one session, or undefined. */
+  conversationForSession?(sessionId: string): string | undefined
+  /** Sessions bound under a conversation-key prefix for a workspace, newest activity first. */
+  listConversationSessions?(workspace: WorkspaceId, keyPrefix: string): ConversationSessionBinding[]
+  /** Update a session's base title. */
+  setTitle?(sessionId: string, title: string): void
   /** Atomically create or replace a logical-conversation binding. */
   bindConversation(key: string, sessionId: string, workspace: WorkspaceId): void
   getSession(id: string): SessionEntry | undefined

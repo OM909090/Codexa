@@ -21,6 +21,8 @@ export interface RelayRunResult {
   ok: boolean
   text: string
   error?: string
+  /** Absolute file paths the run produced/fetched (handed back to the requester). */
+  artifacts?: string[]
 }
 
 /** How the gateway starts work. {@link createWaRelayTransport} implements it over the
@@ -33,7 +35,14 @@ export interface WaRelayTransport {
   ): { started: Promise<string>; done: Promise<RelayRunResult> }
   runMaster(
     prompt: string,
-    opts: { relayId: string; displayText: string }
+    opts: {
+      relayId: string
+      displayText: string
+      /** Addressed master session (`ws:whatsapp-<uuid>`); absent ⇒ stable per-origin relay session. */
+      sessionId?: string
+      fromWorkspace?: string
+      fromSession?: string
+    }
   ): { started: Promise<string>; done: Promise<RelayRunResult> }
 }
 
@@ -47,6 +56,8 @@ export interface RelaySubmission {
   /** The chat this request is for (explicit, or adopted by the hub). */
   recipientJid?: string
   recipientName?: string
+  /** Explicit WhatsApp MASTER session id to run the relay in (whatsapp route only). */
+  targetSessionId?: string
   taskType?: WaRelayTaskType
   commId?: string
   idempotencyKey?: string
@@ -80,6 +91,7 @@ export class WhatsAppRelayGateway {
       requestedBy: req.requestedBy ?? 'owner',
       ...(req.recipientJid ? { recipientJid: req.recipientJid } : {}),
       ...(req.recipientName ? { recipientName: req.recipientName } : {}),
+      ...(req.targetSessionId ? { targetSessionId: req.targetSessionId } : {}),
       taskType: req.taskType ?? 'message',
       instruction: req.intent,
       files: req.files ?? [],
@@ -135,7 +147,10 @@ export class WhatsAppRelayGateway {
     })
     const run = this.transport.runMaster(prompt, {
       relayId,
-      displayText: `[relay from ${relay.fromWorkspace}] ${relay.instruction.slice(0, 200)}`
+      displayText: `[relay from ${relay.fromWorkspace}] ${relay.instruction.slice(0, 200)}`,
+      ...(relay.targetSessionId ? { sessionId: relay.targetSessionId } : {}),
+      fromWorkspace: relay.fromWorkspace,
+      ...(relay.fromSession ? { fromSession: relay.fromSession } : {})
     })
     return this.track(relay, run)
   }
@@ -151,7 +166,10 @@ export class WhatsAppRelayGateway {
         void err
         return undefined
       })
-    const finished = run.done.then((r) => this.settle(relay, r))
+    const finished = run.done.then((r) => {
+      const settled = this.settle(relay, r)
+      return r.artifacts && r.artifacts.length > 0 ? { ...settled, artifacts: [...r.artifacts] } : settled
+    })
     return { kind: 'running', relay: this.master.getRelay(relayId) ?? relay, finished }
   }
 
@@ -203,15 +221,14 @@ export function createWaRelayTransport(bridge: {
     opts: { origin?: string; relayId?: string }
   ): {
     started: Promise<string>
-    done: Promise<{ status: string; result?: string; error?: string } | null>
+    done: Promise<{ status: string; result?: string; error?: string; artifacts?: string[] } | null>
   }
   runMasterTask(
     prompt: string,
-    opts: { displayText: string }
-  ): {
-    started: Promise<string>
-    done: Promise<{ status: 'done' | 'error' | 'timeout'; text: string; error?: string }>
-  }
+    opts: { displayText: string; sessionId?: string; originKey?: string }
+  ):
+    | { started: Promise<string>; done: Promise<{ status: 'done' | 'error' | 'timeout'; text: string; error?: string; artifacts?: string[] }> }
+    | Promise<{ started: Promise<string>; done: Promise<{ status: 'done' | 'error' | 'timeout'; text: string; error?: string; artifacts?: string[] }> }>
 }): WaRelayTransport {
   return {
     assignWorker(jid, instruction, opts) {
@@ -220,15 +237,41 @@ export function createWaRelayTransport(bridge: {
         started: r.started,
         done: r.done.then((t) => {
           const ok = t?.status === 'completed'
-          return { ok, text: t?.result ?? '', ...(ok ? {} : { error: t?.error ?? 'the worker did not complete the task' }) }
+          return {
+            ok,
+            text: t?.result ?? '',
+            ...(ok ? {} : { error: t?.error ?? 'the worker did not complete the task' }),
+            ...(t?.artifacts && t.artifacts.length > 0 ? { artifacts: [...t.artifacts] } : {})
+          }
         })
       }
     },
     runMaster(prompt, opts) {
-      const r = bridge.runMasterTask(prompt, { displayText: opts.displayText })
+      const originKey = `${opts.fromWorkspace ?? 'workspace'}:${opts.fromSession ?? opts.relayId}`
+      const runP = Promise.resolve()
+        .then(() =>
+          bridge.runMasterTask(prompt, {
+            displayText: opts.displayText,
+            ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+            originKey
+          })
+        )
+        .catch((err) => ({
+          started: Promise.reject(err instanceof Error ? err : new Error(String(err))),
+          done: Promise.resolve({
+            status: 'error' as const,
+            text: '',
+            error: err instanceof Error ? err.message : String(err)
+          })
+        }))
       return {
-        started: r.started,
-        done: r.done.then((o) => ({ ok: o.status === 'done', text: o.text, ...(o.error ? { error: o.error } : {}) }))
+        started: runP.then((r) => r.started),
+        done: runP.then((r) => r.done).then((o) => ({
+          ok: o.status === 'done',
+          text: o.text,
+          ...(o.error ? { error: o.error } : {}),
+          ...(o.artifacts && o.artifacts.length > 0 ? { artifacts: [...o.artifacts] } : {})
+        }))
       }
     }
   }

@@ -390,7 +390,7 @@ export class DatabaseService implements IDatabaseService {
     // (shadowed by idx_messages_session_created), and stop creating deprecated
     // ukg_memory_index on fresh installs.
     // 46: nullable usage provenance. Historical rows have no reliable source tag.
-    const SCHEMA_VERSION = 46
+    const SCHEMA_VERSION = 47
     /**
      * Schema version the one-off post-migration VACUUM belongs to.
      *
@@ -1762,6 +1762,7 @@ export class DatabaseService implements IDatabaseService {
           route             TEXT,
           agent_task_id     TEXT,
           comm_id           TEXT,
+          target_session    TEXT,
           created_at        INTEGER NOT NULL,
           updated_at        INTEGER NOT NULL,
           result            TEXT,
@@ -1807,6 +1808,9 @@ export class DatabaseService implements IDatabaseService {
           )
         }
       }
+      // 46 → 47: relay target master session (nullable; absent ⇒ stable
+      // per-origin relay master session).
+      this.addColumnIfMissing('wa_relays', 'target_session', 'TEXT')
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
     }
     })

@@ -24,6 +24,14 @@ Collaborative mode uses audit dossiers, planner council, review/refinement, free
 
 The main role has a small direct set. The worker policy checks messaging/computer grants and disallows recursive live delegation, typed team launch and control, installation and scheduling. Project write authority is reflected in sandbox roots. A task waits for its directories before entering the loop. If cancellation occurs in that interval, the supervisor now emits a terminal event for the still-bound child and releases resources even though the loop never started. Liveness distinguishes streaming, tool waits, provider retries, resource/parent waits and stalls. Shutdown/interruption is not a completed task.
 
+## Team budgets and report depth
+
+Both schedulers inherit a team budget sized at launch from the per-member ceilings (2M tokens / 500 steps per member attempt, scaled by team size, capped at 8 members' worth) and summed across ALL member attempts. Launch can override either ceiling; `0` or `unlimitedBudget` removes the ceiling entirely. For an unlimited-budget team, member runs also get no per-run token/step ceiling and do not charge or trip the parent session's token budget, so no limit stops them working on the goal.
+
+When a limited team spends its budget, `exhaustBudget` aborts running members and cancels pending/holding ones; their own sessions (brief, tool calls, results) are kept. The lead can call `set_team_budget` at any time to raise/lower a ceiling or remove both (`unlimited: true`). Raising a spent budget clears the exhausted state and, by default (`resume: true`), resumes the stopped members in their own sessions from where they stopped; collaborative members that were merely holding return to hold so phase gates drive them normally. `resume: false` only adjusts the ceiling.
+
+Team members request the provider's full `maxOutputTokens` (`requestMaxOutput: true`) and their final reports are stored up to 64k chars and passed untruncated through completion reports, lead notices and `check_subagents`; collaborative completion reports include full lead, verifier and worker reports (and worker dossiers when distinct). The member handoff prompt requires the deepest concrete report the model can produce.
+
 ## Local proof
 
 `team-service.test.ts` exercises absent, denied and approved verification with disposable directories; `collaborative-mode.test.ts` checks that reported success does not manufacture item verification. `live-liveness.test.ts` waits for actual worker startup and asserts exactly one early-cancel terminal event with no execution; `live-runtime.test.ts` covers role grants. No distributed scheduling, real simultaneous remote writes, multi-host lock or end-to-end desktop restart guarantee is claimed.

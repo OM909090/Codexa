@@ -46,13 +46,19 @@ function budgetLine(team: TeamView): string | null {
   if (!b) return null
   const tokens = team.members.reduce((s, m) => s + (m.tokens.input || 0) + (m.tokens.output || 0), 0)
   const steps = team.members.reduce((s, m) => s + (m.toolCalls || 0), 0)
-  const pctT = Math.floor((tokens / Math.max(1, b.maxTokens)) * 100)
-  const pctS = Math.floor((steps / Math.max(1, b.maxSteps)) * 100)
-  const state = b.exhausted ? ` — EXHAUSTED (${b.exhaustedBy ?? 'budget'})` : pctT >= 80 || pctS >= 80 ? ' — ⚠ over 80% used' : ''
-  return (
-    `**Budget (whole team, all attempts):** ${tokens.toLocaleString()} / ${b.maxTokens.toLocaleString()} tokens (${pctT}%), ` +
-    `${steps.toLocaleString()} / ${b.maxSteps.toLocaleString()} steps (${pctS}%)${state}`
-  )
+  const finiteTokens = b.maxTokens > 0
+  const finiteSteps = b.maxSteps > 0
+  const pctT = finiteTokens ? Math.floor((tokens / b.maxTokens) * 100) : 0
+  const pctS = finiteSteps ? Math.floor((steps / b.maxSteps) * 100) : 0
+  const over80 = !b.exhausted && ((finiteTokens && pctT >= 80) || (finiteSteps && pctS >= 80))
+  const state = b.exhausted ? ` — EXHAUSTED (${b.exhaustedBy ?? 'budget'})` : over80 ? ' — ⚠ over 80% used' : ''
+  const tokenPart = finiteTokens
+    ? `${tokens.toLocaleString()} / ${b.maxTokens.toLocaleString()} tokens (${pctT}%)`
+    : `${tokens.toLocaleString()} tokens (unlimited)`
+  const stepPart = finiteSteps
+    ? `${steps.toLocaleString()} / ${b.maxSteps.toLocaleString()} steps (${pctS}%)`
+    : `${steps.toLocaleString()} steps (unlimited)`
+  return `**Budget (whole team, all attempts):** ${tokenPart}, ${stepPart}${state}`
 }
 
 export function renderTasks(team: TeamView): string {

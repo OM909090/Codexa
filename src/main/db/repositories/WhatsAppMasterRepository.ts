@@ -104,6 +104,7 @@ interface RelayRow {
   route: string | null
   agent_task_id: string | null
   comm_id: string | null
+  target_session: string | null
   created_at: number
   updated_at: number
   result: string | null
@@ -224,6 +225,7 @@ function toRelay(r: RelayRow): WaRelay {
     ...(r.route === 'worker' || r.route === 'master' ? { route: r.route } : {}),
     ...(r.agent_task_id ? { agentTaskId: r.agent_task_id } : {}),
     ...(r.comm_id ? { commId: r.comm_id } : {}),
+    ...(r.target_session ? { targetSessionId: r.target_session } : {}),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     ...(r.result ? { result: r.result } : {}),
@@ -313,6 +315,7 @@ export interface RelayPatch {
   route?: 'worker' | 'master' | null
   agentTaskId?: string | null
   commId?: string | null
+  targetSessionId?: string | null
   result?: string | null
   error?: string | null
   requiresApproval?: boolean
@@ -328,6 +331,7 @@ const RELAY_COLUMNS: Record<keyof RelayPatch, string> = {
   route: 'route',
   agentTaskId: 'agent_task_id',
   commId: 'comm_id',
+  targetSessionId: 'target_session',
   result: 'result',
   error: 'error',
   requiresApproval: 'requires_approval',
@@ -551,10 +555,10 @@ export class WhatsAppMasterRepository {
         `INSERT OR IGNORE INTO wa_relays (id, idempotency_key, from_workspace, from_session, from_task_id, requested_by,
                                           recipient_jid, recipient_name, task_type, instruction, context, files_json,
                                           priority, requires_approval, approval_reason, status, created_at, updated_at,
-                                          sends_json)
+                                          sends_json, target_session)
          VALUES (@id, @key, @from_workspace, @from_session, @from_task_id, @requested_by, @recipient_jid, @recipient_name,
                  @task_type, @instruction, @context, @files_json, @priority, @requires_approval, @approval_reason,
-                 @status, @created_at, @updated_at, '[]')`
+                 @status, @created_at, @updated_at, '[]', @target_session)`
       )
       .run({
         id: r.id,
@@ -574,7 +578,8 @@ export class WhatsAppMasterRepository {
         approval_reason: r.approvalReason ?? null,
         status: r.status,
         created_at: r.createdAt,
-        updated_at: r.updatedAt
+        updated_at: r.updatedAt,
+        target_session: r.targetSessionId ?? null
       })
     const row = this.db.prepare(`SELECT * FROM wa_relays WHERE idempotency_key = ?`).get(r.idempotencyKey) as RelayRow
     return { relay: toRelay(row), created: info.changes === 1 }

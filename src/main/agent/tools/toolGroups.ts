@@ -49,7 +49,7 @@ export const LAZY_GROUPS: ReadonlyArray<{ id: LazyGroupId; label: string; summar
   { id: 'computer', label: 'desktop apps', summary: 'native desktop control in the background (Cua Driver) — computer_use_start, then mcp__cua-driver__*' },
   { id: 'video', label: 'Remotion renders', summary: 'Remotion motion-graphics renders — remotion_start, then mcp__remotion-studio__*' },
   { id: 'documents', label: 'PDF/DOCX, whiteboard, artifacts', summary: 'create/read PDF and DOCX, the whiteboard, shared artifacts' },
-  { id: 'team', label: 'subagent teams', summary: 'spawn_subagents, launch_collaborative_team, check/message/resume/stop_subagents' },
+  { id: 'team', label: 'subagent teams', summary: 'spawn_subagents, launch_collaborative_team, check/message/resume/stop_subagents, set_team_budget, model pickers' },
   { id: 'memory', label: 'memory library curation', summary: 'create_book, add_chapter, supersede_fact, open/review/resolve_branch, restructure_chapter' },
   { id: 'extras', label: 'scheduling, speech, calls, issue reports', summary: 'schedule_wake, report_issue, transcribe_audio, synthesize_speech, request_human_voice_call, verify_knowledge' },
   { id: 'skills', label: 'skill marketplace', summary: 'install NEW skills — search_skill_marketplace, install_marketplace_skill, discover_skill_repos, install_skill_repo' },
@@ -117,10 +117,13 @@ const SKILL_GROWTH_TOOLS: ReadonlySet<string> = new Set([
 const TEAM_TOOLS: ReadonlySet<string> = new Set([
   'spawn_subagents',
   'launch_collaborative_team',
+  'list_subagent_models',
+  'set_subagent_model',
   'check_subagents',
   'message_subagents',
   'resume_subagents',
   'stop_subagents',
+  'set_team_budget',
   'team_approve_declaration',
   'team_reject_declaration'
 ])

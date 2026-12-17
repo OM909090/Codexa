@@ -136,8 +136,10 @@ export function buildRelayPrompt(input: {
     `Request:\n${clip(input.instruction, 4_000)}${files}`,
     [
       'How to handle it:',
-      '• Questions (find / summarize / who said what): answer from wa_master_search / wa_master_message_context results, with citations.',
-      '• A message to someone: identify the person with wa_master_chats; if exactly one chat matches, wa_master_assign_task to its worker. ' +
+      '• Questions (find / summarize / who said what): answer from wa_master_search / wa_master_message_context results, with citations. ' +
+        'If the answer includes a file/media item, fetch it with wa_master_get_media and include its path in your report (the file is returned to the requester automatically).',
+      '• A message to someone: identify the person with wa_master_chats; if exactly one chat matches, wa_master_assign_task to its worker ' +
+        `with relay_id "${input.relayId}" and include the exact file path(s) above in the instruction so the bridge scopes them into that chat's folder. ` +
         'If several match or none does, do NOT guess — report the candidates back.',
       `• Your FINAL text is the report returned to the ${input.fromWorkspace} agent.`
     ].join('\n')

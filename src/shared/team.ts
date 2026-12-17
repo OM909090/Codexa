@@ -1,4 +1,5 @@
 import type { WorkspaceId } from './types'
+import type { ReasoningEffort } from './settings'
 
 /**
  * SUBAGENT TEAMS & COLLABORATIVE MODE — the shared contract between TeamService (main),
@@ -185,6 +186,12 @@ export interface TeamMemberView {
   name: string
   role: string
   brief: string
+  /** Explicit per-member model override. Absent means inherit the team/parent model. */
+  requestedModel?: string
+  /** Model currently resolved for this member, including inherited selection. */
+  effectiveModel?: string
+  modelSource?: 'inherit' | 'team' | 'configured' | 'explicit'
+  reasoningEffort?: ReasoningEffort
   /** Path patterns this member may modify. */
   owns: string[]
   dependsOn: string[]
@@ -351,6 +358,11 @@ export interface TeamView {
   parentSessionId: string
   /** The orchestrator run that launched the team. */
   parentRunId: string
+  /** Parent model captured at launch and refreshed while the parent is active. */
+  inheritedModel?: string
+  /** Optional model applied to members without an explicit per-member override. */
+  defaultModel?: string
+  defaultReasoningEffort?: ReasoningEffort
   /** The `spawn_subagents` or `launch_collaborative_team` tool call that launched it. */
   parentToolId?: string
   createdAt: number
@@ -430,12 +442,18 @@ export interface TeamView {
    * Team-level budget (F2/K2), summed across ALL member attempts — never
    * reset by resume. Defaults are set at launch from the per-run ceilings
    * (2,000,000 tokens / 500 steps per member attempt, scaled by team size
-   * and capped at 8 members' worth); the launch may override either number.
-   * `warnedAt80` / `exhausted` are runtime state, persisted in team.json
-   * so a restart does not reset the spend or the warning.
+   * and capped at 8 members' worth); the launch may override either number,
+   * and 0 means UNLIMITED (no ceiling on that dimension). The lead can change
+   * either ceiling mid-run with `set_team_budget` (including to unlimited);
+   * raising a spent budget clears the exhausted state and resumes the stopped
+   * members in their own sessions. `warnedAt80` / `exhausted` are runtime
+   * state, persisted in team.json so a restart does not reset the spend or
+   * the warning.
    */
   budget?: {
+    /** Maximum tokens across all member attempts; 0 = unlimited. */
     maxTokens: number
+    /** Maximum tool-call steps across all member attempts; 0 = unlimited. */
     maxSteps: number
     warnedAt80?: boolean
     exhausted?: boolean
@@ -495,6 +513,9 @@ export const TEAM_LEAD_TOOL_NAMES = [
   'message_subagents',
   'resume_subagents',
   'stop_subagents',
+  'set_team_budget',
+  'list_subagent_models',
+  'set_subagent_model',
   'team_approve_declaration',
   'team_reject_declaration'
 ] as const

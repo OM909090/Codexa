@@ -112,6 +112,124 @@ describe('subagent team runtime', () => {
     if (policy !== 'approved') expect(verification?.outcome).toBe('failed')
   })
 
+  it('inherits the parent model by default and honors an explicit per-agent model', async () => {
+    const received: Array<{ name: string; model?: string }> = []
+    const svc = build(async (opts) => {
+      received.push({ name: opts.prompt.includes('Task for API') ? 'API' : 'member', model: opts.model })
+      return 'end_turn'
+    }, {
+      listModels: async () => [
+        { id: 'parent-model', name: 'Parent' },
+        { id: 'special-model', name: 'Specialist' }
+      ]
+    })
+    svc.setParentModel('parent-run-model-policy', 'parent-model')
+    const res = await svc.launch({
+      parentRunId: 'parent-run-model-policy',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'Model policy',
+      goal: 'Verify model inheritance',
+      wait: true,
+      agents: [{ ...agents[0]!, model: 'special-model' }]
+    })
+    expect(res.ok).toBe(true)
+    expect(received).toHaveLength(1)
+    expect(received[0]?.model).toBe('special-model')
+    if (res.ok) expect(res.team.members[0]?.modelSource).toBe('explicit')
+
+    const inherited = build(async (opts) => {
+      received.push({ name: 'inherited', model: opts.model })
+      return 'end_turn'
+    }, {
+      listModels: async () => [{ id: 'parent-model', name: 'Parent' }]
+    })
+    inherited.setParentModel('parent-run-inherited', 'parent-model')
+    const inheritedRes = await inherited.launch({
+      parentRunId: 'parent-run-inherited',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'Inherited model',
+      goal: 'Verify parent model fallback',
+      wait: true,
+      agents: [agents[0]!]
+    })
+    expect(inheritedRes.ok).toBe(true)
+    expect(received.at(-1)?.model).toBe('parent-model')
+    if (inheritedRes.ok) expect(inheritedRes.team.members[0]?.modelSource).toBe('inherit')
+  })
+
+  it('applies a live model change at the next subagent generation boundary policy lookup', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const svc = build(async () => {
+      await gate
+      return 'end_turn'
+    }, {
+      listModels: async () => [
+        { id: 'parent-model', name: 'Parent' },
+        { id: 'worker-model', name: 'Worker' }
+      ]
+    })
+    svc.setParentModel('parent-run-switch', 'parent-model')
+    const res = await svc.launch({
+      parentRunId: 'parent-run-switch',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'Live model switch',
+      goal: 'Switch the model without restarting the worker',
+      wait: false,
+      agents: [agents[0]!]
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) { release(); return }
+
+    let runId = ''
+    for (let attempt = 0; attempt < 20 && !runId; attempt++) {
+      runId = svc.get(res.team.teamId)?.members[0]?.runId ?? ''
+      if (!runId) await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(runId).not.toBe('')
+    expect(svc.modelFor(runId)?.model).toBe('parent-model')
+
+    const changed = await svc.setMemberModelInTeam(res.team.teamId, 'api', 'worker-model')
+    expect(changed.ok).toBe(true)
+    expect(svc.modelFor(runId)?.model).toBe('worker-model')
+
+    const restored = await svc.setMemberModelInTeam(res.team.teamId, 'api', 'inherit')
+    expect(restored.ok).toBe(true)
+    expect(svc.modelFor(runId)?.model).toBe('parent-model')
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+  })
+
+  it('uses the configured delegated model only when no team or member override exists', async () => {
+    let receivedModel: string | undefined
+    const svc = build(async (opts) => {
+      receivedModel = opts.model
+      return 'end_turn'
+    }, {
+      getSubagentModel: () => 'special-model',
+      listModels: async () => [
+        { id: 'parent-model', name: 'Parent' },
+        { id: 'special-model', name: 'Specialist' }
+      ]
+    })
+    svc.setParentModel('parent-run-configured', 'parent-model')
+    const res = await svc.launch({
+      parentRunId: 'parent-run-configured',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'Configured delegated model',
+      goal: 'Verify configured model preference',
+      wait: true,
+      agents: [agents[0]!]
+    })
+    expect(res.ok).toBe(true)
+    expect(receivedModel).toBe('special-model')
+    if (res.ok) expect(res.team.members[0]?.modelSource).toBe('configured')
+  })
+
   it('runs members in dependency order and writes the shared documents', async () => {
     const order: string[] = []
     const svc = build(async (opts, emit) => {

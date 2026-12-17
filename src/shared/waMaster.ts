@@ -9,13 +9,39 @@
  * helpers both sides need. No I/O here.
  */
 
-/** The master's own conversation in the `whatsapp` workspace (session key
- *  `whatsapp#wa-master`). Never a WhatsApp JID, so it can never be routed to
- *  a contact and no contact turn can ever land in it. */
+/** The legacy/default master conversation prefix. A master session's
+ *  conversation id is `wa-master:<sessionId>`; the bare `wa-master` is the
+ *  migrated default master session. Never a WhatsApp JID, so it can never be
+ *  routed to a contact and no contact turn can ever land in it. */
 export const WA_MASTER_CONVERSATION_ID = 'wa-master'
 
+/** Conversation id for one real master session in the `whatsapp` workspace. */
+export function waMasterConversationId(sessionId: string): string {
+  return `${WA_MASTER_CONVERSATION_ID}:${sessionId}`
+}
+
+/** True for the legacy `wa-master` conversation and any `wa-master:<session>`
+ *  master-session conversation. */
 export function isMasterConversation(conversationId: string | undefined | null): boolean {
-  return (conversationId ?? '').trim() === WA_MASTER_CONVERSATION_ID
+  const c = (conversationId ?? '').trim()
+  return c === WA_MASTER_CONVERSATION_ID || c.startsWith(`${WA_MASTER_CONVERSATION_ID}:`)
+}
+
+/** The session id encoded in a scoped master conversation id, or undefined. */
+export function waMasterSessionIdFromConversation(conversationId: string | undefined | null): string | undefined {
+  const c = (conversationId ?? '').trim()
+  if (!c.startsWith(`${WA_MASTER_CONVERSATION_ID}:`)) return undefined
+  const rest = c.slice(WA_MASTER_CONVERSATION_ID.length + 1).trim()
+  return rest || undefined
+}
+
+/** True when a memory/tool scope key (`<workspace>#<conversationId>`) names a
+ *  WhatsApp master conversation (legacy `wa-master` or `wa-master:<sid>`). */
+export function isMasterScopeKey(scopeKey: string | undefined | null): boolean {
+  const s = (scopeKey ?? '').trim()
+  if (!s) return false
+  const hash = s.indexOf('#')
+  return hash >= 0 && isMasterConversation(s.slice(hash + 1))
 }
 
 export interface OwnerPrivilegeInput {
@@ -37,7 +63,7 @@ export function isOwnerPrivilegedInput(input: OwnerPrivilegeInput | null | undef
   const convId = typeof input.__conversationId === 'string' ? input.__conversationId : undefined
   if (isMasterConversation(convId)) return true
   const scope = typeof input.__scope === 'string' ? input.__scope.trim() : ''
-  return scope === `whatsapp#${WA_MASTER_CONVERSATION_ID}` || scope.endsWith(`#${WA_MASTER_CONVERSATION_ID}`)
+  return isMasterScopeKey(scope)
 }
 
 export type WaWorkerStatus =
@@ -200,10 +226,15 @@ export interface WaRelay {
   route?: 'worker' | 'master'
   agentTaskId?: string
   commId?: string
+  /** Master session this relay was addressed to (whatsapp only); absent ⇒ the
+   *  gateway's stable per-origin relay master session. */
+  targetSessionId?: string
   createdAt: number
   updatedAt: number
   result?: string
   error?: string
+  /** Runtime-only artifact paths produced by this relay's turn (not persisted). */
+  artifacts?: string[]
   sends: WaRelaySend[]
 }
 

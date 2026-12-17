@@ -77,6 +77,8 @@ export interface LedgerParts {
   contextWindow: number
   /** Calibrated whole-context size at which compaction fires. */
   compactionThreshold: number
+  /** Effective model used for the next generation; keeps the meter model-aware before usage arrives. */
+  model?: string
 }
 
 interface LedgerEntry extends PersistedContextLedger {
@@ -189,6 +191,16 @@ export class ContextLedger {
   /** Build (and remember) a reading from this turn's local measurement. */
   measure(scope: string, parts: LedgerParts, sessionId?: string, sessionBudget?: { spent: number; budget: number }): ContextState {
     const e = this.entry(scope)
+    if (parts.model && e.model !== parts.model) {
+      // A model switch changes both the denominator and tokenizer calibration.
+      // Reset to a learned prior for the selected model (or 1.0) before this
+      // reading, rather than showing the old model until the next usage event.
+      e.calibration = this.modelPrior.get(parts.model) ?? 1
+      e.calibrated = false
+      e.samples = 0
+      e.model = parts.model
+      this.currentModel = parts.model
+    }
     if (sessionId) {
       // A scope rebound to a DIFFERENT session starts its budget at zero: the
       // spent total belongs to the old session, and a new session (different

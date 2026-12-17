@@ -3,6 +3,8 @@ import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { parseSessionWorkspace, sessionIdForScopeKey, type AgentEvent, type ChatMessage, type WorkspaceId } from '@shared/types'
+import type { ModelInfo } from '@shared/ipc'
+import type { ReasoningEffort } from '@shared/settings'
 import { createLogger } from '@shared/logger'
 import { swallow } from '@shared/swallow'
 import { matchesPattern, normalizeOwnershipPath, type FileOwnership } from '@shared/fileOwnership'
@@ -19,6 +21,7 @@ import {
   parseStringArray,
   teamUpdateHeader,
   type CodeExecMode,
+  type CollabHoldState,
   type CollabPhase,
   type CollabPlanItem,
   type CollabReviewVote,
@@ -148,6 +151,10 @@ export interface TeamAgentSpec {
   name: string
   role?: string
   task: string
+  /** Explicit model id from the active provider's chat-model catalog. */
+  model?: string
+  /** Optional reasoning-effort override for this member. */
+  reasoningEffort?: ReasoningEffort
   owns?: string[]
   dependsOn?: string[]
   /** Structured "done" criteria: what "done" looks like (required for code-workspace teams). */
@@ -166,6 +173,10 @@ export interface LaunchTeamInput {
   workspace: WorkspaceId
   title: string
   goal: string
+  /** Optional model override inherited by members that omit `model`. */
+  defaultModel?: string
+  /** Optional reasoning override inherited by members that omit one. */
+  defaultReasoningEffort?: ReasoningEffort
   isolation?: TeamIsolation
   mode?: CodeExecMode
   agents?: TeamAgentSpec[]
@@ -179,10 +190,17 @@ export interface LaunchTeamInput {
    * Team-level budget overrides (F2/K2), summed across ALL member attempts.
    * Absent ⇒ the launch default: per-attempt ceiling (2M tokens / 500 steps)
    * scaled by team size, capped at 8 members' worth (16M tokens / 4,000
-   * steps). Must be a positive integer when given.
+   * steps). Must be a non-negative integer when given; 0 = UNLIMITED (no
+   * ceiling on that dimension).
    */
   teamTokenBudget?: number
   teamStepBudget?: number
+  /**
+   * Launch with NO token or step ceiling at all (overrides teamTokenBudget /
+   * teamStepBudget): members run as long as the goal needs. Raising a spent
+   * budget later with set_team_budget can also switch the team to unlimited.
+   */
+  unlimitedBudget?: boolean
   /**
    * Per-member idle timeout in minutes for the watchdog (F8). Absent ⇒ 15.
    * A running member with no tool call and no team_update / board activity
@@ -197,12 +215,35 @@ export interface LaunchTeamInput {
   wait?: boolean
 }
 
+const REASONING_EFFORT_VALUES: readonly ReasoningEffort[] = ['off', 'low', 'medium', 'high', 'xhigh', 'max']
+
+function asReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  return typeof value === 'string' && REASONING_EFFORT_VALUES.includes(value as ReasoningEffort)
+    ? (value as ReasoningEffort)
+    : undefined
+}
+
 export type LaunchTeamResult = { ok: true; team: TeamView; report: string } | { ok: false; error: string }
 
 export interface ResumeMemberInput {
   teamId: string
   agentId?: string
   instruction?: string
+  by?: 'owner' | 'orchestrator' | 'system'
+}
+
+export interface AdjustTeamBudgetInput {
+  /** New whole-team token ceiling; 0 = unlimited. Omit to leave unchanged. */
+  teamTokenBudget?: number
+  /** New whole-team step ceiling; 0 = unlimited. Omit to leave unchanged. */
+  teamStepBudget?: number
+  /** Remove both ceilings (overrides teamTokenBudget / teamStepBudget). */
+  unlimited?: boolean
+  /**
+   * When the team was budget-exhausted and the new ceilings leave headroom,
+   * resume the stopped members in their own sessions (default true).
+   */
+  resume?: boolean
   by?: 'owner' | 'orchestrator' | 'system'
 }
 
@@ -220,6 +261,10 @@ export interface TeamServiceDeps {
   /** The open project ('' or the home dir ⇒ none). */
   getProjectRoot: () => string
   homeDir: string
+  /** Provider catalog used to reject invalid/non-chat model assignments. */
+  listModels?: () => Promise<ModelInfo[]>
+  /** Optional delegated-model preference from settings; empty means inherit the parent. */
+  getSubagentModel?: () => string
   /** A workspace's data folder (tests point it at a tmpdir). */
   workspaceDir?: (ws: WorkspaceId) => string
   /** Concurrent members per team. */
@@ -262,6 +307,18 @@ interface MemberRec extends TeamMemberView {
   queuedPrompt?: string
   /** Set when a running worker is paused into holding so Planners can process a parent update. */
   holdOnAbort?: boolean
+  /**
+   * Pre-exhaustion state of a pending/holding member cancelled by a team-budget
+   * stop (runtime only). When the budget is raised and the team resumes, a
+   * collaborative member that was merely holding returns to that held stage
+   * instead of being woken mid-phase. Cleared on resume/start.
+   */
+  budgetPausedFrom?: {
+    status: 'pending' | 'holding'
+    holdState?: CollabHoldState
+    stage: string
+    queuedPrompt?: string
+  }
   /** Set during Phase 6 Mobilize when Lead invites this worker to join & confirm contracts. */
   invitedToMobilize?: boolean
   /** Set when a holding worker is woken solely to answer a Planner drill-down query. */
@@ -358,6 +415,8 @@ export class TeamService implements ITeamRunHooks {
   private readonly runs = new Map<string, { teamId: string; agentId: string }>()
   private readonly controllers = new Map<string, AbortController>()
   private readonly loadedWorkspaces = new Set<WorkspaceId>()
+  /** Current effective model of each live parent run; children inherit live changes. */
+  private readonly parentModels = new Map<string, string>()
   private readonly unsubs: Array<() => void> = []
   private readonly now: () => number
 
@@ -413,6 +472,13 @@ export class TeamService implements ITeamRunHooks {
     if (rawSpecs.length === 0) return { ok: false, error: 'List at least one agent.' }
     if (rawSpecs.length > TEAM_MAX_MEMBERS) return { ok: false, error: `At most ${TEAM_MAX_MEMBERS} agents per team.` }
 
+    const configuredModel = this.configuredSubagentModel()
+    const configuredModelError = await this.validateModel(configuredModel)
+    if (configuredModelError) return { ok: false, error: `Configured subagent model: ${configuredModelError}` }
+    const defaultModel = String(input.defaultModel ?? '').trim()
+    const modelError = await this.validateModel(defaultModel)
+    if (modelError) return { ok: false, error: modelError }
+
     const isolation: TeamIsolation = input.isolation === 'worktree' ? 'worktree' : 'shared'
     const project = input.workspace === 'code' ? this.projectRoot() : ''
     if (isolation === 'worktree' && (!project || !this.deps.createWorktree)) {
@@ -436,6 +502,10 @@ export class TeamService implements ITeamRunHooks {
       const acceptance = String(s?.acceptance ?? '').trim()
       const verifyCommand = String(s?.verify_command ?? s?.verifyCommand ?? '').trim()
       const doneFiles = parseStringArray(s?.files).map((f) => String(f).trim()).filter(Boolean)
+      const requestedModel = String(s?.model ?? '').trim()
+      const memberModelError = await this.validateModel(requestedModel)
+      if (memberModelError) errors.push(`agent "${name || i + 1}": ${memberModelError}`)
+      const reasoningEffort = asReasoningEffort(s?.reasoning_effort ?? s?.reasoningEffort)
       // Structured briefs (F9): code-workspace teams must state what "done" looks
       // like and how to verify it — a vague brief is rejected, not silently accepted.
       if (input.workspace === 'code') {
@@ -460,6 +530,8 @@ export class TeamService implements ITeamRunHooks {
         name: name || agentId,
         role: String(s?.role ?? '').trim().slice(0, 80) || 'Subagent',
         brief: task,
+        ...(requestedModel ? { requestedModel, modelSource: 'explicit' as const } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
         ...(acceptance ? { acceptance } : {}),
         ...(verifyCommand ? { verifyCommand } : {}),
         ...(doneFiles.length > 0 ? { expectedFiles: doneFiles } : {}),
@@ -512,11 +584,12 @@ export class TeamService implements ITeamRunHooks {
     if (cyc) errors.push(`dependency cycle: ${cyc.join(' → ')}`)
     // F2/F8 — launch-configurable budget + idle timeout. Invalid values are
     // refused with the rest of the plan errors, never silently clamped.
-    if (input.teamTokenBudget !== undefined && (!Number.isInteger(input.teamTokenBudget) || input.teamTokenBudget <= 0)) {
-      errors.push('team_token_budget must be a positive integer (tokens for the whole team, across all member attempts)')
+    // 0 = UNLIMITED (no ceiling on that dimension).
+    if (input.teamTokenBudget !== undefined && (!Number.isInteger(input.teamTokenBudget) || input.teamTokenBudget < 0)) {
+      errors.push('team_token_budget must be a non-negative integer (tokens for the whole team, across all member attempts; 0 = unlimited)')
     }
-    if (input.teamStepBudget !== undefined && (!Number.isInteger(input.teamStepBudget) || input.teamStepBudget <= 0)) {
-      errors.push('team_step_budget must be a positive integer (tool-call steps for the whole team, across all member attempts)')
+    if (input.teamStepBudget !== undefined && (!Number.isInteger(input.teamStepBudget) || input.teamStepBudget < 0)) {
+      errors.push('team_step_budget must be a non-negative integer (tool-call steps for the whole team, across all member attempts; 0 = unlimited)')
     }
     if (
       input.memberIdleTimeoutMinutes !== undefined &&
@@ -552,7 +625,7 @@ export class TeamService implements ITeamRunHooks {
     }
 
     const isWait = input.wait === true
-    const defaultBudget = this.defaultTeamBudget(members.length)
+    const launchBudget = this.initialTeamBudget(input, members.length)
     const t: TeamState = {
       teamId,
       title,
@@ -561,6 +634,9 @@ export class TeamService implements ITeamRunHooks {
       parentSessionId,
       parentRunId: input.parentRunId,
       parentMemKey: input.memKey,
+      ...(this.parentModels.get(input.parentRunId) ? { inheritedModel: this.parentModels.get(input.parentRunId) } : {}),
+      ...(defaultModel ? { defaultModel } : {}),
+      ...(asReasoningEffort(input.defaultReasoningEffort) ? { defaultReasoningEffort: asReasoningEffort(input.defaultReasoningEffort) } : {}),
       background: !isWait,
       mode: 'default',
       ...(input.parentToolId ? { parentToolId: input.parentToolId } : {}),
@@ -570,10 +646,8 @@ export class TeamService implements ITeamRunHooks {
       ...(input.allowUnscopedWrites ? { allowUnscopedWrites: true } : {}),
       // F2 — the team budget lives on the record from launch, so it is
       // persisted (team.json) and summed across attempts; resume never resets it.
-      budget: {
-        maxTokens: input.teamTokenBudget ?? defaultBudget.maxTokens,
-        maxSteps: input.teamStepBudget ?? defaultBudget.maxSteps
-      },
+      // A ceiling of 0 means unlimited (see initialTeamBudget).
+      budget: launchBudget,
       ...(input.memberIdleTimeoutMinutes !== undefined ? { memberIdleTimeoutMinutes: input.memberIdleTimeoutMinutes } : {}),
       ...(project ? { projectRoot: project } : {}),
       dir: teamDir,
@@ -634,7 +708,7 @@ export class TeamService implements ITeamRunHooks {
       `Team folder: ${t.dir}`,
       'The agents are running in parallel now. You and the agents can work simultaneously.',
       'You will receive progress reports as each agent finishes (or when they need your help).',
-      `Budget (whole team, across all attempts): ${this.budgetLine(rec)} — members stop and no new member starts once it is spent; warned at 80%.`,
+      `Budget (whole team, across all attempts): ${this.budgetLine(rec)}${this.budgetNote(rec)}`,
       'Use check_subagents to inspect their status, message_subagents to guide them, or resume_subagents if any stop.',
       ...(input.allowUnscopedWrites
         ? ['Unscoped writes explicitly allowed by launch: this team declared no ownership, so members may write any project file.']
@@ -668,12 +742,19 @@ export class TeamService implements ITeamRunHooks {
     const title = (input.title ?? '').trim().slice(0, 80) || 'Collaborative Team'
     const goal = (input.goal ?? '').trim()
     if (!goal) return { ok: false, error: 'Give the collaborative team a clear goal.' }
+    const configuredModel = this.configuredSubagentModel()
+    const configuredModelError = await this.validateModel(configuredModel)
+    if (configuredModelError) return { ok: false, error: `Configured subagent model: ${configuredModelError}` }
+    const defaultModel = String(input.defaultModel ?? '').trim()
+    const modelError = await this.validateModel(defaultModel)
+    if (modelError) return { ok: false, error: modelError }
     // F2/F8 — same launch-configurable budget + idle timeout as default teams.
-    if (input.teamTokenBudget !== undefined && (!Number.isInteger(input.teamTokenBudget) || input.teamTokenBudget <= 0)) {
-      return { ok: false, error: 'team_token_budget must be a positive integer (tokens for the whole team, across all member attempts).' }
+    // 0 = UNLIMITED (no ceiling on that dimension).
+    if (input.teamTokenBudget !== undefined && (!Number.isInteger(input.teamTokenBudget) || input.teamTokenBudget < 0)) {
+      return { ok: false, error: 'team_token_budget must be a non-negative integer (tokens for the whole team, across all member attempts; 0 = unlimited).' }
     }
-    if (input.teamStepBudget !== undefined && (!Number.isInteger(input.teamStepBudget) || input.teamStepBudget <= 0)) {
-      return { ok: false, error: 'team_step_budget must be a positive integer (tool-call steps for the whole team, across all member attempts).' }
+    if (input.teamStepBudget !== undefined && (!Number.isInteger(input.teamStepBudget) || input.teamStepBudget < 0)) {
+      return { ok: false, error: 'team_step_budget must be a non-negative integer (tool-call steps for the whole team, across all member attempts; 0 = unlimited).' }
     }
     if (
       input.memberIdleTimeoutMinutes !== undefined &&
@@ -692,8 +773,15 @@ export class TeamService implements ITeamRunHooks {
       name: String(a.name ?? '').trim(),
       role: String(a.role ?? '').trim(),
       owns: parseStringArray(a.owns),
-      task: String(a.task ?? '').trim()
+      task: String(a.task ?? '').trim(),
+      model: String(a.model ?? '').trim(),
+      reasoningEffort: asReasoningEffort(a.reasoning_effort ?? a.reasoningEffort)
     }))
+    for (const area of rawAreas) {
+      const areaModelError = await this.validateModel(area.model)
+      if (areaModelError) return { ok: false, error: `Area "${area.name || 'unnamed'}": ${areaModelError}` }
+    }
+    const areaModelByName = new Map(rawAreas.map((area) => [area.name.toLowerCase(), area]))
 
     const partition = partitionRepositoryForCollab({
       projectRoot: project,
@@ -770,6 +858,15 @@ export class TeamService implements ITeamRunHooks {
         name: area.name,
         role: area.role,
         brief: area.auditTask,
+        ...(areaModelByName.get(area.name.toLowerCase())?.model
+          ? {
+              requestedModel: areaModelByName.get(area.name.toLowerCase())!.model,
+              modelSource: 'explicit' as const
+            }
+          : {}),
+        ...(areaModelByName.get(area.name.toLowerCase())?.reasoningEffort
+          ? { reasoningEffort: areaModelByName.get(area.name.toLowerCase())!.reasoningEffort }
+          : {}),
         owns: fallbackOwns,
         dependsOn: [],
         sessionId: '',
@@ -842,7 +939,7 @@ export class TeamService implements ITeamRunHooks {
     const isolation: TeamIsolation = canWorktree && input.isolation !== 'shared' ? 'worktree' : 'shared'
     const chairId = members.find((m) => m.collabRole === 'chair')?.agentId ?? members[0]?.agentId ?? ''
     const isWait = input.wait === true
-    const defaultBudget = this.defaultTeamBudget(members.length)
+    const launchBudget = this.initialTeamBudget(input, members.length)
 
     const t: TeamState = {
       teamId,
@@ -852,6 +949,9 @@ export class TeamService implements ITeamRunHooks {
       parentSessionId,
       parentRunId: input.parentRunId,
       parentMemKey: input.memKey,
+      ...(this.parentModels.get(input.parentRunId) ? { inheritedModel: this.parentModels.get(input.parentRunId) } : {}),
+      ...(defaultModel ? { defaultModel } : {}),
+      ...(asReasoningEffort(input.defaultReasoningEffort) ? { defaultReasoningEffort: asReasoningEffort(input.defaultReasoningEffort) } : {}),
       background: !isWait,
       ...(input.parentToolId ? { parentToolId: input.parentToolId } : {}),
       createdAt: this.now(),
@@ -863,11 +963,9 @@ export class TeamService implements ITeamRunHooks {
       boardOwner: 'runtime',
       ...(input.allowUnscopedWrites ? { allowUnscopedWrites: true } : {}),
       // F2 — same team budget as default teams, sized by total membership
-      // (planners + workers + verifier), capped at 8 members' worth.
-      budget: {
-        maxTokens: input.teamTokenBudget ?? defaultBudget.maxTokens,
-        maxSteps: input.teamStepBudget ?? defaultBudget.maxSteps
-      },
+      // (planners + workers + verifier), capped at 8 members' worth. A ceiling
+      // of 0 means unlimited (see initialTeamBudget).
+      budget: launchBudget,
       ...(input.memberIdleTimeoutMinutes !== undefined ? { memberIdleTimeoutMinutes: input.memberIdleTimeoutMinutes } : {}),
       chairAgentId: chairId,
       verifierAgentId: verifierId,
@@ -945,7 +1043,7 @@ export class TeamService implements ITeamRunHooks {
       `[Collaborative Mode · Team "${t.title}" (${t.teamId}) launched]`,
       `• Topology: ${partition.squads.length} Squad Planner(s) (<= 5 workers/planner, Chair: ${chairId}) + ${partition.areas.length} Area Worker(s) + 1 Verifier.`,
       `• Phase 1–2 (Audit & Hold): Workers are auditing their disjoint areas in parallel while Planners hold.`,
-      `• Budget (whole team, across all attempts): ${this.budgetLine(rec)} — warned at 80%, spent means no new member starts.`,
+      `• Budget (whole team, across all attempts): ${this.budgetLine(rec)}${this.budgetNote(rec)}`,
       `• Context Economy: You will receive ONLY brief phase status transitions and the final verified completion summary.`
     ].join('\n')
 
@@ -1039,6 +1137,33 @@ export class TeamService implements ITeamRunHooks {
     return { maxTokens: TEAM_TOKEN_BUDGET_PER_MEMBER * n, maxSteps: TEAM_STEP_BUDGET_PER_MEMBER * n }
   }
 
+  /**
+   * Resolve the budget a launch starts with. `unlimitedBudget` (the launch
+   * flag) wins over any numbers and sets both ceilings to 0 = unlimited;
+   * otherwise an explicit `teamTokenBudget` / `teamStepBudget` (0 = unlimited)
+   * overrides the per-member-sized default for that dimension.
+   */
+  private initialTeamBudget(input: LaunchTeamInput, memberCount: number): NonNullable<TeamView['budget']> {
+    if (input.unlimitedBudget === true) return { maxTokens: 0, maxSteps: 0 }
+    const fallback = this.defaultTeamBudget(memberCount)
+    return {
+      maxTokens: input.teamTokenBudget ?? fallback.maxTokens,
+      maxSteps: input.teamStepBudget ?? fallback.maxSteps
+    }
+  }
+
+  /** True when neither the token ceiling nor the step ceiling applies. */
+  private budgetIsUnlimited(b: TeamView['budget'] | undefined): boolean {
+    return Boolean(b && b.maxTokens <= 0 && b.maxSteps <= 0)
+  }
+
+  /** Human sentence appended to a launch report's budget line. */
+  private budgetNote(rec: TeamRec): string {
+    return this.budgetIsUnlimited(rec.t.budget)
+      ? ' — UNLIMITED: no token or step ceiling; members run until the goal is done.'
+      : ' — members stop and no new member starts once a ceiling is spent; warned at 80%. Adjust or remove the limit with set_team_budget.'
+  }
+
   /** Spend so far, summed across ALL member attempts. `m.tokens` and
    *  `m.toolCalls` are cumulative — `startMember` never resets them, so a
    *  resumed member's earlier attempts still count. That is the whole point:
@@ -1057,13 +1182,19 @@ export class TeamService implements ITeamRunHooks {
     const b = rec.t.budget
     if (!b) return 'Budget: not set.'
     const spent = this.teamSpent(rec)
-    const pctT = Math.floor((spent.tokens / Math.max(1, b.maxTokens)) * 100)
-    const pctS = Math.floor((spent.steps / Math.max(1, b.maxSteps)) * 100)
-    const state = b.exhausted ? ` — EXHAUSTED (${b.exhaustedBy ?? 'budget'})` : pctT >= 80 || pctS >= 80 ? ' — ⚠ over 80% used' : ''
-    return (
-      `Budget: ${spent.tokens.toLocaleString()} / ${b.maxTokens.toLocaleString()} tokens (${pctT}%), ` +
-      `${spent.steps.toLocaleString()} / ${b.maxSteps.toLocaleString()} steps (${pctS}%)${state}`
-    )
+    const finiteTokens = b.maxTokens > 0
+    const finiteSteps = b.maxSteps > 0
+    const pctT = finiteTokens ? Math.floor((spent.tokens / b.maxTokens) * 100) : 0
+    const pctS = finiteSteps ? Math.floor((spent.steps / b.maxSteps) * 100) : 0
+    const over80 = !b.exhausted && ((finiteTokens && pctT >= 80) || (finiteSteps && pctS >= 80))
+    const state = b.exhausted ? ` — EXHAUSTED (${b.exhaustedBy ?? 'budget'})` : over80 ? ' — ⚠ over 80% used' : ''
+    const tokenPart = finiteTokens
+      ? `${spent.tokens.toLocaleString()} / ${b.maxTokens.toLocaleString()} tokens (${pctT}%)`
+      : `${spent.tokens.toLocaleString()} tokens (unlimited)`
+    const stepPart = finiteSteps
+      ? `${spent.steps.toLocaleString()} / ${b.maxSteps.toLocaleString()} steps (${pctS}%)`
+      : `${spent.steps.toLocaleString()} steps (unlimited)`
+    return `Budget: ${tokenPart}, ${stepPart}${state}`
   }
 
   /** True once the team budget is spent. Never reset by resume or restart —
@@ -1077,7 +1208,9 @@ export class TeamService implements ITeamRunHooks {
     const b = rec.t.budget
     if (!b || b.exhausted || b.warnedAt80) return
     const spent = this.teamSpent(rec)
-    if (spent.tokens < b.maxTokens * 0.8 && spent.steps < b.maxSteps * 0.8) return
+    const tokenHit = b.maxTokens > 0 && spent.tokens >= b.maxTokens * 0.8
+    const stepHit = b.maxSteps > 0 && spent.steps >= b.maxSteps * 0.8
+    if (!tokenHit && !stepHit) return
     b.warnedAt80 = true
     const line = `⚠ Team budget 80% used: ${this.budgetLine(rec)}. No member has been stopped yet — new members will not start once the budget is spent.`
     this.post(rec, { from: 'system', kind: 'issue', channel: 'system', text: line })
@@ -1102,8 +1235,8 @@ export class TeamService implements ITeamRunHooks {
     const spent = this.teamSpent(rec)
     const reason =
       by === 'tokens'
-        ? `Team token budget exhausted: ${spent.tokens.toLocaleString()} / ${b.maxTokens.toLocaleString()} tokens spent (context_exhausted) — no further member runs will start.`
-        : `Team step budget exhausted: ${spent.steps.toLocaleString()} / ${b.maxSteps.toLocaleString()} steps spent (context_exhausted) — no further member runs will start.`
+        ? `Team token budget exhausted: ${spent.tokens.toLocaleString()} / ${b.maxTokens.toLocaleString()} tokens spent (context_exhausted) — no further member runs will start. Members keep their sessions. Increase the ceiling or remove the limit with set_team_budget to continue from where they stopped.`
+        : `Team step budget exhausted: ${spent.steps.toLocaleString()} / ${b.maxSteps.toLocaleString()} steps spent (context_exhausted) — no further member runs will start. Members keep their sessions. Increase the ceiling or remove the limit with set_team_budget to continue from where they stopped.`
     this.post(rec, { from: 'system', kind: 'issue', channel: 'system', text: `⛔ ${reason}` })
     this.enqueueLeadNotice(rec, `[Team budget exhausted · "${rec.t.title}"] ${reason}`, true)
     for (const m of rec.t.members) {
@@ -1112,6 +1245,14 @@ export class TeamService implements ITeamRunHooks {
         m.error = reason
         this.controllers.get(m.runId)?.abort()
       } else {
+        if (m.status === 'pending' || m.status === 'holding') {
+          m.budgetPausedFrom = {
+            status: m.status,
+            ...(m.holdState ? { holdState: m.holdState } : {}),
+            stage: m.stage,
+            ...(m.queuedPrompt !== undefined ? { queuedPrompt: m.queuedPrompt } : {})
+          }
+        }
         m.status = 'cancelled'
         m.stage = 'cancelled · team budget exhausted'
         m.error = reason
@@ -1128,11 +1269,11 @@ export class TeamService implements ITeamRunHooks {
     const b = rec.t.budget
     if (!b || b.exhausted) return
     const spent = this.teamSpent(rec)
-    if (spent.tokens >= b.maxTokens) {
+    if (b.maxTokens > 0 && spent.tokens >= b.maxTokens) {
       this.exhaustBudget(rec, 'tokens')
       return
     }
-    if (spent.steps >= b.maxSteps) {
+    if (b.maxSteps > 0 && spent.steps >= b.maxSteps) {
       this.exhaustBudget(rec, 'steps')
       return
     }
@@ -1282,6 +1423,7 @@ export class TeamService implements ITeamRunHooks {
     m.verification = undefined
     m.runs = (m.runs ?? 0) + 1
     m.stopping = false
+    m.budgetPausedFrom = undefined
     // F8 — a (re)start clears the watchdog state and (re)starts the idle clock.
     m.watchdogBlockedAt = undefined
     m.watchdogAdvanceNoted = undefined
@@ -1347,6 +1489,7 @@ export class TeamService implements ITeamRunHooks {
     if (m.stage === 'starting') m.stage = 'working'
     this.touch(rec)
     const project = t.workspace === 'code' ? (t.projectRoot ?? '') : ''
+    const modelPolicy = this.modelFor(runId)
     const settled = withCorrelation(
       {
         taskId: runId,
@@ -1369,8 +1512,15 @@ export class TeamService implements ITeamRunHooks {
           // so subagent work cannot outspend the session that launched it.
           // The member keeps its own child session for its transcript; only
           // the budget attribution points at the parent.
+          // UNLIMITED team budget: the no-limit choice covers this member's
+          // own run too — no per-run token/step stop, and its spend neither
+          // charges nor is stopped by the parent-session budget.
           parentSessionId: rec.t.parentSessionId,
           parentMemKey: rec.t.parentMemKey,
+          ...(rec.t.budget?.maxTokens === 0 ? { taskTokenBudget: 0, ignoreSessionTokenBudget: true } : {}),
+          ...(rec.t.budget?.maxSteps === 0 ? { maxSteps: 0 } : {}),
+          ...(modelPolicy?.model ? { model: modelPolicy.model } : {}),
+          ...(modelPolicy?.reasoningEffort ? { reasoningEffort: modelPolicy.reasoningEffort } : {}),
           // Request the model's full maxOutputTokens so subagents and team members
           // generate complete, detailed reports rather than hitting low default caps.
           requestMaxOutput: true
@@ -1478,7 +1628,7 @@ export class TeamService implements ITeamRunHooks {
       `Subagent "${m.name}" (${m.role}) finished with status: ${m.status}.`,
       m.files.length > 0 ? `Files modified: ${m.files.map((f) => f.path).join(', ')}` : 'No files modified.',
       m.error ? `Error: ${m.error}` : '',
-      m.report ? `Report:\n${m.report.slice(0, 32_000)}` : ''
+      m.report ? `Report:\n${m.report}` : ''
     ]
       .filter(Boolean)
       .join('\n')
@@ -2757,15 +2907,30 @@ export class TeamService implements ITeamRunHooks {
     const mobilized = workers.filter((m) => m.joinedExecution)
     const allFiles = workers.flatMap((m) => m.files.map((f) => `${f.path} (+${f.added}/-${f.removed} by ${m.name})`))
     const lead = t.members.find((m) => m.agentId === t.leadAgentId)
+    const verifier = t.members.find((m) => m.collabRole === 'verifier')
+    const reportSections = t.members.map((m) => {
+      const files = m.files.length
+        ? m.files.map((f) => `${f.path} (+${f.added}/-${f.removed})`).join(', ')
+        : 'no file diffs recorded'
+      const parts = [`### ${m.name} (\`${m.agentId}\` · ${m.collabRole ?? m.role}) — ${m.status}`, `Files: ${files}`]
+      parts.push(m.report ? m.report : 'No final report recorded.')
+      if (m.dossier && m.dossier !== m.report) parts.push(`--- Area Dossier (audit) ---\n${m.dossier}`)
+      return parts.join('\n')
+    })
     return [
       `[Collaborative Run Complete · "${t.title}" (${t.teamId})]`,
       `• Goal: ${t.goal}`,
       `• ${this.budgetLine(rec)}`,
       `• Lifecycle: Triage → Audit (${workers.length} dossiers) → Council → Worker Review (${t.reviewRound ?? 1} round(s)${t.planFrozenWithObjections ? ', frozen WITH UNRESOLVED OBJECTIONS' : ' to 100% ACK'}) → Freeze → Mobilize (Lead: ${lead?.name ?? 'n/a'}) → Execution (${mobilized.length} joined) → Merge Train (\`${t.integrationBranch}\`) → Independent Verifier.`,
       `• Files Modified (${allFiles.length}): ${allFiles.length > 0 ? allFiles.join(', ') : 'none'}`,
-      `• Lead Worker Summary: ${(lead?.report ?? 'No report recorded.').slice(0, 16_000)}`,
+      `• Lead Worker Summary:\n${lead?.report ?? 'No report recorded.'}`,
       ...(t.planFrozenWithObjections ? [`• Unresolved objections at freeze: ${t.planFrozenWithObjections.unresolved.join(' | ')}`] : []),
       `• Independent Verifier Verdict: ${t.verifierVerdict?.passed === true ? 'REPORTED PASS' : 'GAPS NOTED'} — ${t.verifierVerdict?.summary ?? 'No explicit verdict recorded.'}`,
+      ...(verifier?.report && verifier.report !== t.verifierVerdict?.summary ? [`• Independent Verifier Report:\n${verifier.report}`] : []),
+      '',
+      '## Full Agent Reports (deep context)',
+      ...reportSections,
+      '',
       'Worker and verifier reports are claims, not runtime proof. Check the integrated result before claiming success.'
     ].join('\n')
   }
@@ -3351,10 +3516,17 @@ export class TeamService implements ITeamRunHooks {
     if (!rec) return { ok: false, message: 'No such team.', resumedCount: 0 }
     const t = rec.t
 
-    // F2 — a spent budget is never reset by resume. The team was already
-    // wound down when the budget exhausted; resuming it would re-spend it.
+    // F2 — a spent budget is never reset by plain resume. The team was
+    // wound down when the budget exhausted; resuming would re-spend it. The
+    // lead can raise the ceiling or remove the limit with set_team_budget,
+    // which clears the exhausted state and resumes the stopped agents in
+    // their own sessions (from where they left off).
     if (this.isBudgetExhausted(rec)) {
-      return { ok: false, message: `Team budget exhausted (${this.budgetLine(rec)}). Resume cannot restart this team — launch a new team if the work still needs doing.`, resumedCount: 0 }
+      return {
+        ok: false,
+        message: `Team budget exhausted (${this.budgetLine(rec)}). Resume cannot restart this team — raise the ceiling or remove the limit with set_team_budget (pass resume: true, or call resume_subagents after it) to continue from where the agents stopped; otherwise launch a new team if the work still needs doing.`,
+        resumedCount: 0
+      }
     }
 
     let targetAgents: MemberRec[]
@@ -3396,12 +3568,47 @@ export class TeamService implements ITeamRunHooks {
     }
 
     let resumedCount = 0
+    let restoredHolding = 0
     let busy = t.members.filter((x) => this.isMemberBusy(x)).length
     for (const m of targetAgents) {
       if (this.isMemberBusy(m)) continue
       const oldStatus = m.status
       const oldError = m.error
 
+      // A collaborative member that was only holding/pending when a budget stop
+      // cancelled it returns to that held stage instead of being woken to run a
+      // turn out of phase; pump()/advanceCollabIfReady() then drives the phase.
+      if (t.mode === 'collaborative' && m.budgetPausedFrom) {
+        const paused = m.budgetPausedFrom
+        m.budgetPausedFrom = undefined
+        m.error = undefined
+        m.stopping = false
+        m.resumable = false
+        m.verification = undefined
+        m.watchdogBlockedAt = undefined
+        m.watchdogAdvanceNoted = undefined
+        m.endedAt = undefined
+        if (t.status !== 'running') {
+          t.status = 'running'
+          t.endedAt = undefined
+          t.defaultVerification = undefined
+        }
+        if (paused.status === 'holding') {
+          m.status = 'holding'
+          if (paused.holdState) m.holdState = paused.holdState
+          m.stage = paused.stage
+          m.queuedPrompt = paused.queuedPrompt
+        } else {
+          m.status = 'pending'
+          m.stage = paused.stage
+          m.queuedPrompt = paused.queuedPrompt
+        }
+        resumedCount++
+        restoredHolding++
+        continue
+      }
+
+      m.budgetPausedFrom = undefined
       m.error = undefined
       m.stopping = false
       m.resumable = false
@@ -3459,10 +3666,106 @@ export class TeamService implements ITeamRunHooks {
       this.startMember(rec, m, resumePrompt).catch((err) => swallow(err, 'team.resume_member_failed', { agentId: m.agentId }))
     }
 
+    if (restoredHolding > 0) this.pump(rec)
     this.touch(rec)
     const msg = `Resumed ${resumedCount} agent${resumedCount === 1 ? '' : 's'} in team "${t.title}".`
     log.info(msg, { teamId: t.teamId })
     return { ok: true, message: msg, resumedCount }
+  }
+
+  /**
+   * Change a team's budget ceilings mid-run (raise, lower, remove a limit, or
+   * switch to unlimited). A budget-exhausted team whose new ceilings leave
+   * headroom has its exhausted state cleared; by default (`resume !== false`)
+   * the members that were stopped are then resumed in their OWN sessions, so
+   * all their context and progress is kept — they continue where they stopped.
+   */
+  async adjustBudget(
+    teamId: string,
+    patch: AdjustTeamBudgetInput
+  ): Promise<{ ok: boolean; message: string; resumedCount: number }> {
+    let rec = this.teams.get(teamId)
+    if (!rec) {
+      for (const w of TEAM_WORKSPACES) this.loadWorkspace(w)
+      rec = this.teams.get(teamId)
+    }
+    if (!rec) return { ok: false, message: 'No such team.', resumedCount: 0 }
+    const t = rec.t
+    const unlimited = patch.unlimited === true
+    if (!unlimited && patch.teamTokenBudget === undefined && patch.teamStepBudget === undefined) {
+      return {
+        ok: false,
+        message: 'Provide team_token_budget and/or team_step_budget (0 = unlimited), or unlimited: true.',
+        resumedCount: 0
+      }
+    }
+    for (const [label, value] of [
+      ['team_token_budget', patch.teamTokenBudget],
+      ['team_step_budget', patch.teamStepBudget]
+    ] as const) {
+      if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+        return { ok: false, message: `${label} must be a non-negative integer (0 = unlimited).`, resumedCount: 0 }
+      }
+    }
+
+    const b: NonNullable<TeamView['budget']> = t.budget ?? (t.budget = { maxTokens: 0, maxSteps: 0 })
+    const wasExhausted = b.exhausted === true
+    const prevTokens = b.maxTokens
+    const prevSteps = b.maxSteps
+    if (unlimited) {
+      b.maxTokens = 0
+      b.maxSteps = 0
+    } else {
+      if (patch.teamTokenBudget !== undefined) b.maxTokens = patch.teamTokenBudget
+      if (patch.teamStepBudget !== undefined) b.maxSteps = patch.teamStepBudget
+    }
+    const changed = b.maxTokens !== prevTokens || b.maxSteps !== prevSteps
+    const spent = this.teamSpent(rec)
+    const tokenOver = b.maxTokens > 0 && spent.tokens >= b.maxTokens
+    const stepOver = b.maxSteps > 0 && spent.steps >= b.maxSteps
+    if (tokenOver || stepOver) {
+      // Still over a ceiling (e.g. the new ceiling is below what was already spent).
+      b.exhausted = true
+      b.exhaustedBy = tokenOver ? 'tokens' : 'steps'
+      b.exhaustedAt = b.exhaustedAt ?? this.now()
+    } else {
+      b.exhausted = false
+      delete b.exhaustedBy
+      delete b.exhaustedAt
+    }
+    // Re-arm the 80% warning so it fires once against the new ceiling.
+    if (changed) delete b.warnedAt80
+    this.post(rec, {
+      from: 'system',
+      kind: 'system',
+      channel: 'system',
+      text: `Team budget updated: ${this.budgetLine(rec)}.`
+    })
+    this.touch(rec)
+
+    if (b.exhausted) {
+      return {
+        ok: false,
+        message: `Budget updated (${this.budgetLine(rec)}), but the team is still over its ceiling (${b.exhaustedBy}). Raise it further, or pass unlimited: true, to resume.`,
+        resumedCount: 0
+      }
+    }
+
+    let resumedCount = 0
+    let resumeNote = ''
+    if (wasExhausted) {
+      if (patch.resume === false) {
+        resumeNote =
+          ' Stopped members were NOT resumed (resume: false). Their sessions are kept — call resume_subagents or set_team_budget again with resume: true to continue.'
+      } else {
+        const res = await this.resume({ teamId, by: patch.by ?? 'orchestrator' })
+        resumedCount = res.resumedCount
+        resumeNote = res.ok ? ` ${res.message}` : ` Auto-resume did not run: ${res.message}`
+        if (res.ok) this.pump(rec)
+      }
+    }
+    log.info(`team ${t.teamId} budget adjusted`, { maxTokens: b.maxTokens, maxSteps: b.maxSteps, wasExhausted, resumedCount })
+    return { ok: true, message: `Budget updated (${this.budgetLine(rec)}).${resumeNote}`, resumedCount }
   }
 
   /** Stop a team (or one member). Pending/holding members are cancelled, running ones aborted. */
@@ -3720,6 +4023,153 @@ export class TeamService implements ITeamRunHooks {
   }
 
   // ── ITeamRunHooks ────────────────────────────────────────────────────────
+
+  /** Keep an active parent model available to teams launched by that run. */
+  setParentModel(taskId: string, model: string): void {
+    const selected = String(model ?? '').trim()
+    if (!taskId || !selected) return
+    this.parentModels.delete(taskId)
+    this.parentModels.set(taskId, selected)
+    for (const rec of this.teams.values()) {
+      if (rec.t.parentRunId !== taskId || rec.t.inheritedModel === selected) continue
+      rec.t.inheritedModel = selected
+      this.touch(rec)
+    }
+    // Parent runs are short-lived map entries; bounded pruning protects against
+    // interrupted runs that never reach the normal cleanup path.
+    while (this.parentModels.size > 1_000) {
+      const oldest = this.parentModels.keys().next().value as string | undefined
+      if (!oldest) break
+      this.parentModels.delete(oldest)
+    }
+  }
+
+  clearParentModel(taskId: string): void {
+    this.parentModels.delete(taskId)
+  }
+
+  /** Current effective model policy for one member run. */
+  modelFor(taskId: string): { model?: string; reasoningEffort?: ReasoningEffort } | null {
+    const hit = this.memberOfRun(taskId)
+    if (!hit) return null
+    const { rec, m } = hit
+    const model = m.requestedModel || rec.t.defaultModel || this.configuredSubagentModel() || this.parentModels.get(rec.t.parentRunId) || rec.t.inheritedModel
+    const reasoningEffort = m.reasoningEffort ?? rec.t.defaultReasoningEffort
+    return {
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {})
+    }
+  }
+
+  /** The active provider's selectable chat models for lead-agent discovery. */
+  async listAvailableModels(): Promise<ModelInfo[]> {
+    if (!this.deps.listModels) return []
+    try {
+      const models = await this.deps.listModels()
+      return models
+        .filter((model) => !model.kind || model.kind === 'chat')
+        .sort((a, b) => a.name.localeCompare(b.name))
+    } catch (err) {
+      log.warn('could not list subagent models', err)
+      return []
+    }
+  }
+
+  /** Set or clear a member's model override from the lead tool or owner UI. */
+  async setMemberModel(
+    memKey: string,
+    agentTarget: string,
+    model: string,
+    reasoningEffort?: ReasoningEffort,
+    teamIdFilter?: string
+  ): Promise<{ ok: boolean; message: string }> {
+    const selectedModel = String(model ?? '').trim()
+    const inherit = !selectedModel || selectedModel.toLowerCase() === 'inherit' || selectedModel.toLowerCase() === 'default'
+    if (!inherit) {
+      const error = await this.validateModel(selectedModel)
+      if (error) return { ok: false, message: error }
+    }
+    const sessionId = sessionIdForScopeKey(memKey)
+    if (!sessionId && !teamIdFilter) {
+      return { ok: false, message: 'Conversation scope is unavailable; refusing to change models across unrelated teams.' }
+    }
+    const teams = [...this.teams.values()].filter(
+      (r) => (!sessionId || r.t.parentSessionId === sessionId) && (!teamIdFilter || r.t.teamId === teamIdFilter)
+    )
+    if (!teams.length) return { ok: false, message: 'No subagent teams found for this conversation.' }
+    const target = String(agentTarget ?? '').trim()
+    if (!target) return { ok: false, message: 'Specify a subagent name, id, or "all".' }
+    let changed = 0
+    const labels: string[] = []
+    for (const rec of teams) {
+      const members = target.toLowerCase() === 'all'
+        ? rec.t.members
+        : rec.t.members.filter((m) => m.agentId === target || m.name.toLowerCase() === target.toLowerCase() || m.agentId === slug(target, 24))
+      for (const member of members) {
+        if (inherit) {
+          member.requestedModel = undefined
+          member.modelSource = 'inherit'
+        } else {
+          member.requestedModel = selectedModel
+          member.modelSource = 'explicit'
+        }
+        if (reasoningEffort !== undefined) member.reasoningEffort = reasoningEffort
+        member.effectiveModel = inherit
+          ? rec.t.defaultModel || this.configuredSubagentModel() || this.parentModels.get(rec.t.parentRunId) || rec.t.inheritedModel
+          : selectedModel
+        changed++
+        labels.push(`${member.name} → ${member.effectiveModel ?? 'parent default'}${inherit ? ' (inherited)' : ''}`)
+        this.post(rec, {
+          from: 'orchestrator',
+          to: member.agentId,
+          kind: 'note',
+          text: inherit
+            ? 'Your model assignment was cleared. Use the parent/team model on your next generation step.'
+            : `Your model has been changed to ${selectedModel}. Apply it at the next generation boundary; do not restart or discard current work.`
+        })
+      }
+      if (members.length) this.touch(rec)
+    }
+    if (!changed) return { ok: false, message: `No member named "${target}" was found in this conversation's teams.` }
+    return {
+      ok: true,
+      message: `Updated ${changed} subagent model assignment${changed === 1 ? '' : 's'}: ${labels.join('; ')}. Running members apply changes at their next model-call boundary.`
+    }
+  }
+
+  /** Owner-facing model change scoped to one team; used by the drill-in selector. */
+  async setMemberModelInTeam(
+    teamId: string,
+    agentId: string,
+    model: string,
+    reasoningEffort?: ReasoningEffort
+  ): Promise<{ ok: boolean; message: string }> {
+    const rec = this.teams.get(teamId)
+    if (!rec || rec.deleted) return { ok: false, message: 'Team not found.' }
+    return this.setMemberModel(rec.t.parentMemKey ?? '', agentId, model, reasoningEffort, teamId)
+  }
+
+  private configuredSubagentModel(): string {
+    try {
+      return String(this.deps.getSubagentModel?.() ?? '').trim()
+    } catch {
+      return ''
+    }
+  }
+
+  private async validateModel(model: string): Promise<string | null> {
+    if (!model) return null
+    if (!this.deps.listModels) return null
+    try {
+      const models = await this.deps.listModels()
+      if (!models.length) return null
+      const match = models.find((item) => item.id === model && (!item.kind || item.kind === 'chat'))
+      return match ? null : `Model "${model}" is not present in the active provider's chat-model list. Use a model id returned by listModels.`
+    } catch (err) {
+      log.warn('model validation could not load provider catalog', err)
+      return null
+    }
+  }
 
   promptBlockFor(ctx: { taskId: string; workspace: WorkspaceId }): string {
     const hit = this.memberOfRun(ctx.taskId)
@@ -4182,6 +4632,9 @@ export class TeamService implements ITeamRunHooks {
     teamIdFilter?: string
   ): string {
     const sessionId = sessionIdForScopeKey(memKey)
+    if (!sessionId && !teamIdFilter) {
+      return 'Conversation scope is unavailable; refusing to change models across unrelated teams.'
+    }
     const teams = [...this.teams.values()].filter(
       (r) => (!sessionId || r.t.parentSessionId === sessionId) && (!teamIdFilter || r.t.teamId === teamIdFilter)
     )
@@ -4630,7 +5083,7 @@ export class TeamService implements ITeamRunHooks {
     }
     rec.t.verifierVerdict = {
       passed: input.passed,
-      summary: input.summary.trim().slice(0, 4000),
+      summary: input.summary.trim().slice(0, MAX_REPORT_CHARS),
       checkedAt: this.now()
     }
     this.post(rec, {
@@ -4714,9 +5167,7 @@ export class TeamService implements ITeamRunHooks {
         }
         out.push(`    Tokens: ${((m.tokens.input || 0) + (m.tokens.output || 0)).toLocaleString()} (in ${(m.tokens.input || 0).toLocaleString()} / out ${(m.tokens.output || 0).toLocaleString()}) · tool calls: ${m.toolCalls}`)
         if (m.error) out.push(`    Error: ${m.error}`)
-        if (m.report && (t.mode !== 'collaborative' || m.collabRole === 'lead' || m.collabRole === 'verifier')) {
-          out.push(`    Report: ${m.report.slice(0, 16_000)}`)
-        }
+        if (m.report) out.push(`    Report: ${m.report}`)
       }
       if (t.defaultVerification && t.defaultVerification.branches.length > 0) {
         out.push('Unmerged worktree branches (default mode does NOT auto-merge — the owner merges them):')
@@ -4864,6 +5315,42 @@ export class TeamService implements ITeamRunHooks {
     return results.join('\n')
   }
 
+  /**
+   * Lead tool backing `set_team_budget`: raise/lower/remove a team's token or
+   * step ceiling (or switch to unlimited) and auto-resume members stopped by
+   * an exhausted budget. Applies to every team in this conversation unless
+   * `teamIdFilter` names one.
+   */
+  async leadSetBudget(
+    memKey: string,
+    opts: {
+      teamIdFilter?: string
+      teamTokenBudget?: number
+      teamStepBudget?: number
+      unlimited?: boolean
+      resume?: boolean
+    }
+  ): Promise<string> {
+    const sessionId = sessionIdForScopeKey(memKey)
+    const teams = [...this.teams.values()].filter(
+      (r) => (!sessionId || r.t.parentSessionId === sessionId) && (!opts.teamIdFilter || r.t.teamId === opts.teamIdFilter)
+    )
+    if (teams.length === 0) return 'No subagent teams found for this conversation.'
+    const results: string[] = []
+    for (const rec of teams) {
+      const res = await this.adjustBudget(rec.t.teamId, {
+        ...(opts.teamTokenBudget !== undefined ? { teamTokenBudget: opts.teamTokenBudget } : {}),
+        ...(opts.teamStepBudget !== undefined ? { teamStepBudget: opts.teamStepBudget } : {}),
+        ...(opts.unlimited !== undefined ? { unlimited: opts.unlimited } : {}),
+        ...(opts.resume !== undefined ? { resume: opts.resume } : {}),
+        by: 'orchestrator'
+      })
+      const prefix = teams.length > 1 ? `Team "${rec.t.title}": ` : ''
+      results.push(`${prefix}${res.message}`)
+    }
+    return results.join('\n')
+  }
+
   leadStop(memKey: string, agentTarget?: string, reason?: string, teamIdFilter?: string): string {
     const sessionId = sessionIdForScopeKey(memKey)
     const teams = [...this.teams.values()].filter((r) => (!sessionId || r.t.parentSessionId === sessionId) && (!teamIdFilter || r.t.teamId === teamIdFilter))
@@ -4920,6 +5407,7 @@ export class TeamService implements ITeamRunHooks {
           granted: _g,
           queuedPrompt: _q,
           holdOnAbort: _h,
+          budgetPausedFrom: _b,
           ...view
         } = m
         void _r
@@ -4929,8 +5417,14 @@ export class TeamService implements ITeamRunHooks {
         void _g
         void _q
         void _h
+        void _b
+        const effectiveModel =
+          m.requestedModel || t.defaultModel || this.configuredSubagentModel() || this.parentModels.get(t.parentRunId) || t.inheritedModel
         return {
           ...view,
+          ...(effectiveModel ? { effectiveModel } : {}),
+          modelSource: m.requestedModel ? 'explicit' : t.defaultModel ? 'team' : this.configuredSubagentModel() ? 'configured' : 'inherit',
+          ...(!m.reasoningEffort && t.defaultReasoningEffort ? { reasoningEffort: t.defaultReasoningEffort } : {}),
           // F8 — a watchdog-blocked member is resumable, like a failed one.
           resumable: isResumableMemberStatus(m.status) || m.status === 'blocked',
           files: [...view.files].sort((a, b) => b.lastAt - a.lastAt)
@@ -5367,7 +5861,7 @@ export class TeamService implements ITeamRunHooks {
       if (m.worktree) lines.push(`Worktree: ${m.worktree.path} (branch ${m.worktree.branch})`)
       lines.push(files.length ? `Changed: ${files.join(', ')}` : 'Changed no project files.')
       if (m.error && m.status !== 'done') lines.push(`Error: ${m.error}`)
-      lines.push(m.report ? `Report:\n${m.report.slice(0, 4000)}` : 'No report.')
+      lines.push(m.report ? `Report:\n${m.report}` : 'No report.')
       if (m.verification) lines.push(...this.verificationLinesForMember(m.verification))
       else if (v && m.status !== 'done') lines.push('Verification: not run — member did not report done.')
       lines.push('')

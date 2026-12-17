@@ -140,6 +140,36 @@ export class SessionService implements ISessionService {
     return this.store?.sessionForConversation(key)
   }
 
+  conversationForSession(sessionId: string): string | undefined {
+    try {
+      return this.store?.conversationForSession?.(sessionId)
+    } catch (err) {
+      log.warn('conversationForSession lookup failed', sessionId, err)
+      return undefined
+    }
+  }
+
+  listConversationSessions(workspace: WorkspaceId, keyPrefix: string) {
+    try {
+      return this.store?.listConversationSessions?.(workspace, keyPrefix) ?? []
+    } catch (err) {
+      log.warn('listConversationSessions failed', workspace, err)
+      return []
+    }
+  }
+
+  setTitle(sessionId: string, title: string): void {
+    const clean = title.replace(/\s+/g, ' ').trim().slice(0, 80)
+    if (!clean) return
+    const rec = this.records.get(sessionId)
+    if (rec) rec.entry.title = clean
+    try {
+      this.store?.setTitle?.(sessionId, clean)
+    } catch (err) {
+      log.warn('setTitle store write failed', sessionId, err)
+    }
+  }
+
   bindConversation(key: string, sessionId: string, workspace: WorkspaceId): void {
     this.store?.bindConversation(key, sessionId, workspace)
   }

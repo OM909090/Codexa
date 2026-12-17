@@ -26,7 +26,8 @@ test('toolGroups maps dedicated team, memory, extras, and core tools accurately'
     'check_subagents',
     'message_subagents',
     'resume_subagents',
-    'stop_subagents'
+    'stop_subagents',
+    'set_team_budget'
   ]) {
     assert.equal(tg.toolGroupOf(name), 'team', `${name} should belong to team group`)
     assert.equal(tg.isCoreTool(name), false)

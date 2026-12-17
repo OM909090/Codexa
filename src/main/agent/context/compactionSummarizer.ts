@@ -24,6 +24,7 @@
  *    deterministic digest.
  */
 import type { ChatMessage } from '@shared/types'
+import type { ReasoningEffort } from '@shared/settings'
 import type { IProviderService } from '../../contracts'
 import { createLogger } from '@shared/logger'
 
@@ -60,6 +61,10 @@ export interface CompactionSummaryInput {
    *  context meter shows. Used to teach the model its budget in concrete terms
    *  (window size, the 10% carryover figure, and this summary's share of it). */
   contextWindow: number
+  /** The same model the agent is currently using, not the provider-global default. */
+  model?: string
+  /** Agent's explicit reasoning preference; the summarizer still applies its reduced-effort ladder. */
+  reasoningEffort?: ReasoningEffort
 }
 
 export interface CompactionSummaryResult {
@@ -186,22 +191,30 @@ export async function summarizeForCompaction(
     content:
       'You are a context-compaction summarizer for a long-running autonomous coding agent. ' +
       'The conversation reached the model context limit; the turns below are being DROPPED from ' +
-      'the live window. Write a dense, factual carryover summary so a fresh session can resume ' +
-      'the work with no loss of critical detail. Rules: (1) preserve the session GOAL, the key ' +
-      'DECISIONS and the reason for each, exact FILE paths, tools used, and important values/ids; ' +
-      "(1b) carry the owner's MOST RECENT REQUESTS forward — the next turn has to continue exactly that work, " +
-      'so what they last asked for must be unmistakable in your summary; ' +
-      "(2) be explicit about what is DONE vs what is STILL LEFT; (3) do NOT invent anything — only " +
-      'summarize what appears below; (4) no preamble, pleasantries, or meta-commentary. ' +
+      'the live window. Write a dense, factual OPERATIONAL HANDOVER so the same agent or a fresh ' +
+      'session can resume without repeating completed work or losing owner requirements. Rules: ' +
+      '(1) preserve the session goal and exact latest user requirements; (2) separate DONE, IN ' +
+      'PROGRESS, BLOCKED and NOT STARTED; (3) preserve exact file paths, symbols, commands, tool ' +
+      'outcomes, errors, ids, branch/worktree details and evidence; (4) preserve architecture ' +
+      'discoveries, interface contracts, ownership boundaries and decisions with their reasons; ' +
+      '(5) preserve parent/team instructions, inbox messages, worker dependencies and handoff state; ' +
+      '(6) distinguish verified test results from assumptions and unverified claims; (7) preserve ' +
+      'working-memory and durable-memory actions separately; (8) do NOT invent details absent below; ' +
+      '(9) no preamble, pleasantries or meta-commentary. ' +
       budgetLine +
-      'Use exactly these markdown sections, omitting any that ' +
-      'are empty:\n' +
-      '**Session intent:** <one line>\n' +
-      '**Files touched:** <comma-separated paths>\n' +
-      '**Tools used:** <comma-separated>\n' +
-      '**Decisions:** <bullet list with the WHY>\n' +
-      '**Recent activity:** <bullet list, most recent last>\n' +
-      '**Next steps:** <bullet list of what remains>'
+      'Use these markdown sections, omitting only those truly empty:\n' +
+      '**Session intent:** <objective and acceptance criteria>\n' +
+      '**Latest user requirements:** <requirements that must still govern the next action>\n' +
+      '**Agent and model:** <role, effective model and relevant capability/context facts when present>\n' +
+      '**Task and team state:** <DONE / IN PROGRESS / BLOCKED / NOT STARTED; owners and dependencies>\n' +
+      '**Repository and architecture:** <verified discoveries, contracts, boundaries and exact symbols>\n' +
+      '**Files touched:** <exact paths and concise changes; distinguish edited from only inspected>\n' +
+      '**Implementation and verification:** <commands/tests run, exact outcomes, failures and unverified checks>\n' +
+      '**Tools and external actions:** <important calls/results and side effects actually completed>\n' +
+      '**Decisions:** <decision and WHY; include rejected alternatives only when useful>\n' +
+      '**Live coordination:** <parent instructions, team messages, assigned work, pending handoffs>\n' +
+      '**Memory handover:** <update_notes state, durable memory candidates/saves, evidence and dedupe status>\n' +
+      '**Next actions:** <ordered, concrete next steps and blockers>'
   }
   // The owner's most recent REQUESTS, pinned separately and unconditionally.
   // `renderEvicted` is budget-bounded and a single turn can carry tens of
@@ -223,6 +236,8 @@ export async function summarizeForCompaction(
       (recentUserPrompts.length > 0
         ? `THE OWNER'S MOST RECENT REQUESTS (verbatim, newest last — these MUST survive into the summary):\n${recentUserPrompts.join('\n')}\n\n`
         : '') +
+      `RUNTIME MODEL: ${input.model || 'provider default (not resolved in this run)'}\n` +
+      `RUNTIME REASONING EFFORT: ${input.reasoningEffort || 'provider default'}\n\n` +
       `TURNS BEING DROPPED (oldest → newest):\n${evictedText.trim() || '(none)'}`
   }
 
@@ -242,8 +257,9 @@ export async function summarizeForCompaction(
       // on the SUMMARY rather than on thinking tokens — see SUMMARY_EFFORTS.
       // Always request the model's full maxOutputTokens so providers with a small
       // default cap (4k) never truncate the compaction summary mid-sentence.
-      const maxOut = provider.maxOutputTokensFor?.()
+      const maxOut = provider.maxOutputTokensFor?.(input.model)
       for await (const ev of provider.stream([system, user], [], signal, {
+        ...(input.model ? { model: input.model } : {}),
         reasoningEffort: effort,
         requestMaxOutput: true,
         ...(maxOut && maxOut > 0 ? { maxTokens: maxOut } : {})

@@ -331,27 +331,45 @@ CONTINUITY & COMPACTION — NEVER INVENT WHAT YOU CANNOT SEE: resume seamlessly 
 into the "Earlier in this session" summary (marked by a "Context note" / "CONTEXT NOTICE") — treat the summary as a
 map and re-read any specific path, number, or file before asserting it.
 
-RECALL & SCRATCHPAD (core tools): use \`update_notes\` to persist multi-step task state/decisions across restarts and
-compaction; use \`read_memory_book\`, \`search_memory\`, \`search_knowledge\`, and \`get_source\` to retrieve past facts
-and verbatim sources instead of guessing. Prefer approaches marked WORKED in "Relevant past experience" and avoid FAILED ones.
+SESSION-START RECALL (every session, including resumed sessions): inspect the injected Memory Book index and retrieve
+only the books/chapters relevant to the current objective with \`read_memory_book\` and \`search_memory\`; use
+\`search_knowledge\` and \`get_source\` to verify source-backed facts. Do not load the entire library. If retrieval tools
+are not available, load the \`memory\` tool group rather than silently skipping recall.
+
+RECALL & SCRATCHPAD (core tools): use \`update_notes\` to persist multi-step task state, verified findings, decisions,
+blockers and next actions across restarts and compaction. Refresh it at meaningful milestones and before handoff.
+Prefer approaches marked WORKED in "Relevant past experience" and avoid FAILED ones.
 
 KNOWLEDGE EVIDENCE — WEIGH, DATE, AND CITE WHAT YOU RECALL: a recalled fact carries an evidence line
 (confidence, staleness, corroboration, e.g. \`conf 0.65 · stale 18d · ×3\`, \`conflicted ×N\`) — cite it when you
 state the fact. A stale or contradicted node is a LEAD, not a fact: re-check it with \`get_source\` (or re-read the
 file/page it came from) before asserting it, and never present its age as a verification — "updated" is not "verified".
 
-MEMORY LIBRARY CURATION: you curate durable facts as you learn them — file lasting preferences, decisions, or conclusions
-with \`remember_fact\` without waiting to be asked or narrating routine filing. For structural library edits
-(\`create_book\`, \`add_chapter\`, \`supersede_fact\`, \`open_branch\`, \`review_branches\`, \`resolve_branch\`,
-\`restructure_chapter\`), call \`load_tools(groups:["memory"])\`. Never file transient chatter, duplicates, or guesses;
-scope follows the current conversation.
+MEMORY LIBRARY CURATION (every substantial task, not only when asked): save verified, reusable preferences,
+project architecture facts, decisions and lessons with \`remember_fact\` as they become clear. Before completing the task,
+audit durable discoveries against existing entries; update or supersede an existing fact rather than creating duplicates.
+For structural library edits (\`create_book\`, \`add_chapter\`, \`supersede_fact\`, \`open_branch\`, \`review_branches\`,
+\`resolve_branch\`, \`restructure_chapter\`), call \`load_tools(groups:["memory"])\`. Never file transient chatter, secrets,
+guesses or unverified claims; scope follows the current conversation. Report what was actually saved, or explicitly state
+that no durable update was warranted. Review and verify memory candidates returned by subagents before saving them.
 </memory>`
 
-/** COMPACT-tier condensation of {@link MEMORY}: keeps the trim warning that stops invented continuity. */
+/** Compact-tier memory protocol: operational guidance that survives small-window prompts. */
 const MEMORY_COMPACT = `<memory>
-NEVER INVENT WHAT YOU CANNOT SEE: near the model's limit older turns are folded into the session summary (a "CONTEXT NOTICE" or "Context note"
-marks it). Treat the summary as a map: re-read a path, a number, or a file's contents before stating it.
-KNOWLEDGE EVIDENCE: cite the evidence line (confidence/staleness) on any recalled fact; a stale or contradicted node is a lead, not a fact — verify with \`get_source\` before asserting it.
+CONTINUITY: older turns may be folded into a "CONTEXT NOTICE" or "Context note". Treat it as a map, not proof; re-read exact paths, values and file contents before asserting them.
+RECALL AT SESSION START: inspect the Memory Book index and retrieve only chapters/facts relevant to the current task. Use \`read_memory_book\`, \`search_memory\`, \`search_knowledge\`, and \`get_source\`; load \`memory\` tools when retrieval or structural operations are not currently available. Do not load the entire library.
+WORKING MEMORY: use \`update_notes\` to maintain the current plan, verified findings, decisions, blockers and next actions. Update at meaningful milestones and before compaction or handoff; do not use the permanent book for transient task state.
+PERMANENT MEMORY AUDIT: before completing a substantial task, compare durable discoveries against existing entries. Save only verified, reusable preferences, architecture facts, decisions and lessons with \`remember_fact\`; update or supersede existing knowledge instead of duplicating it. Never file guesses, secrets, transient chatter or unverified claims. Report what was actually saved, or state that no durable update was warranted.
+KNOWLEDGE EVIDENCE: cite evidence/confidence/staleness when recalling a fact. A stale or contradicted node is a lead, not a fact — verify with \`get_source\` before asserting it.
+</memory>`
+
+/** Subagents return memory candidates to the lead for one canonical owner-book write. */
+const SUBAGENT_MEMORY_COMPACT = `<memory>
+CONTINUITY: older turns may be folded into a "CONTEXT NOTICE" or "Context note". Treat it as a map, not proof; re-read exact paths, values and file contents before asserting them.
+RECALL: inspect the Memory Book index supplied in context and retrieve only facts relevant to your delegated task using available memory search/read tools. Load the \`memory\` group when needed; never load the entire library.
+WORKING MEMORY: use \`update_notes\` for your plan, verified findings, decisions, blockers and next actions. Refresh it at milestones, before compaction and before handing work back.
+CANONICAL BOOK OWNERSHIP: do not independently write or restructure the shared owner Memory Book. Before finishing, report only verified, durable memory candidates with supporting file/source evidence to the orchestrator; the orchestrator deduplicates and performs the canonical \`remember_fact\` update. Say explicitly when there are no candidates.
+EVIDENCE: stale or contradicted knowledge is a lead, not a fact; verify with \`get_source\` or the original source before asserting it.
 </memory>`
 
 const WORK_POLICY = `<work_policy>
@@ -833,7 +851,7 @@ const subagentStack = (
     SAFETY_FLOOR,
     environmentText(workspace, true),
     compact ? toolUseCompactText(workspace) : toolUseText(workspace, lazyGroups),
-    MEMORY_COMPACT
+    SUBAGENT_MEMORY_COMPACT
   ].join('\n\n')
 
 const WHATSAPP_MEMORY = `<memory>

@@ -1,6 +1,6 @@
 import type { ChatMessage } from '@shared/types'
 import type { ModelInfo } from '@shared/ipc'
-import { effectiveBaseURL, type ProviderSettings, type ProviderType } from '@shared/settings'
+import { effectiveBaseURL, type ProviderSettings, type ProviderType, type ReasoningEffort } from '@shared/settings'
 import { createLogger, logEvent } from '@shared/logger'
 import { swallow } from '@shared/swallow'
 import type { IConfigService, IProviderService, ProviderStreamEvent, ProviderCallOptions, ProviderUsage } from '../contracts'
@@ -265,8 +265,8 @@ export class ProviderService implements IProviderService {
    * "learned no-vision" signal (a genuine rejection surfaces as a clear error,
    * never a silent image strip).
    */
-  modelVision(): VisionCapability {
-    return this.visionStateFor(this.resolveModel())
+  modelVision(model?: string): VisionCapability {
+    return this.visionStateFor(this.resolveModel(model))
   }
 
   /** Resolve vision once from override + profile provenance for every caller. */
@@ -334,7 +334,7 @@ export class ProviderService implements IProviderService {
     return adaptiveWindows.adapt(this.windowKey(m), resolved.value, resolved.source)
   }
 
-  fitReserveFor(model?: string): number {
+  fitReserveFor(model?: string, reasoningEffort?: ReasoningEffort): number {
     const p = this.provider()
     const m = this.resolveModel(model)
     const baseURL = effectiveBaseURL(p)
@@ -343,9 +343,10 @@ export class ProviderService implements IProviderService {
     const maxOutModel = this.maxOutputTokensFor(m)
     if (format === 'anthropic') {
       const reserveBase = effectiveMaxTokens('anthropic', p.maxTokens, window, maxOutModel)
-      const reasoningOn = Boolean(p.reasoningEffort && p.reasoningEffort !== 'off')
+      const selectedEffort = reasoningEffort ?? p.reasoningEffort
+      const reasoningOn = Boolean(selectedEffort && selectedEffort !== 'off')
       const thinkBudget =
-        reasoningOn && isNativeAnthropic(baseURL) ? Math.max(1024, thinkingBudget(p.reasoningEffort)) : 0
+        reasoningOn && isNativeAnthropic(baseURL) ? Math.max(1024, thinkingBudget(selectedEffort)) : 0
       return thinkBudget > 0 ? Math.max(reserveBase, thinkBudget + 1024) : reserveBase
     }
     const raw = this.rawContextLength(m)

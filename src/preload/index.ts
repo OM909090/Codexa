@@ -215,6 +215,7 @@ export function createCodexaApi(): CodexaApi {
     teamDelete: (teamId) => invoke(IPC.teamDelete, teamId),
     teamClearFinished: (workspace) => invoke(IPC.teamClearFinished, workspace),
     teamResume: (teamId, agentId, instruction) => invoke(IPC.teamResume, teamId, agentId, instruction),
+    teamSetModel: (teamId, agentId, model, reasoningEffort) => invoke(IPC.teamSetModel, teamId, agentId, model, reasoningEffort),
     teamDoc: (teamId, doc) => invoke(IPC.teamDoc, teamId, doc),
     teamPrivateFiles: (teamId, agentId) => invoke(IPC.teamPrivateFiles, teamId, agentId),
     teamReadPrivate: (teamId, agentId, rel) => invoke(IPC.teamReadPrivate, teamId, agentId, rel),

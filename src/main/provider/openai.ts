@@ -106,11 +106,12 @@ export function buildOpenAIBody(
 
   // Output token ceiling:
   //  • Explicit user/call maxTokens > 0 is honored (clamped safely to remaining room when huge).
-  //  • When requestMaxOutput is set (compaction / subagents) and maxTokens is auto (0),
-  //    explicitly request the model's full maxOutputTokens so OpenAI-compatible providers
-  //    (DeepSeek, Groq, Ollama, OpenRouter) don't silently cap replies at 4,096 tokens.
+  //  • When requestMaxOutput is set (compaction / subagents) request the model's full
+  //    resolved maxOutputTokens (clamped to remaining context room) even when a smaller
+  //    explicit setting exists — the same rule as the Anthropic adapter — so subagent
+  //    final reports are not cut at the configured chat cap.
   let wireMaxOut = maxOutSetting
-  if (wireMaxOut <= 0 && ctx.requestMaxOutput) {
+  if (ctx.requestMaxOutput) {
     const inputTokens =
       systemTokens + toolTokens + fitted.reduce((n, m) => n + estimateMessageTokens(m), 0)
     const remaining = Math.max(1024, ctx.contextWindow - inputTokens - 512)

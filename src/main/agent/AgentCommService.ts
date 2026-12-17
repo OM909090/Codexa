@@ -3,6 +3,7 @@ import path from 'node:path'
 import { readFile, stat } from 'node:fs/promises'
 import { createLogger } from '@shared/logger'
 import { type AgentCommRecord, type AgentEvent, type WhatsAppMessage, type WorkspaceId, WORKSPACE_IDS, MULTI_SESSION_WORKSPACES, parseSessionWorkspace, isOwnerWorkspace } from '@shared/types'
+import { isMasterConversation, waMasterConversationId } from '@shared/waMaster'
 import { swallow } from '@shared/swallow'
 import type { ChatAttachment } from '@shared/ipc'
 import { isBroadcastJid, isGroupJid, normalizeJid, phoneDigits } from '../services/waJid'
@@ -14,6 +15,7 @@ import type {
   IChatService,
   IEventBus,
   IKnowledgeService,
+  ISessionService,
   RelayFile
 } from '../contracts'
 
@@ -41,7 +43,7 @@ export interface WhatsAppRelayPort {
     | {
         kind: 'running'
         relay: { id: string; status: string }
-        finished: Promise<{ id: string; status: string; result?: string; error?: string }>
+        finished: Promise<{ id: string; status: string; result?: string; error?: string; artifacts?: string[] }>
       }
     | { kind: 'held'; relay: { id: string }; reason: string }
     | { kind: 'duplicate'; relay: { id: string; status: string } }
@@ -60,10 +62,18 @@ interface RelayJob {
   /** The conversation the initiator was in — threaded so a report-back is
    *  delivered into it (see AgentCommRelayInput.fromConversation). */
   fromConversation?: string
+  /** The initiator's real SessionService session id (report-backs target it directly). */
+  fromSession?: string
   toWorkspace: WorkspaceId
   toConversation?: string
   /** Explicit target session for a workspace agent (see AgentCommRelayInput.toSession). */
   toSession?: string
+  /** Same id as toSession (resolved target session) for response/report code. */
+  targetSessionId?: string
+  /** Concrete ChatService conversation id twin of the target session, when known. */
+  targetConversationId?: string
+  /** True when this relay created a fresh target session. */
+  createdSession?: boolean
   expectReply: boolean
   /** Start a fresh dedicated target session instead of reusing the per-origin
    *  relay thread (see AgentCommRelayInput.newProject). */
@@ -146,6 +156,9 @@ const MEDIA_BY_EXT: Record<string, { mime: string; kind: RelayFile['kind'] }> = 
   '.mov': { mime: 'video/quicktime', kind: 'video' },
   '.mp3': { mime: 'audio/mpeg', kind: 'audio' },
   '.wav': { mime: 'audio/wav', kind: 'audio' },
+  '.ogg': { mime: 'audio/ogg', kind: 'audio' },
+  '.opus': { mime: 'audio/opus', kind: 'audio' },
+  '.m4a': { mime: 'audio/mp4', kind: 'audio' },
   '.pdf': { mime: 'application/pdf', kind: 'document' },
   '.docx': { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', kind: 'document' },
   '.md': { mime: 'text/markdown', kind: 'document' },
@@ -216,6 +229,8 @@ interface RelayOrigin {
    *  and stays in its session — not a generic relay lane the send tool can't
    *  resolve a recipient from. */
   fromConversation?: string
+  /** The initiator's real session id, so a workspace-session reply lands in it. */
+  fromSession?: string
 }
 
 /**
@@ -278,7 +293,9 @@ export class AgentCommService implements IAgentCommService {
      * goes through the master (persisted, idempotent, approval-checked, routed to
      * the chat's worker or to the master console). Absent = the previous direct path.
      */
-    private readonly whatsappGateway?: WhatsAppRelayPort
+    private readonly whatsappGateway?: WhatsAppRelayPort,
+    /** Shared SessionService directory: session-addressed relays + stable relay sessions. */
+    private readonly sessionDirectory?: ISessionService
   ) {
     // Seed the in-memory ring from durable storage. The store returns newest
     // first; reverse to oldest-first so it matches the append order push() uses
@@ -314,19 +331,13 @@ export class AgentCommService implements IAgentCommService {
     const toWorkspace = input.toWorkspace
     const toConversation = input.toConversation?.trim() || undefined
     const fromConversation = input.fromConversation?.trim() || undefined
-    // Explicit target session — honoured ONLY when it is a real session id that
-    // belongs to the target workspace AND that workspace multiplexes sessions.
-    // Anything else (a channel target, a mismatched/garbage id) falls through to
-    // the existing routing rather than trusting a spoofed cross-workspace id.
-    const rawToSession = input.toSession?.trim() || undefined
-    const toSession =
-      rawToSession && MULTI_SESSION_WORKSPACES.has(toWorkspace) && parseSessionWorkspace(rawToSession) === toWorkspace
-        ? rawToSession
-        : undefined
+    const fromSession = input.fromSession?.trim() || undefined
     const provenance = (input.provenance?.trim() || defaultProvenance(input.fromWorkspace, toWorkspace))
     // Files handed across the network. Bounded so one relay can't attach an
     // unreasonable number of paths (and, for images, reads).
     const files = (input.files ?? []).slice(0, MAX_RELAY_FILES)
+    const originKey = `${input.fromWorkspace}:${fromSession ?? fromConversation ?? (input.fromTaskId || id)}`
+    const rawToSession = input.toSession?.trim() || undefined
 
     const base: AgentCommRecord = {
       id,
@@ -348,6 +359,53 @@ export class AgentCommService implements IAgentCommService {
     if (!WORKSPACE_IDS.includes(toWorkspace)) {
       return this.settle(base, 'declined', { error: `Unknown target workspace "${toWorkspace}".` })
     }
+
+    // ── Session-addressed routing ─────────────────────────────────────────
+    // An explicit `toSession` names a REAL session of the target workspace
+    // (assistant, code, telegram's bound chat session, or a WhatsApp MASTER
+    // session). `newProject` creates a fresh real session on the target and
+    // returns its id; absent session addressing, assistant/code relays reuse a
+    // STABLE per-origin relay session. Without the shared session directory
+    // (lightweight tests) the previous conversation-id routing is preserved.
+    let targetSessionId: string | undefined
+    let targetConversationId: string | undefined
+    let createdSession = false
+    if (rawToSession) {
+      if (!this.isValidTargetSession(rawToSession, toWorkspace)) {
+        return this.settle(base, 'declined', {
+          error: `Target session "${rawToSession}" is not a valid session of the ${toWorkspace} workspace.`
+        })
+      }
+      targetSessionId = rawToSession
+      targetConversationId =
+        this.sessionTailFor(toWorkspace, rawToSession) ??
+        (toWorkspace === 'whatsapp'
+          ? waMasterConversationId(rawToSession)
+          : toWorkspace === 'assistant' || toWorkspace === 'code'
+            ? rawToSession
+            : undefined)
+    } else if (input.newProject) {
+      if (toWorkspace === 'whatsapp' || toWorkspace === 'assistant' || toWorkspace === 'code') {
+        const created = this.createRelaySession(toWorkspace, `${toWorkspace === 'whatsapp' ? 'Master' : 'Relay'} · ${intent.slice(0, 42)}`)
+        if (created) {
+          targetSessionId = created.sessionId
+          targetConversationId = created.conversationId
+          createdSession = true
+        } else if (toWorkspace !== 'whatsapp') {
+          // Session directory unavailable (lightweight harness): previous random thread.
+          targetConversationId = `relay:new:${crypto.randomUUID().slice(0, 8)}`
+        } else {
+          return this.settle(base, 'declined', {
+            error: 'Cannot open a new WhatsApp master session — the shared session service is unavailable.'
+          })
+        }
+      } else {
+        return this.settle(base, 'declined', {
+          error: `newProject is not supported for ${toWorkspace} — pass the existing chat id as conversationId instead.`
+        })
+      }
+    }
+
     // ── Hub-to-per-user delegation (WhatsApp) ─────────────────────────────
     // When another workspace reaches WhatsApp WITHOUT naming a conversation,
     // the relay would otherwise run on the shared relay lane — a central agent
@@ -361,7 +419,7 @@ export class AgentCommService implements IAgentCommService {
     // contact), and per-contact isolation downstream is unchanged.
     let hubAdoptedJid: string | undefined
     let hubAdoptedName: string | undefined
-    if (toWorkspace === 'whatsapp' && !toConversation && !toSession && !input.newProject) {
+    if (toWorkspace === 'whatsapp' && !toConversation && !targetSessionId && !rawToSession && !input.newProject) {
       const hit = this.resolveHubContact(intent)
       if (hit) {
         hubAdoptedJid = hit.jid
@@ -369,19 +427,31 @@ export class AgentCommService implements IAgentCommService {
       }
     }
     const effectiveToConversation = toConversation ?? hubAdoptedJid
-    // The concrete conversation this relay will run in — an explicit session wins,
-    // then a channel/JID, else '' (the target workspace's main conversation). Used
-    // BOTH as the ChatService conversationId (via resolveRelayConversation) and as
-    // the in-flight lock key, so the lock is per-SESSION when a session is
-    // addressed: a relay to session A can no longer serialize behind, supersede, or
-    // leak into session B of the same workspace.
-    const targetConversation = toSession ?? effectiveToConversation ?? ''
-    const targetKey = `${toWorkspace}#${targetConversation}`
+    // Stable per-origin relay session for workspace agents (assistant/code):
+    // repeated relays from the same origin land in the SAME dedicated session —
+    // never the owner's open session and never a fresh session per relay.
+    if (!targetSessionId && !rawToSession && !input.newProject && (toWorkspace === 'assistant' || toWorkspace === 'code')) {
+      const stable = this.ensureStableRelaySession(toWorkspace, originKey)
+      if (stable) {
+        targetSessionId = stable.sessionId
+        targetConversationId = stable.conversationId
+      }
+    }
+    // The concrete conversation this relay will run in. Used BOTH as the
+    // ChatService conversationId and as the in-flight lock key, so a relay to
+    // session A can never serialize behind, supersede, or leak into session B.
+    const targetConversation = targetSessionId ? (targetConversationId ?? targetSessionId) : (effectiveToConversation ?? '')
+    const targetKey =
+      toWorkspace === 'whatsapp'
+        ? `whatsapp#${effectiveToConversation ? effectiveToConversation : targetSessionId ? targetSessionId : `relay:${originKey}`}`
+        : `${toWorkspace}#${targetConversation}`
     const sourceKey = `${input.fromWorkspace}#${fromConversation ?? ''}`
     // Self-relay guard: still block "same workspace, no explicit destination", but
     // ALLOW an explicit cross-session relay within one workspace (session A → B is
     // legitimate and lands in B's own scope, not the sender's).
-    if (targetKey === sourceKey || (toWorkspace === input.fromWorkspace && !toConversation && !toSession)) {
+    const sameWorkspaceNoDest =
+      toWorkspace === input.fromWorkspace && !toConversation && !rawToSession && !input.newProject
+    if (targetKey === sourceKey || sameWorkspaceNoDest) {
       return this.settle(base, 'declined', { error: 'An agent cannot relay to itself.' })
     }
     if (this.inFlight >= MAX_INFLIGHT) {
@@ -401,9 +471,12 @@ export class AgentCommService implements IAgentCommService {
       fromWorkspace: input.fromWorkspace,
       fromTaskId: input.fromTaskId,
       ...(fromConversation ? { fromConversation } : {}),
+      ...(fromSession ? { fromSession } : {}),
       toWorkspace,
       ...(effectiveToConversation ? { toConversation: effectiveToConversation } : {}),
-      ...(toSession ? { toSession } : {}),
+      ...(targetSessionId ? { toSession: targetSessionId, targetSessionId } : {}),
+      ...(targetConversationId ? { targetConversationId } : {}),
+      ...(createdSession ? { createdSession: true } : {}),
       expectReply: input.expectReply !== false,
       ...(input.newProject ? { newProject: true } : {}),
       // Hub adoption marker: the hub pinned this onto one contact's own lane.
@@ -439,11 +512,149 @@ export class AgentCommService implements IAgentCommService {
         status: 'sent',
         response:
           `The ${toWorkspace} agent is finishing an earlier relayed task, so this is QUEUED (position ` +
-          `${queue.length}) and will run automatically as soon as it frees up. Do NOT resend it; continue your work.`
+          `${queue.length}) and will run automatically as soon as it frees up. Do NOT resend it; continue your work.` +
+          this.sessionNote(targetSessionId, createdSession),
+        ...(targetSessionId ? { sessionId: targetSessionId } : {})
       }
     }
 
     return this.dispatch(job)
+  }
+
+  /** Append a one-line session note to a relay acknowledgement. */
+  private sessionNote(sessionId?: string, created = false): string {
+    return sessionId
+      ? ` Target session: ${sessionId}${created ? ' (new)' : ''} — reuse it with toSession for follow-ups.`
+      : ''
+  }
+
+  /** The conversation-key tail bound to a session (e.g. `wa-master:<sid>`,
+   *  `<chatId>`, or the session id itself), when one exists. */
+  private sessionTailFor(workspace: WorkspaceId, sessionId: string): string | undefined {
+    try {
+      const key = this.sessionDirectory?.conversationForSession?.(sessionId)
+      if (key && key.startsWith(`${workspace}#`)) return key.slice(workspace.length + 1)
+    } catch {
+      // fall through
+    }
+    return undefined
+  }
+
+  /** True when `sessionId` is a REAL session owned by `workspace`. For WhatsApp
+   *  only MASTER sessions are addressable this way (contact chats stay on their
+   *  worker/gateway path). Fails closed when the session directory exists but
+   *  cannot confirm the session; without a directory (lightweight tests) the
+   *  old multi-session parse check is preserved. */
+  private isValidTargetSession(sessionId: string, workspace: WorkspaceId): boolean {
+    const s = this.sessionDirectory
+    if (!s) return MULTI_SESSION_WORKSPACES.has(workspace) && parseSessionWorkspace(sessionId) === workspace
+    if (parseSessionWorkspace(sessionId) !== workspace) return false
+    const owner = s.workspaceForSession?.(sessionId)
+    if (owner !== workspace) return false
+    if (workspace === 'whatsapp') {
+      const key = this.sessionTailFor('whatsapp', sessionId)
+      return Boolean(key && isMasterConversation(key))
+    }
+    return true
+  }
+
+  /** Create a FRESH real session on the target workspace (returns its id). */
+  private createRelaySession(
+    workspace: WorkspaceId,
+    titleSeed: string
+  ): { sessionId: string; conversationId?: string } | null {
+    const s = this.sessionDirectory
+    if (!s || typeof s.create !== 'function') return null
+    const title = titleSeed.trim().replace(/\s+/g, ' ').slice(0, 52) || 'Relay session'
+    const { sessionId } = s.create(workspace, { title })
+    if (workspace === 'whatsapp') {
+      const conversationId = waMasterConversationId(sessionId)
+      if (typeof s.bindConversation === 'function') {
+        s.bindConversation(`whatsapp#${conversationId}`, sessionId, 'whatsapp')
+      }
+      return { sessionId, conversationId }
+    }
+    if (workspace === 'assistant' || workspace === 'code') {
+      if (typeof s.bindConversation === 'function') s.bindConversation(`${workspace}#${sessionId}`, sessionId, workspace)
+      return { sessionId, conversationId: sessionId }
+    }
+    return { sessionId }
+  }
+
+  /** One STABLE relay session per (target workspace, origin) for assistant/code —
+   *  repeated relays from the same origin reuse it instead of touching the
+   *  owner's open session or minting a fresh session each time. */
+  private ensureStableRelaySession(
+    workspace: WorkspaceId,
+    originKey: string
+  ): { sessionId: string; conversationId: string } | null {
+    const s = this.sessionDirectory
+    if (
+      !s ||
+      typeof s.create !== 'function' ||
+      typeof s.bindConversation !== 'function' ||
+      typeof s.sessionForConversation !== 'function'
+    ) {
+      return null
+    }
+    const hash = crypto.createHash('sha256').update(`${workspace}\u0001${originKey}`).digest('hex').slice(0, 12)
+    const tail = `relay:${hash}`
+    const key = `${workspace}#${tail}`
+    const existing = s.sessionForConversation(key)
+    if (existing) {
+      const owner = s.workspaceForSession?.(existing)
+      if (owner === undefined || owner === workspace) return { sessionId: existing, conversationId: tail }
+    }
+    const title = `Relay · ${originKey.slice(0, 40) || 'agent'}`
+    const { sessionId } = s.create(workspace, { title })
+    s.bindConversation(key, sessionId, workspace)
+    return { sessionId, conversationId: tail }
+  }
+
+  /** Workspace session directory for agents (assistant/code/telegram sessions;
+   *  WhatsApp MASTER sessions only). */
+  async listWorkspaceSessions(
+    workspace: WorkspaceId,
+    limit = 20
+  ): Promise<
+    Array<{ id: string; title: string; createdAt: number; updatedAt: number; messageCount: number; active?: boolean; master?: boolean }>
+  > {
+    const s = this.sessionDirectory
+    if (!s) return []
+    const cap = Math.max(1, Math.min(50, Math.floor(limit) || 20))
+    let entries
+    try {
+      entries = s.list(Math.max(50, Math.min(500, cap * 10))).filter((e) => e.workspace === workspace && !e.parentSessionId)
+    } catch {
+      return []
+    }
+    const activeId = s.activeFor?.(workspace)
+    const out: Array<{
+      id: string
+      title: string
+      createdAt: number
+      updatedAt: number
+      messageCount: number
+      active?: boolean
+      master?: boolean
+    }> = []
+    for (const e of entries) {
+      const tail = this.sessionTailFor(workspace, e.id)
+      const master = workspace === 'whatsapp' && Boolean(tail && isMasterConversation(tail))
+      if (workspace === 'whatsapp' && !master) continue
+      const msgs = s.messages(e.id)
+      const lastAt = msgs.reduce((m, x) => Math.max(m, x.createdAt ?? 0), e.createdAt)
+      out.push({
+        id: e.id,
+        title: (e.customTitle ?? '').trim() || e.title?.trim() || 'New session',
+        createdAt: e.createdAt,
+        updatedAt: lastAt,
+        messageCount: msgs.length,
+        ...(activeId === e.id ? { active: true } : {}),
+        ...(master ? { master: true } : {})
+      })
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, cap)
   }
 
   /**
@@ -519,17 +730,12 @@ export class AgentCommService implements IAgentCommService {
    *    shared relay lane.
    */
   private resolveRelayConversation(job: RelayJob): string {
-    // An explicit target SESSION is the most specific address — deliver there
-    // verbatim so the relayed turn runs in EXACTLY that session (its events are
-    // then stamped with it and isolated by the renderer), never the target's
-    // active/latest session. Validated in `relay()` to belong to `toWorkspace`.
+    // The resolved session/conversation computed in relay() is authoritative.
+    if (job.targetConversationId !== undefined) return job.targetConversationId
     if (job.toSession) return job.toSession
     if (job.toConversation) return job.toConversation
     if (job.newProject) return `relay:new:${crypto.randomUUID().slice(0, 8)}`
     const isChannel = job.toWorkspace === 'whatsapp' || job.toWorkspace === 'telegram'
-    // Workspace agents run relays in their MAIN conversation (see doc above) so
-    // the round-trip is visible and continues the owner's live thread. Channels
-    // keep the shared relay lane because they have no single main conversation.
     return isChannel ? RELAY_CONVERSATION : ''
   }
 
@@ -609,13 +815,12 @@ export class AgentCommService implements IAgentCommService {
         // actually SEE what it was handed (paths alone are unreadable to a model).
         // Non-image files ride as the explicit path lines in `wrapped`.
         ...(imageAttachments.length > 0 ? { attachments: imageAttachments } : {}),
-        // Which session the relayed turn runs in — resolved by the centralized
-        // policy (see resolveRelayConversation): an explicit chat/JID verbatim, a
-        // fresh thread for newProject, the target workspace's MAIN conversation
-        // for a workspace agent (so the round-trip is visible and continues the
-        // owner's live thread instead of piling up an isolated relay session),
-        // else the shared relay lane for a channel.
+        // Which session the relayed turn runs in. An explicit target session
+        // (and a stable per-origin/created relay session) passes `sessionId` to
+        // ChatService so the EXACT real session is adopted; the conversationId
+        // tail twins it for tools/events. Channels keep their JID/chat lane.
         conversationId: this.resolveRelayConversation(job),
+        ...(job.targetSessionId ? { sessionId: job.targetSessionId } : {}),
         ...(isOwnerRelay ? { ownerRelay: true } : {}),
         // NOT hidden. `hidden` means "ephemeral" end-to-end: ChatService skips
         // `memory.remember` + `session.append`, and the Orchestrator then skips
@@ -663,7 +868,8 @@ export class AgentCommService implements IAgentCommService {
         fromWorkspace: job.fromWorkspace,
         relayId: id,
         at: Date.now(),
-        ...(job.fromConversation ? { fromConversation: job.fromConversation } : {})
+        ...(job.fromConversation ? { fromConversation: job.fromConversation } : {}),
+        ...(job.fromSession ? { fromSession: job.fromSession } : {})
       }
       if (toConversation) this.rememberReplyOrigin(toWorkspace, toConversation, origin)
       else this.relayTaskOrigin.set(taskId, origin)
@@ -687,7 +893,7 @@ export class AgentCommService implements IAgentCommService {
           this.recordKnowledge(base, outcome.response)
           this.settle(base, 'responded', { response: outcome.response })
           if (wantReplyBack) {
-            this.reportAgentReply(job.fromWorkspace, toWorkspace, outcome.response ?? '', outcome.artifacts ?? [], job.fromConversation)
+            this.reportAgentReply(job.fromWorkspace, toWorkspace, outcome.response ?? '', outcome.artifacts ?? [], job.fromConversation, job.fromSession)
           }
         } else {
           this.settle(base, outcome.status, { error: outcome.error })
@@ -697,7 +903,7 @@ export class AgentCommService implements IAgentCommService {
           // report-back is `expectReply:false`, so a failing report-back does not
           // itself spawn another (no loop).
           if (wantReplyBack) {
-            this.reportAgentFailure(job.fromWorkspace, toWorkspace, outcome.status, outcome.error, job.fromConversation)
+            this.reportAgentFailure(job.fromWorkspace, toWorkspace, outcome.status, outcome.error, job.fromConversation, job.fromSession)
           }
         }
       })
@@ -710,7 +916,9 @@ export class AgentCommService implements IAgentCommService {
       status: 'sent',
       response:
         `Delivered to the ${toWorkspace} agent — it will handle the task and reply back to you when it finishes. ` +
-        'Do NOT wait; continue your work. Its reply arrives later as a separate message.'
+        'Do NOT wait; continue your work. Its reply arrives later as a separate message.' +
+        this.sessionNote(job.targetSessionId, job.createdSession),
+      ...(job.targetSessionId ? { sessionId: job.targetSessionId } : {})
     }
   }
 
@@ -741,7 +949,8 @@ export class AgentCommService implements IAgentCommService {
         intent,
         files: files.map((f) => ({ name: f.name, ...(f.path ? { path: f.path } : {}) })),
         ...(job.fromTaskId ? { fromTaskId: job.fromTaskId } : {}),
-        ...(job.fromConversation ? { fromSession: job.fromConversation } : {}),
+        ...(job.fromSession ? { fromSession: job.fromSession } : job.fromConversation ? { fromSession: job.fromConversation } : {}),
+        ...(job.toSession ? { targetSessionId: job.toSession } : {}),
         ...(job.toConversation?.includes('@') ? { recipientJid: job.toConversation } : {}),
         ...(job.hubDelegated?.name ? { recipientName: job.hubDelegated.name } : {}),
         commId: id
@@ -770,7 +979,8 @@ export class AgentCommService implements IAgentCommService {
           fromWorkspace: job.fromWorkspace,
           relayId: id,
           at: Date.now(),
-          ...(job.fromConversation ? { fromConversation: job.fromConversation } : {})
+          ...(job.fromConversation ? { fromConversation: job.fromConversation } : {}),
+          ...(job.fromSession ? { fromSession: job.fromSession } : {})
         })
       }
       void admission.finished
@@ -779,11 +989,20 @@ export class AgentCommService implements IAgentCommService {
             const text = relay.result ?? ''
             this.recordKnowledge(base, text)
             this.settle(base, 'responded', { response: text })
-            if (job.expectReply) this.reportAgentReply(job.fromWorkspace, 'whatsapp', text, [], job.fromConversation)
+            if (job.expectReply) {
+              this.reportAgentReply(
+                job.fromWorkspace,
+                'whatsapp',
+                text,
+                relay.artifacts ?? [],
+                job.fromConversation,
+                job.fromSession
+              )
+            }
           } else {
             this.settle(base, 'failed', { error: relay.error ?? 'the WhatsApp worker did not finish' })
             if (job.expectReply) {
-              this.reportAgentFailure(job.fromWorkspace, 'whatsapp', 'failed', relay.error, job.fromConversation)
+              this.reportAgentFailure(job.fromWorkspace, 'whatsapp', 'failed', relay.error, job.fromConversation, job.fromSession)
             }
           }
         })
@@ -794,7 +1013,9 @@ export class AgentCommService implements IAgentCommService {
         status: 'sent',
         response:
           'Delivered to the WhatsApp master, which routes it to the right chat. It replies back to you when it finishes. ' +
-          'Do NOT wait; continue your work.'
+          'Do NOT wait; continue your work.' +
+          this.sessionNote(job.toSession, job.createdSession),
+        ...(job.toSession ? { sessionId: job.toSession } : {})
       }
     } catch (err) {
       release()
@@ -1043,7 +1264,9 @@ export class AgentCommService implements IAgentCommService {
     artifacts: string[] = [],
     /** The conversation the sender was in — deliver the report-back into it so it
      *  lands in the right session (not a generic relay lane). Absent ⇒ relay lane. */
-    fromConversation?: string
+    fromConversation?: string,
+    /** The sender's real session id — workspace-session replies land in it directly. */
+    fromSession?: string
   ): void {
     const text = (reply ?? '').trim()
     // Treat gateway silence tokens as bare — but NEVER silently drop a
@@ -1067,11 +1290,12 @@ export class AgentCommService implements IAgentCommService {
             '\nImages are attached so you can SEE the result; verify it before reporting success onward.'
           : ''
       const said = bare ? 'finished the task you sent it.' : `replied:\n"${text.slice(0, MAX_INTENT_CHARS)}"`
+      const dest = this.replyTarget(sender, fromConversation, fromSession)
       await this.relay({
         fromWorkspace: target,
         fromTaskId: '',
         toWorkspace: sender,
-        ...(fromConversation ? { toConversation: fromConversation } : {}),
+        ...dest,
         intent:
           `The ${target} agent finished the task you sent it and ${said}${proof}\n\n` +
           'Use this result as needed (e.g. tell the owner, or continue your work).',
@@ -1080,6 +1304,20 @@ export class AgentCommService implements IAgentCommService {
         expectReply: false
       })
     })().catch((err) => swallow(err, 'agent_comm.agent_reply_report_failed', { to: sender }, 'warn'))
+  }
+
+  /** Report-backs into a WORKSPACE session target that session by id; channel
+   *  chats (Telegram chat id / WhatsApp contact JID) keep their conversation id. */
+  private replyTarget(
+    sender: WorkspaceId,
+    fromConversation?: string,
+    fromSession?: string
+  ): { toSession?: string; toConversation?: string } {
+    const sessionOwned =
+      sender === 'assistant' || sender === 'code' || (sender === 'whatsapp' && isMasterConversation(fromConversation))
+    if (sessionOwned && fromSession) return { toSession: fromSession }
+    if (fromConversation) return { toConversation: fromConversation }
+    return {}
   }
 
   /**
@@ -1095,14 +1333,16 @@ export class AgentCommService implements IAgentCommService {
     target: WorkspaceId,
     status: AgentCommRecord['status'],
     error: string | undefined,
-    fromConversation?: string
+    fromConversation?: string,
+    fromSession?: string
   ): void {
     const why = (error ?? '').trim() || (status === 'timeout' ? 'it did not respond in time' : 'the task did not complete')
+    const dest = this.replyTarget(sender, fromConversation, fromSession)
     void this.relay({
       fromWorkspace: target,
       fromTaskId: '',
       toWorkspace: sender,
-      ...(fromConversation ? { toConversation: fromConversation } : {}),
+      ...dest,
       intent:
         `The ${target} agent could NOT complete the task you relayed to it (${status}): ${why.slice(0, MAX_INTENT_CHARS)}\n\n` +
         'Decide how to proceed — retry with a fix, tell the owner, or continue your own work.',
@@ -1191,17 +1431,12 @@ export class AgentCommService implements IAgentCommService {
     const reply = (rawText ?? '').trim()
     if (!reply) return
     const who = channel === 'whatsapp' ? 'WhatsApp contact' : 'Telegram chat'
+    const dest = this.replyTarget(origin.fromWorkspace, origin.fromConversation, origin.fromSession)
     void this.relay({
       fromWorkspace: channel,
       fromTaskId: '',
       toWorkspace: origin.fromWorkspace,
-      // Deliver the report-back INTO the exact conversation that asked (the
-      // Telegram chat / assistant conversation the owner was in), so the
-      // originating agent's send tool resolves the right recipient AND the reply
-      // lands in that conversation's own session — the owner sees it where they
-      // asked, and a later "did they reply?" has it in context. Absent ⇒ the
-      // dedicated relay lane (prior behaviour).
-      ...(origin.fromConversation ? { toConversation: origin.fromConversation } : {}),
+      ...dest,
       intent:
         `The ${who} you messaged on the owner's behalf just replied:\n"${reply.slice(0, MAX_INTENT_CHARS)}"\n\n` +
         'Relay this reply back to the owner (who asked you to message them).',

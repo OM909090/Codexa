@@ -1,7 +1,6 @@
 import { readFile, writeFile, mkdir, copyFile, stat, readdir, unlink } from 'node:fs/promises'
-import { join, basename } from 'node:path'
+import { join, basename, isAbsolute } from 'node:path'
 import { homedir } from 'node:os'
-import { randomUUID } from 'node:crypto'
 import QRCode from 'qrcode'
 import { createLogger, logEvent } from '@shared/logger'
 import {
@@ -92,8 +91,6 @@ import {
 import {
   parseMediaStatePayload,
   parsePendingMediaPayload,
-  parseMasterManifestPayload,
-  parseMasterSessionMessagesPayload,
   selectBudgetedContextLines
 } from './whatsapp/waBridgeHelpers'
 import {
@@ -124,6 +121,7 @@ import { tokenService } from '../provider/TokenService'
 import type { WhatsAppMasterService } from './whatsapp/master/WhatsAppMasterService'
 import { groupDecision, replyApprovalReason, sendHash } from './whatsapp/master/policies'
 import {
+  isMasterConversation,
   WA_MASTER_CONVERSATION_ID,
   type WaMasterSnapshot,
   type WaWorker,
@@ -131,6 +129,8 @@ import {
   type WaWorkerTask
 } from '@shared/waMaster'
 import { buildMasterTurnPrompt, buildWorkerTaskPrompt } from './whatsapp/master/masterPrompts'
+import { WhatsAppMasterSessionDirectory } from './whatsapp/master/masterSessionDirectory'
+import { harvestArtifactPaths } from '../agent/AgentCommService'
 
 const log = createLogger('whatsapp')
 
@@ -315,6 +315,8 @@ export interface OwnerTaskResult {
   text: string
   error?: string
   taskId?: string
+  /** Absolute file paths the turn produced/fetched (artifact proof for relay report-backs). */
+  artifacts?: string[]
 }
 
 /** Upper bound for one owner-authorized lane task before it is cancelled. */
@@ -496,8 +498,7 @@ export class WhatsAppBridge implements IWhatsAppService {
   /** Owner-only observability: the last few turns per JID (in memory). */
   private readonly probes = new TurnProbeLog()
   private sessionService: ISessionService | undefined
-  private activeMasterSessionId: string | undefined
-  private hydratedMasterSessionId: string | undefined
+  private readonly masterSessions: WhatsAppMasterSessionDirectory
 
   constructor(
     private readonly config: IConfigService,
@@ -508,6 +509,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     private readonly deps: WhatsAppBridgeDeps = {}
   ) {
     this.sessionService = deps.session
+    this.masterSessions = new WhatsAppMasterSessionDirectory({
+      session: () => this.sessionService,
+      masterFolder: () => this.masterFolder()
+    })
   }
 
   /** Attach SessionService so legacy `whatsapp#wa-master` transcripts can be migrated seamlessly. */
@@ -1535,7 +1540,7 @@ export class WhatsAppBridge implements IWhatsAppService {
    */
   private touchWorker(jid: string, kind: 'dm' | 'group', name?: string): void {
     const master = this.deps.master
-    if (!master || !jid || jid === WA_MASTER_CONVERSATION_ID) return
+    if (!master || !jid || isMasterConversation(jid)) return
     try {
       const { created, worker } = master.ensureWorker(jid, { kind, name: name?.trim() || '', paused: this.paused.has(jid) })
       if (created || worker.status === 'hydrating' || worker.status === 'initializing') {
@@ -1549,7 +1554,7 @@ export class WhatsAppBridge implements IWhatsAppService {
   /** One personal worker for every chat the bridge already knows (idempotent). */
   private ensureWorkersForKnownChats(): void {
     for (const c of this.contactMap.values()) {
-      if (isBroadcastJid(c.jid) || c.jid === WA_MASTER_CONVERSATION_ID) continue
+      if (isBroadcastJid(c.jid) || isMasterConversation(c.jid)) continue
       this.touchWorker(c.jid, c.kind === 'group' ? 'group' : 'dm', c.name)
     }
   }
@@ -4353,7 +4358,14 @@ export class WhatsAppBridge implements IWhatsAppService {
   runOwnerTask(
     jid: string,
     prompt: string,
-    opts: { displayText: string; attachments?: ChatAttachment[]; timeoutMs?: number; ownerRelay?: boolean }
+    opts: {
+      displayText: string
+      attachments?: ChatAttachment[]
+      timeoutMs?: number
+      ownerRelay?: boolean
+      /** Explicit real SessionService session to adopt (master sessions). */
+      sessionId?: string
+    }
   ): { taskId: Promise<string>; done: Promise<OwnerTaskResult> } {
     let resolveId!: (id: string) => void
     let rejectId!: (err: unknown) => void
@@ -4366,7 +4378,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     const done = new Promise<OwnerTaskResult>((res) => {
       settle = res
     })
-    const target = jid === WA_MASTER_CONVERSATION_ID ? jid : normalizeJid(jid)
+    const target = isMasterConversation(jid) ? jid.trim() : normalizeJid(jid)
     this.runOnLane(
       target,
       async () => {
@@ -4375,6 +4387,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         let id: string | undefined
         let buf = ''
         const early: AgentEvent[] = []
+        const artifacts: string[] = []
+        const toolNames = new Map<string, string>()
         let finish!: (r: OwnerTaskResult) => void
         const finished = new Promise<OwnerTaskResult>((res) => {
           finish = res
@@ -4387,9 +4401,30 @@ export class WhatsAppBridge implements IWhatsAppService {
           }
           if (ev.taskId !== id) return
           if (ev.type === 'text_delta') buf = (buf + ev.text).slice(-20_000)
-          else if (ev.type === 'tool_call') buf = ''
-          else if (ev.type === 'done') finish({ status: 'done', text: buf.trim(), taskId: id })
-          else if (ev.type === 'error') finish({ status: 'error', text: buf.trim(), error: ev.message, taskId: id })
+          else if (ev.type === 'tool_call') {
+            buf = ''
+            toolNames.set(ev.toolId, ev.name)
+            harvestArtifactPaths(ev.input, artifacts)
+          } else if (ev.type === 'tool_result') {
+            // Media tools report the saved file path only in their result text.
+            const toolName = toolNames.get(ev.toolId)
+            let p = ''
+            if (toolName === 'wa_master_get_media') {
+              const m = /is available at (.+?)(?:\. Image\/still preview is attached\.|\.$|\.\n|$)/.exec(ev.result ?? '')
+              p = m?.[1]?.trim() ?? ''
+            } else if (toolName === 'whatsapp_get_media') {
+              const m = /\(absolute: ([^)]+)\)/.exec(ev.result ?? '')
+              p = m?.[1]?.trim() ?? ''
+            }
+            if (p && isAbsolute(p) && artifacts.length < 6 && !artifacts.includes(p)) artifacts.push(p)
+          } else if (ev.type === 'done') {
+            finish({
+              status: 'done',
+              text: buf.trim(),
+              taskId: id,
+              ...(artifacts.length > 0 ? { artifacts: [...artifacts] } : {})
+            })
+          } else if (ev.type === 'error') finish({ status: 'error', text: buf.trim(), error: ev.message, taskId: id })
         }
         const off = this.bus.on('agent:event', (ev) => onEv(ev))
         try {
@@ -4399,6 +4434,7 @@ export class WhatsAppBridge implements IWhatsAppService {
             // Owner authority (the master console) is opt-in. A worker task keeps
             // its chat's own scope: no owner-wide memory, no other chat.
             ownerRelay: opts.ownerRelay === true,
+            ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
             ...(opts.attachments && opts.attachments.length > 0 ? { attachments: opts.attachments } : {})
           })
           id = started.taskId
@@ -4436,150 +4472,31 @@ export class WhatsAppBridge implements IWhatsAppService {
     return { taskId, done }
   }
 
-  // ── WhatsApp Master multi-session persistence ────────────────────────────
-
-  private masterSessionsManifestPath(): string {
-    return join(this.masterFolder(), 'sessions.json')
-  }
-
-  private masterSessionMessagesPath(sessionId: string): string {
-    const safe = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_')
-    return join(this.masterFolder(), 'sessions', `${safe}.json`)
-  }
-
-  private async readMasterManifest(): Promise<WaMasterSessionEntry[]> {
-    await this.ensureMasterDir()
-    let entries: WaMasterSessionEntry[] = []
-    try {
-      const raw = await readFile(this.masterSessionsManifestPath(), 'utf8')
-      entries = parseMasterManifestPayload(raw)
-    } catch (err) {
-      swallow(err, 'whatsapp.read_master_manifest_failed')
-      entries = []
-    }
-    // Migrate any pre-existing default `wa-master` session from SessionService so existing context is never lost.
-    const hasDefault = entries.some((e) => e.id === WA_MASTER_CONVERSATION_ID)
-    if (!hasDefault) {
-      const legacySid = this.sessionService?.sessionForConversation(`whatsapp#${WA_MASTER_CONVERSATION_ID}`)
-      const legacyMsgs = legacySid ? this.sessionService?.messages(legacySid) ?? [] : []
-      if (legacyMsgs.length > 0) {
-        const firstAt = legacyMsgs[0]?.createdAt ?? Date.now()
-        const lastAt = legacyMsgs[legacyMsgs.length - 1]?.createdAt ?? firstAt
-        const migrated: WaMasterSessionEntry = {
-          id: WA_MASTER_CONVERSATION_ID,
-          title: 'Master Console',
-          createdAt: firstAt,
-          updatedAt: lastAt,
-          messageCount: legacyMsgs.length
-        }
-        entries.push(migrated)
-        await this.writeMasterSessionMessages(WA_MASTER_CONVERSATION_ID, legacyMsgs)
-        await this.writeMasterManifest(entries)
-      }
-    }
-    return entries.sort((a, b) => b.updatedAt - a.updatedAt)
-  }
-
-  private async writeMasterManifest(entries: WaMasterSessionEntry[]): Promise<void> {
-    await this.ensureMasterDir()
-    await writeFile(this.masterSessionsManifestPath(), JSON.stringify(entries, null, 2), 'utf8')
-  }
-
-  private async readMasterSessionMessages(sessionId: string): Promise<SessionMessage[]> {
-    try {
-      const raw = await readFile(this.masterSessionMessagesPath(sessionId), 'utf8')
-      const parsed = parseMasterSessionMessagesPayload(raw)
-      if (parsed) return parsed
-    } catch (err) {
-      swallow(err, 'whatsapp.read_master_session_messages_failed')
-    }
-    if (sessionId === WA_MASTER_CONVERSATION_ID) {
-      const legacySid = this.sessionService?.sessionForConversation(`whatsapp#${WA_MASTER_CONVERSATION_ID}`)
-      const legacyMsgs = legacySid ? this.sessionService?.messages(legacySid) ?? [] : []
-      if (legacyMsgs.length > 0) {
-        await this.writeMasterSessionMessages(sessionId, legacyMsgs).catch((err) =>
-          swallow(err, 'whatsapp.migrate_master_session_write_failed')
-        )
-        return legacyMsgs
-      }
-    }
-    return []
-  }
-
-  private async writeMasterSessionMessages(sessionId: string, messages: SessionMessage[]): Promise<void> {
-    await mkdir(join(this.masterFolder(), 'sessions'), { recursive: true })
-    await writeFile(this.masterSessionMessagesPath(sessionId), JSON.stringify(messages, null, 2), 'utf8')
-  }
+  // ── WhatsApp Master sessions (backed by the shared SessionService) ────────
 
   async listMasterSessions(): Promise<WaMasterSessionEntry[]> {
-    return this.readMasterManifest()
+    return this.masterSessions.list()
   }
 
   async createMasterSession(title?: string): Promise<WaMasterSessionEntry> {
-    const entries = await this.readMasterManifest()
-    const now = Date.now()
-    const entry: WaMasterSessionEntry = {
-      id: `ws:wa-master-${randomUUID()}`,
-      title: (title ?? '').trim().slice(0, 80) || 'New Master Session',
-      createdAt: now,
-      updatedAt: now,
-      messageCount: 0
-    }
-    entries.unshift(entry)
-    await this.writeMasterManifest(entries)
-    await this.writeMasterSessionMessages(entry.id, [])
-    this.activeMasterSessionId = entry.id
-    this.hydratedMasterSessionId = undefined
-    return entry
+    return this.masterSessions.create(title)
   }
 
   async loadMasterSession(sessionId: string): Promise<{ session: WaMasterSessionEntry | null; messages: SessionMessage[] }> {
-    const entries = await this.readMasterManifest()
-    let entry = entries.find((e) => e.id === sessionId) ?? null
-    if (!entry && sessionId === WA_MASTER_CONVERSATION_ID) {
-      const msgs = await this.readMasterSessionMessages(WA_MASTER_CONVERSATION_ID)
-      const now = Date.now()
-      entry = {
-        id: WA_MASTER_CONVERSATION_ID,
-        title: 'Master Console',
-        createdAt: msgs[0]?.createdAt ?? now,
-        updatedAt: msgs[msgs.length - 1]?.createdAt ?? now,
-        messageCount: msgs.length
-      }
-      entries.unshift(entry)
-      await this.writeMasterManifest(entries)
-      this.activeMasterSessionId = entry.id
-      return { session: entry, messages: msgs }
-    }
-    if (!entry) return { session: null, messages: [] }
-    const messages = await this.readMasterSessionMessages(entry.id)
-    if (entry.messageCount !== messages.length) {
-      entry.messageCount = messages.length
-      await this.writeMasterManifest(entries)
-    }
-    this.activeMasterSessionId = entry.id
-    return { session: entry, messages }
+    return this.masterSessions.load(sessionId)
   }
 
   async deleteMasterSession(sessionId: string): Promise<{ ok: boolean }> {
-    const entries = await this.readMasterManifest()
-    const next = entries.filter((e) => e.id !== sessionId)
-    if (next.length === entries.length) return { ok: false }
-    await this.writeMasterManifest(next)
-    await unlink(this.masterSessionMessagesPath(sessionId)).catch((err) =>
-      swallow(err, 'whatsapp.delete_master_session_file_failed')
-    )
-    if (this.activeMasterSessionId === sessionId) {
-      this.activeMasterSessionId = next[0]?.id
-      this.hydratedMasterSessionId = undefined
-    }
-    return { ok: true }
+    return { ok: await this.masterSessions.delete(sessionId) }
   }
 
   /**
    * The owner talking to the WhatsApp MASTER from the desktop. Runs in the
-   * master's own conversation (`whatsapp#wa-master`) with owner authority and the
-   * master tool set; persists every prompt and reply to the selected session.
+   * selected REAL master session (`whatsapp#wa-master:<sessionId>` or the
+   * migrated legacy `whatsapp#wa-master`) with owner authority and the master
+   * tool set. No manual transcript persistence or carryover: SessionService
+   * records every turn, so a new session starts truly fresh and each session
+   * keeps its own isolated memory/context.
    */
   async masterChat(
     text: string,
@@ -4591,111 +4508,26 @@ export class WhatsAppBridge implements IWhatsAppService {
       throw new Error('Type a message for the master.')
     }
     await this.ensureMasterDir()
-    const entries = await this.readMasterManifest()
-    const requested = sessionId?.trim()
-    let target = requested
-      ? entries.find((e) => e.id === requested)
-      : this.activeMasterSessionId
-        ? entries.find((e) => e.id === this.activeMasterSessionId)
-        : entries[0]
-    if (!target) {
-      const now = Date.now()
-      const id = requested || WA_MASTER_CONVERSATION_ID
-      target = {
-        id,
-        title: id === WA_MASTER_CONVERSATION_ID ? 'Master Console' : 'New Master Session',
-        createdAt: now,
-        updatedAt: now,
-        messageCount: 0
-      }
-      entries.unshift(target)
-    }
-    const targetId = target.id
-    const priorMessages = await this.readMasterSessionMessages(targetId)
-    const switched = Boolean(this.activeMasterSessionId && this.activeMasterSessionId !== targetId)
-    if (switched) {
-      try {
-        this.chat.resetConversation('whatsapp', WA_MASTER_CONVERSATION_ID)
-      } catch (err) {
-        swallow(err, 'whatsapp.master_session_reset_failed')
-      }
-    }
-    const needsCarryover = (switched || this.hydratedMasterSessionId !== targetId) && priorMessages.length > 0
-    this.activeMasterSessionId = targetId
-    this.hydratedMasterSessionId = targetId
-    const displayBody = body || '(attachment)'
-    if (
-      priorMessages.length === 0 &&
-      body &&
-      (target.title === 'New Master Session' || target.title === 'Master Console')
-    ) {
-      target.title = body.replace(/\s+/g, ' ').slice(0, 52)
-    }
-    const userMsg: SessionMessage = {
-      role: 'user',
-      content: displayBody,
-      createdAt: Date.now()
-    }
-    const updatedMessages = [...priorMessages, userMsg]
-    target.updatedAt = userMsg.createdAt ?? Date.now()
-    target.messageCount = updatedMessages.length
-    await this.writeMasterSessionMessages(targetId, updatedMessages)
-    await this.writeMasterManifest(entries)
-
+    const target = await this.masterSessions.chatTarget(sessionId)
+    await this.masterSessions.maybeAutoTitle(target.sessionId, body)
     const workers = this.deps.master?.listWorkers() ?? []
-    let turnText = body
-    if (needsCarryover) {
-      const recent = priorMessages
-        .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
-        .slice(-12)
-        .map((m) => `${m.role === 'user' ? 'Owner' : 'Master'}: ${m.content.trim().slice(0, 600)}`)
-      if (recent.length > 0) {
-        turnText = `[Prior turns in this Master session "${target.title}":]\n${recent.join('\n')}\n\n[Current owner message:]\n${body}`
-      }
-    }
     const prompt = buildMasterTurnPrompt({
       ownerName: this.ownerName(),
-      text: turnText,
+      text: body || '(attachment)',
       connection: this.statusValue,
       health: this.transportHealth(),
       workers: workers.length,
       waitingApproval: this.deps.master?.pendingApprovals().length ?? 0
     })
-    const run = this.runOwnerTask(WA_MASTER_CONVERSATION_ID, prompt, {
+    const run = this.runOwnerTask(target.conversationId, prompt, {
       ownerRelay: true,
-      displayText: displayBody,
+      displayText: body || '(attachment)',
+      sessionId: target.sessionId,
       ...(attachments && attachments.length > 0 ? { attachments } : {})
     })
     const taskId = await run.taskId
-    void run.done
-      .then(async (res) => {
-        try {
-          const msgs = await this.readMasterSessionMessages(targetId)
-          for (let i = msgs.length - 1; i >= 0; i--) {
-            const current = msgs[i]
-            if (current && current.role === 'user' && !current.taskId && current.createdAt === userMsg.createdAt) {
-              msgs[i] = { ...current, taskId }
-              break
-            }
-          }
-          const reply = res.text || (res.error ? `⚠ ${res.error}` : '')
-          if (reply) {
-            msgs.push({ role: 'assistant', content: reply, createdAt: Date.now(), taskId })
-          }
-          await this.writeMasterSessionMessages(targetId, msgs)
-          const latestEntries = await this.readMasterManifest()
-          const rec = latestEntries.find((e) => e.id === targetId)
-          if (rec) {
-            rec.updatedAt = Date.now()
-            rec.messageCount = msgs.length
-            await this.writeMasterManifest(latestEntries)
-          }
-        } catch (err) {
-          swallow(err, 'whatsapp.master_session_persist_failed')
-        }
-      })
-      .catch((err) => swallow(err, 'whatsapp.master_session_done_failed'))
-    return { taskId, sessionId: targetId }
+    void run.done.catch((err) => swallow(err, 'whatsapp.master_session_done_failed'))
+    return { taskId, sessionId: target.sessionId }
   }
 
   /**
@@ -4826,7 +4658,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     const master = this.deps.master
     if (!master) throw new Error('The WhatsApp master is not available.')
     const target = normalizeJid(jid)
-    if (!target || target === WA_MASTER_CONVERSATION_ID || isBroadcastJid(target)) {
+    if (!target || isMasterConversation(target) || isBroadcastJid(target)) {
       throw new Error('A worker task needs a WhatsApp chat.')
     }
     const body = instruction.trim()
@@ -4882,12 +4714,14 @@ export class WhatsAppBridge implements IWhatsAppService {
         run.done.then((r) => {
           const ok = r.status === 'done'
           master.finishOwnerTask(target, ok ? undefined : r.error ?? r.status)
-          return master.updateTask(
+          const updated = master.updateTask(
             task.id,
             ok
               ? { status: 'completed', result: r.text || '(the worker finished without a report)' }
               : { status: 'failed', error: r.error ?? r.status, ...(r.text ? { result: r.text } : {}) }
           )
+          if (updated && r.artifacts && r.artifacts.length > 0) Object.assign(updated, { artifacts: r.artifacts })
+          return updated
         }),
       (err) => {
         const reason = err instanceof Error ? err.message : String(err)
@@ -4906,11 +4740,24 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   /**
-   * Run the master console on a relayed request that names no single chat. The
-   * console is owner-facing, so it keeps owner authority (`ownerRelay`).
+   * Run the master console on a relayed request that names no single chat.
+   * Runs in the explicitly addressed master session (`opts.sessionId`) when
+   * given, otherwise in a STABLE per-origin relay master session — never the
+   * shared legacy lane and never the owner's open master conversation.
    */
-  runMasterTask(prompt: string, opts: { displayText: string }): { started: Promise<string>; done: Promise<OwnerTaskResult> } {
-    const run = this.runOwnerTask(WA_MASTER_CONVERSATION_ID, prompt, { displayText: opts.displayText, ownerRelay: true })
+  async runMasterTask(
+    prompt: string,
+    opts: { displayText: string; sessionId?: string; originKey?: string }
+  ): Promise<{ started: Promise<string>; done: Promise<OwnerTaskResult> }> {
+    await this.ensureMasterDir()
+    const target = opts.sessionId
+      ? await this.masterSessions.chatTarget(opts.sessionId)
+      : await this.masterSessions.ensureRelaySession(opts.originKey ?? 'default')
+    const run = this.runOwnerTask(target.conversationId, prompt, {
+      displayText: opts.displayText,
+      ownerRelay: true,
+      sessionId: target.sessionId
+    })
     void run.taskId.catch((err) => swallow(err, 'whatsapp.master_task_id_rejected'))
     return { started: run.taskId, done: run.done }
   }
@@ -4994,7 +4841,7 @@ export class WhatsAppBridge implements IWhatsAppService {
   async ownerSend(jid: string, text: string): Promise<{ delivered: boolean; mention: boolean }> {
     const target = normalizeJid(jid)
     const body = text.trim()
-    if (!target || target === WA_MASTER_CONVERSATION_ID || isBroadcastJid(target)) throw new Error('Pick a WhatsApp chat to send to.')
+    if (!target || isMasterConversation(target) || isBroadcastJid(target)) throw new Error('Pick a WhatsApp chat to send to.')
     if (!body) throw new Error('Type a message first.')
     if (body.length > 16_000) throw new Error('That message is too long for WhatsApp.')
     const group = isGroupJid(target)

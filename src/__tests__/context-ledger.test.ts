@@ -105,6 +105,18 @@ describe('ContextLedger — calibration', () => {
     expect(l.calibrationFor('s').ratio).toBeCloseTo(0.9, 5)
   })
 
+  it('resets the live meter calibration as soon as the assigned model changes', () => {
+    const l = new ContextLedger()
+    l.observe('s', { realInput: 150_000, estimatedSent: 100_000, model: 'model-a' })
+    expect(l.calibrationFor('s').ratio).toBeCloseTo(1.5, 5)
+
+    const state = l.measure('s', { ...parts(20_000, 30_000), model: 'model-b' })
+    expect(state.model).toBe('model-b')
+    expect(state.calibrated).toBe(false)
+    expect(state.contextTokens).toBe(50_000)
+    expect(l.calibrationFor('s').ratio).toBe(1)
+  })
+
   it('seeds a brand-new scope from the model prior learned on other scopes', () => {
     const l = new ContextLedger()
     l.observe('a', { realInput: 110_000, estimatedSent: 100_000, model: 'm' })

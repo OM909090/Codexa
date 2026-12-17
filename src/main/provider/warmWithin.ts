@@ -17,9 +17,10 @@ export const WARM_MODEL_DEADLINE_MS = 5_000
  */
 export async function warmModelWithin(
   provider: Pick<IProviderService, 'warmModel'>,
+  model?: string,
   ms: number = WARM_MODEL_DEADLINE_MS
 ): Promise<void> {
-  const warm = provider.warmModel?.()
+  const warm = provider.warmModel?.(model)
   if (!warm) return
   let timer: ReturnType<typeof setTimeout> | undefined
   try {

@@ -8,7 +8,7 @@ import { IPC, type WindowControl, type VoiceControl, type ChatAttachment, type K
 import { EXPLORER_SKIP_DIRS } from '@shared/fileTree'
 import { refreshToday, isEventOngoing, isEventSoon, formatEventTime } from '../welcome/calendar'
 import type { GenerationSnapshotService } from '../agent/GenerationSnapshotService'
-import type { DeepPartialSettings } from '@shared/settings'
+import type { DeepPartialSettings, ReasoningEffort } from '@shared/settings'
 import { autonomyFor, isWorkspaceId, type WorkspaceId } from '@shared/types'
 import { createLogger, logEvent } from '@shared/logger'
 import { swallow } from '@shared/swallow'
@@ -1661,6 +1661,12 @@ export function registerIpc(c: Container): void {
       instruction: typeof instruction === 'string' && instruction.trim() ? str(instruction) : undefined,
       by: 'owner'
     })
+  })
+  handle(IPC.teamSetModel, async (e, teamId: unknown, agentId: unknown, model: unknown, effort?: unknown) => {
+    rl(e, 'team:set-model', 30)
+    const allowedEfforts = new Set(['off', 'low', 'medium', 'high', 'xhigh', 'max'])
+    const reasoningEffort = typeof effort === 'string' && allowedEfforts.has(effort) ? (effort as ReasoningEffort) : undefined
+    return teamSvc.setMemberModelInTeam(str(teamId), str(agentId), str(model), reasoningEffort)
   })
   handle(IPC.teamDoc, (e, teamId: unknown, doc: unknown) => {
     rl(e, 'team:doc', 120)

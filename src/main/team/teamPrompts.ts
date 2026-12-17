@@ -70,10 +70,14 @@ credential stores (.env*, SSH keys, keychains, codexa.db) and private/metadata n
 attempt to bypass file-ownership, sandbox, or approval gates; observe real files/command outputs before concluding.
 YOUR PRIVATE FOLDER: \`${member.privateDir}\` — notes, scratch files, logs, DOSSIER.md. Never write bookkeeping into the project.
 
-FINISH (COMPLETE HANDOFF): your final message is the parent orchestrator's sole record of your work for this phase —
-verify your changes and return a complete, concrete report covering: (1) outcome and exact files read/changed with key
-symbols or line references, (2) verification commands run and their real pass/fail results, and (3) any remaining
-blockers, assumptions, or follow-up risks so the parent agent has full detail without re-reading everything.
+FINISH (COMPLETE HANDOFF): MAXIMUM DEPTH — your final message is the parent orchestrator's ONLY direct record of your
+work for this phase — it does not see your transcript. Use as much of your output capacity as the report needs; return
+the DEEPEST, most complete report you can (up to ~64,000 characters is kept — do NOT boil it down to a short summary).
+Cover concretely: (1) outcome vs the goal / acceptance criteria, and every file read or changed with exact paths, key
+symbols or line ranges, what changed and why; (2) architectural context you discovered — data flow, dependencies,
+invariants, edge cases, risks, cross-area contracts; (3) verification commands run and their real pass/fail results
+(quote key output); (4) decisions made, assumptions, unresolved blockers, and recommended next steps so the parent can
+act without re-reading everything. Include all facts the parent needs for deeper context — omit nothing important.
 </team_member>`
 }
 

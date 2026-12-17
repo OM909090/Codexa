@@ -364,7 +364,7 @@ func NewMessageStore(storeDir string) (*MessageStore, error) {
 			-- Codexa (quotes): the message this one replies to (WhatsApp
 			-- "reply"), so a reloaded thread shows the quote above the reply.
 			-- quoted_sender is the quoted message's sender JID (groups need it
-			// to name who was quoted). NULL/'' on old rows and non-replies.
+			-- to name who was quoted). NULL/'' on old rows and non-replies.
 			quoted_id TEXT,
 			quoted_text TEXT,
 			quoted_sender TEXT,
@@ -1980,7 +1980,17 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, store
 		defer cancel()
 
 		success, message, sentID := sendWhatsAppMessage(ctx, client, messageStore, storeDir, req)
-		fmt.Fprintf(os.Stderr, "Message send finished (success=%t)\n", success)
+		if success {
+			fmt.Fprintf(os.Stderr, "Message send finished (success=%t)\n", success)
+		} else {
+			// Log the failure reason too — success=false alone made send
+			// failures undebuggable from the bridge stderr stream.
+			reason := message
+			if len(reason) > 200 {
+				reason = reason[:200]
+			}
+			fmt.Fprintf(os.Stderr, "Message send finished (success=%t, reason=%s)\n", success, reason)
+		}
 
 		status := http.StatusOK
 		if !success {

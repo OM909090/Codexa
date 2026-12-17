@@ -47,6 +47,7 @@ import { currentCorrelation, currentWorktreeRoot, pinnedProjectRoot } from '../c
 import { ContextAssembler } from './context'
 import type { AssembledContext } from './context/ContextAssembler'
 import { ContextLedger } from './context/contextLedger'
+import { CONTEXT_NOTE_RESERVE_TOKENS, renderContextAwareness } from './context/contextAwareness'
 import { digestBudgetFor, needsCompactPrompt, needsMinimalTools } from './context/volatileBudget'
 import { isTrivialTurn, CORE_TOOL_NAMES } from './context/triviality'
 import { summarizeForCompaction } from './context/compactionSummarizer'
@@ -850,7 +851,7 @@ export class Orchestrator implements IOrchestrator {
       getProfileContext: this.getProfileContext,
       // Feed the configured per-block memory budgets so the volatile ceiling
       // scales with them (never clips recall the owner explicitly asked for).
-      getVolatileBlockBudgetSum: () => {
+      getVolatileBlockBudgetSum: (model?: string) => {
         const l = this.getLimits?.()
         if (!l) return 0
         // Use the RESOLVED digest budget (window-scaled when unset), not the raw
@@ -858,7 +859,7 @@ export class Orchestrator implements IOrchestrator {
         // if the ceiling were computed from the raw 0/`auto` value instead, a
         // window-scaled digest would exceed the shared volatile budget and be
         // dropped whole — silently removing session continuity from the prompt.
-        const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor() : 0
+        const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor(model) : 0
         const digest = digestBudgetFor(window, l.memoryDigestTokenBudget ?? 0)
         return digest + (l.knowledgeContextTokenBudget ?? 0) + (l.experienceTokenBudget ?? 0)
       },
@@ -867,8 +868,8 @@ export class Orchestrator implements IOrchestrator {
       getHistoryBudgetCap: () => this.getLimits?.().historyTokenBudget ?? 0,
       // The SAME resolver MemoryService renders the digest with, so the summary is
       // asked to fit exactly the share of the prompt reserved for it.
-      getDigestTokenBudget: () => {
-        const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor() : 0
+      getDigestTokenBudget: (model?: string) => {
+        const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor(model) : 0
         return digestBudgetFor(window, this.getLimits?.().memoryDigestTokenBudget ?? 0)
       },
       // Code Mode's compact MCP tool index (one line per tool), rendered from
@@ -1206,7 +1207,9 @@ export class Orchestrator implements IOrchestrator {
     const budgetScope =
       opts.parentMemKey ??
       (opts.parentSessionId ? this.ledger.scopeForSession(opts.parentSessionId, workspace) : memKey)
-    const configuredSessionBudget = this.getLimits?.().sessionTokenBudget ?? DEFAULT_SESSION_TOKEN_BUDGET
+    const configuredSessionBudget = opts.ignoreSessionTokenBudget
+      ? 0
+      : (this.getLimits?.().sessionTokenBudget ?? DEFAULT_SESSION_TOKEN_BUDGET)
     const sessionBudgetLimit = configuredSessionBudget === 0 ? Number.POSITIVE_INFINITY : configuredSessionBudget
     /** Spent vs budget for this session right now (null when unlimited). Read
      *  fresh from the ledger on every call so a concurrent run in the same
@@ -1270,6 +1273,10 @@ export class Orchestrator implements IOrchestrator {
      * SessionService's raw per-session usage totals.
      */
     const chargeSessionBudget = (freshInput: number, output: number): void => {
+      // A member of an unlimited-budget team opts out of the parent session's
+      // budget: its spend is tracked on the team record, not charged here, so
+      // an unbounded team cannot lock its own orchestrator out of the session.
+      if (opts.ignoreSessionTokenBudget) return
       this.ledger.chargeSessionBudget(budgetScope, budgetSessionId, freshInput, output)
       if (!Number.isFinite(sessionBudgetLimit)) return
       if (sessionBudgetExceeded()) this.ledger.persist(budgetScope, budgetSessionId)
@@ -1392,7 +1399,15 @@ export class Orchestrator implements IOrchestrator {
     // fired at ~5x the intended rate for exactly one turn. The assembler's own
     // warm below becomes a no-op once this has run. Bounded: a provider that
     // hangs on `/models` must not hold the turn before it has even started.
-    await warmModelWithin(this.provider)
+    const initialMemberModel = teamHooks?.modelFor?.(taskId)
+    let effectiveModel = opts.model ?? initialMemberModel?.model
+    let reasoningEffort = opts.reasoningEffort ?? initialMemberModel?.reasoningEffort
+    await warmModelWithin(this.provider, effectiveModel)
+    // Resolve the provider's configured model after warming. A parent run makes
+    // this concrete selection available to TeamService before any spawn tool can
+    // launch children, so their default is the model the parent is actually using.
+    effectiveModel = effectiveModel || this.provider.activeModelInfo?.()?.id
+    if (!teamBlock && effectiveModel) teamHooks?.setParentModel?.(taskId, effectiveModel)
     // Trivial FRESH first turn — computed HERE (before measuring tools) so the
     // reserve matches step 0's CORE-only catalog (see streamTurn). Previously
     // the reserve used the full 39/40-tool catalog (~11.6k tok) while step 0
@@ -1405,9 +1420,9 @@ export class Orchestrator implements IOrchestrator {
       !opts.ephemeralPrompt &&
       isTrivialTurn(cleanPrompt) &&
       (this.memory?.recall(memKey)?.length ?? 0) <= 1
-    let turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve, ownerPrivileged, codeMode, Boolean(teamBlock))
+    let turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve, ownerPrivileged, codeMode, Boolean(teamBlock), effectiveModel)
     const refreshTurnTools = () => {
-      turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve, ownerPrivileged, codeMode, Boolean(teamBlock))
+      turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve, ownerPrivileged, codeMode, Boolean(teamBlock), effectiveModel)
       return turnTools
     }
     // Lazy groups this workspace can actually load — the same set the
@@ -1422,6 +1437,8 @@ export class Orchestrator implements IOrchestrator {
       const currentTools = force ? refreshTurnTools() : turnTools
       return this.context.assemble({
         workspace,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
         memKey,
         prompt,
         cleanPrompt,
@@ -1498,6 +1515,35 @@ export class Orchestrator implements IOrchestrator {
     // context_exhausted resume rebuilt the history from compacted memory but kept
     // the stale system prompt, so the turns it had just folded were in neither.
     let systemMessages = ctx.systemMessages
+
+    // THE AGENT-FACING CONTEXT NOTE (see context/contextAwareness.ts).
+    //
+    // The context meter is an instrument for the OWNER: it renders a percentage a
+    // human watches. The model was told NOTHING — no tool exposed the reading and
+    // no injected note carried a number, so it could not budget its own tokens; it
+    // learned the context was full only from the binary TRIM_NOTICE after the wire
+    // had already dropped turns. This message states the live position in the SAME
+    // units the meter and the compaction trigger use, so the agent, the meter and
+    // the trigger can never disagree.
+    //
+    // It rides as its OWN system message rather than a history turn: a history
+    // turn would accumulate one copy per step, and a user-role note would read as
+    // the owner speaking. The stable prefix above still carries the provider's
+    // prompt-cache breakpoint, so refreshing this on every step does not bust it.
+    const contextNote: ChatMessage = { role: 'system', content: '' }
+
+    /** Re-render the agent's budget note from a measured reading. */
+    const refreshContextNote = (state: ContextState): void => {
+      const text = renderContextAwareness({
+        contextTokens: state.contextTokens,
+        usableContext: state.usableContext,
+        compactionThreshold: state.compactionThreshold,
+        historyTokens: state.historyTokens,
+        historyTrigger: ctx.historyTrigger,
+        compactions: state.compactions
+      })
+      contextNote.content = text
+    }
 
     // THE LIVE HISTORY — what the request ACTUALLY carries, as opposed to what
     // the durable window remembers.
@@ -1603,7 +1649,11 @@ export class Orchestrator implements IOrchestrator {
         memKey,
         {
           workspace,
-          overheadTokens: ctx.systemTokens + stepToolTokens,
+          // The note is part of the request, so it is part of the overhead. A flat
+          // reserve (rather than the note's own measured size) keeps the reading
+          // from chasing its own tail — the difference is ~200 tokens against
+          // hundreds of thousands.
+          overheadTokens: ctx.systemTokens + stepToolTokens + (contextNote.content ? CONTEXT_NOTE_RESERVE_TOKENS : 0),
           // The LIVE history once the request has been built; the durable
           // window before that (the turn-start baseline — the two are the same
           // size then, because the request is built FROM the durable window).
@@ -1611,11 +1661,16 @@ export class Orchestrator implements IOrchestrator {
             liveHistoryTokens > 0 ? liveHistoryTokens : (this.memory?.estimatedTokensFor?.(memKey) ?? ctx.historyTokens),
           usableContext: ctx.usableContext,
           contextWindow: ctx.contextWindow,
-          compactionThreshold: ctx.compactionThreshold
+          compactionThreshold: ctx.compactionThreshold,
+          ...(effectiveModel ? { model: effectiveModel } : {})
         },
         opts.sessionId,
         budgetView ? { spent: budgetView.spent, budget: budgetView.budget } : undefined
       )
+      // Refresh BEFORE emitting: the note is derived from this reading, and every
+      // measure point (turn start, after each step's usage, after a fold) is a
+      // point where the agent's own budget statement must be current.
+      refreshContextNote(state)
       this.emit({ type: 'context_state', taskId, ...state })
       return state
     }
@@ -1624,7 +1679,7 @@ export class Orchestrator implements IOrchestrator {
     // Vision capability of the current model gates screenshot tools in
     // streamTurn (text-only models must not call *_screenshot tools). Read live
     // so switching models mid-conversation updates it immediately.
-    const noVision = this.provider.modelVision() === 'no'
+    let noVision = this.provider.modelVision(effectiveModel) === 'no'
 
     // Trivial FRESH first turn (a bare greeting that STARTS a conversation):
     // offer only the small core tool set on the first step instead of the full
@@ -1656,7 +1711,11 @@ export class Orchestrator implements IOrchestrator {
       // the counter has to follow it down (that is what makes the meter step
       // back after a fold instead of keeping the pre-compaction peak).
       liveHistoryTokens = [...tail, ...promptTurn].reduce((n, m) => n + estimateMessageTokens(m), 0)
-      return [...systemMessages, ...tail, ...promptTurn]
+      // The context note goes LAST so the request shape is
+      // [stable prompt, volatile blocks, context note, history...] — history stays
+      // contiguous for prompt caching, and a rebuild carries the current note.
+      const note = contextNote.content ? [contextNote] : []
+      return [...systemMessages, ...note, ...tail, ...promptTurn]
     }
     let messages: ChatMessage[] = rebuildMessages()
     // Re-measure immediately after rebuildMessages() populates liveHistoryTokens
@@ -1793,6 +1852,7 @@ export class Orchestrator implements IOrchestrator {
       // charges its parent session's record — so persist that entry too, or
       // the spend this run charged would be lost on restart.
       if (budgetScope !== memKey) this.ledger.persist(budgetScope, budgetSessionId)
+      if (!teamBlock) teamHooks?.clearParentModel?.(taskId)
       return this.finish(taskId, workspace, reason)
     }
 
@@ -1810,7 +1870,7 @@ export class Orchestrator implements IOrchestrator {
     // treated a configured 0 as "unset" and silently re-imposed the 2M default,
     // which cancelled long creative runs (e.g. a full reel) mid-flight. `?? `
     // keeps the 2M default only when the limit is genuinely absent.
-    const configuredBudget = this.getLimits?.().taskTokenBudget ?? DEFAULT_MAX_TOKENS
+    const configuredBudget = opts.taskTokenBudget ?? this.getLimits?.().taskTokenBudget ?? DEFAULT_MAX_TOKENS
     const tokenBudget = new TokenBudget(
       configuredBudget === 0 ? Number.POSITIVE_INFINITY : configuredBudget
     )
@@ -1924,7 +1984,9 @@ export class Orchestrator implements IOrchestrator {
       }
 
       try {
-      const maxSteps = this.getLimits?.().maxSteps ?? DEFAULT_MAX_STEPS
+      const configuredMaxSteps = opts.maxSteps ?? this.getLimits?.().maxSteps ?? DEFAULT_MAX_STEPS
+      // 0 (or less) = UNLIMITED steps for this run (unlimited-budget team member).
+      const maxSteps = configuredMaxSteps <= 0 ? Number.POSITIVE_INFINITY : configuredMaxSteps
       // Consecutive stalled/empty turns re-requested in place during THIS
       // attempt. Reset on any productive turn; bounds an intermittent empty-
       // completion streak so it never silently ends the run (see
@@ -1968,6 +2030,45 @@ export class Orchestrator implements IOrchestrator {
           })
           errors.push({ tool: '', message: `session token budget exhausted: ${sessionBudgetSummary()}` })
           return 'context_exhausted'
+        }
+
+        // MODEL CONTROL — resolve the member policy at every generation
+        // boundary. A parent/UI update never mutates an in-flight provider
+        // request; it takes effect here, after the prior tool batch has been
+        // persisted and before the next context is assembled.
+        if (teamBlock && teamHooks?.modelFor) {
+          const policy = teamHooks.modelFor(taskId)
+          if (policy) {
+            const nextReasoningEffort = policy.reasoningEffort ?? opts.reasoningEffort
+            const reasoningChanged = nextReasoningEffort !== reasoningEffort
+            const requestedNextModel = policy.model || undefined
+            if (requestedNextModel !== effectiveModel || reasoningChanged) {
+              await warmModelWithin(this.provider, requestedNextModel)
+              const nextEffectiveModel = requestedNextModel ?? this.provider.activeModelInfo?.()?.id
+              const modelChanged = nextEffectiveModel !== effectiveModel
+              effectiveModel = nextEffectiveModel
+              reasoningEffort = nextReasoningEffort
+              if (modelChanged || reasoningChanged) {
+                // The context window, output reserve, vision capability and tool
+                // schemas all depend on the effective model/effort. Rebuild the
+                // stable prompt and tool reserve together so the next request,
+                // context meter and 85% compaction point agree.
+                refreshTurnTools()
+                stepToolTokens = turnTools.reserve
+                ctx = await assemble()
+                systemMessages = ctx.systemMessages
+                messages = rebuildMessages()
+                noVision = this.provider.modelVision(effectiveModel) === 'no'
+                emitBreakdown()
+                measureContext()
+                if (ctx.compaction && ctx.compaction.compactedMessages > 0) {
+                  this.releaseToolGroupsOnCompaction(memKey, isCollabMode)
+                  refreshTurnTools()
+                  this.announceCompaction(taskId, workspace, memKey, ctx, opts.sessionId)
+                }
+              }
+            }
+          }
         }
 
         steps++
@@ -2049,6 +2150,8 @@ export class Orchestrator implements IOrchestrator {
         // monotonically across steps until the real 85% compaction seam fires.
         const stepCallOpts: ProviderCallOptions = {
           ...(live?.role === 'worker' ? WORKER_CALL_OPTIONS : {}),
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(opts.requestMaxOutput ? { requestMaxOutput: true } : {}),
           cacheKey: memKey
         }
@@ -3303,7 +3406,8 @@ export class Orchestrator implements IOrchestrator {
   private isOwnerPrivilegedWa(workspace: WorkspaceId, memKey: string, ownerRelay?: boolean): boolean {
     if (workspace !== 'whatsapp') return false
     if (ownerRelay === true) return true
-    return memKey === 'whatsapp#wa-master' || memKey.endsWith('#wa-master')
+    const conv = memKey.includes('#') ? memKey.slice(memKey.indexOf('#') + 1) : ''
+    return isMasterConversation(conv)
   }
 
   private measureTurnTools(
@@ -3315,10 +3419,11 @@ export class Orchestrator implements IOrchestrator {
     trivialFresh = false,
     ownerPrivileged = false,
     codeMode = false,
-    isTeamMember = false
+    isTeamMember = false,
+    model?: string
   ): { defs: unknown[]; reserve: number } {
     try {
-      const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor() : 0
+      const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor(model) : 0
       const groups = this.activeGroupsFor(memKey, voiceTurn, live, isTeamMember)
       const tier = live
         ? null
@@ -3327,7 +3432,7 @@ export class Orchestrator implements IOrchestrator {
           : needsCompactPrompt(window) || trivialFresh
             ? CORE_TOOL_NAMES
             : null
-      const noVision = typeof this.provider.modelVision === 'function' && this.provider.modelVision() === 'no'
+      const noVision = typeof this.provider.modelVision === 'function' && this.provider.modelVision(model) === 'no'
       const defs = this.offeredToolDefs(workspace, groups, { noVision, tier, allow: toolAllowed, ownerPrivileged, codeMode })
       return { defs, reserve: estimateToolTokens(defs) }
     } catch (err) {

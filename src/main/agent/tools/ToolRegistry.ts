@@ -308,6 +308,7 @@ export class ToolRegistry implements IToolRegistry {
  */
 const WHATSAPP_WITHHELD = new Set([
   'message_agent',
+  'list_workspace_sessions',
   'send_file',
   'schedule_wake',
   'ask_questions',
@@ -317,6 +318,7 @@ const WHATSAPP_WITHHELD = new Set([
   'message_subagents',
   'resume_subagents',
   'stop_subagents',
+  'set_team_budget',
   'team_update',
   'team_post',
   'team_read',

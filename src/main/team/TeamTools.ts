@@ -14,10 +14,12 @@ const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 const strList = (v: unknown): string[] => parseStringArray(v)
 /** Positive-integer launch number, or undefined when absent / not a number (launch validation refuses bad values it receives as numbers). */
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : undefined)
+const reasoning = (v: unknown): 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined =>
+  v === 'off' || v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' || v === 'max' ? v : undefined
 
 /**
  * The orchestrator's `spawn_subagents` + `launch_collaborative_team` + lead coordination tools
- * (`check_subagents`, `message_subagents`, `resume_subagents`, `stop_subagents`), the four
+ * (`check_subagents`, `message_subagents`, `resume_subagents`, `stop_subagents`, `set_team_budget`), the four
  * standard member coordination tools (`team_update`, `team_post`, `team_read`, `team_declare`),
  * and the Collaborative Mode member tools (`collab_submit_dossier`, `collab_query_worker`,
  * `collab_submit_plan`, `collab_review_plan`, `collab_join_request`, `collab_join_team`,
@@ -44,6 +46,8 @@ export function createTeamTools(teams: TeamService): Tool[] {
         properties: {
           title: { type: 'string', description: 'Short name for the team, e.g. "Auth refactor".' },
           goal: { type: 'string', description: 'What the combined work must achieve, in one or two sentences.' },
+          default_model: { type: 'string', description: 'Optional default chat model id for every member without an explicit model. Omit to inherit the orchestrator model.' },
+          default_reasoning_effort: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional team-wide reasoning effort inherited by members that do not override it.' },
           mode: {
             type: 'string',
             enum: ['default', 'collaborative'],
@@ -75,13 +79,21 @@ export function createTeamTools(teams: TeamService): Tool[] {
             description:
               'Team token budget (whole team, summed across ALL member attempts — never reset by resume). ' +
               'Default: 2,000,000 tokens per member attempt, scaled by team size, capped at 16,000,000. ' +
-              'At 80% the lead is warned; at 100% the running member is stopped and no new member starts.'
+              'At 80% the lead is warned; at 100% the running member is stopped and no new member starts. ' +
+              'Pass 0 for UNLIMITED tokens (no token ceiling at all).'
           },
           team_step_budget: {
             type: 'number',
             description:
               'Team step budget (whole team, tool-call steps summed across ALL member attempts — never reset by resume). ' +
-              'Default: 500 steps per member attempt, scaled by team size, capped at 4,000. Same 80% warning / 100% stop as the token budget.'
+              'Default: 500 steps per member attempt, scaled by team size, capped at 4,000. Same 80% warning / 100% stop as the token budget. ' +
+              'Pass 0 for UNLIMITED steps (no step ceiling at all).'
+          },
+          unlimited_team_budget: {
+            type: 'boolean',
+            description:
+              'When true, launch with NO token or step limit at all (overrides team_token_budget / team_step_budget): ' +
+              'members run as long as the goal needs, with no team budget stop. Use only when the owner wants an unbounded run.'
           },
           member_idle_timeout_minutes: {
             type: 'number',
@@ -104,7 +116,9 @@ export function createTeamTools(teams: TeamService): Tool[] {
                 verify_command: { type: 'string', description: 'Command to run to verify the work, e.g. "npm run build && npm test" or "pytest tests/test_auth.py". Required for code-workspace teams.' },
                 files: { type: 'array', items: { type: 'string' }, description: 'Project-relative files this agent is expected to touch.' },
                 owns: { type: 'array', items: { type: 'string' }, description: 'Project-relative paths/folders this agent may modify.' },
-                depends_on: { type: 'array', items: { type: 'string' }, description: 'Names of agents that must finish first.' }
+                depends_on: { type: 'array', items: { type: 'string' }, description: 'Names of agents that must finish first.' },
+                model: { type: 'string', description: 'Optional exact model id for this agent from listModels. Omit to inherit the team/orchestrator model.' },
+                reasoning_effort: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional reasoning-effort override for this agent.' }
               },
               required: ['name', 'task']
             }
@@ -127,6 +141,8 @@ export function createTeamTools(teams: TeamService): Tool[] {
             workspace: ws,
             title: str(input.title),
             goal: str(input.goal),
+            ...(str(input.default_model) ? { defaultModel: str(input.default_model) } : {}),
+            ...(reasoning(input.default_reasoning_effort) ? { defaultReasoningEffort: reasoning(input.default_reasoning_effort) } : {}),
             mode,
             isolation:
               mode === 'collaborative'
@@ -140,11 +156,14 @@ export function createTeamTools(teams: TeamService): Tool[] {
             allowUnscopedWrites: input.allow_unscoped_writes === true,
             teamTokenBudget: num(input.team_token_budget),
             teamStepBudget: num(input.team_step_budget),
+            unlimitedBudget: input.unlimited_team_budget === true,
             memberIdleTimeoutMinutes: num(input.member_idle_timeout_minutes),
             agents: agents.map((a) => ({
               name: str(a.name),
               role: str(a.role),
               task: str(a.task),
+              ...(str(a.model) ? { model: str(a.model) } : {}),
+              ...(reasoning(a.reasoning_effort ?? a.reasoningEffort) ? { reasoningEffort: reasoning(a.reasoning_effort ?? a.reasoningEffort) } : {}),
               acceptance: str(a.acceptance),
               verifyCommand: str(a.verify_command ?? a.verifyCommand),
               files: strList(a.files),
@@ -172,6 +191,8 @@ export function createTeamTools(teams: TeamService): Tool[] {
         properties: {
           title: { type: 'string', description: 'Short title for the collaborative run, e.g. "Multi-module auth overhaul".' },
           goal: { type: 'string', description: 'Complete goal and acceptance requirements for the collaborative team.' },
+          default_model: { type: 'string', description: 'Optional default chat model id for workers/planners; omit to inherit the orchestrator model.' },
+          default_reasoning_effort: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional default reasoning effort for members.' },
           isolation: {
             type: 'string',
             enum: ['worktree', 'shared'],
@@ -193,13 +214,21 @@ export function createTeamTools(teams: TeamService): Tool[] {
             description:
               'Team token budget (whole team, summed across ALL member attempts — never reset by resume). ' +
               'Default: 2,000,000 tokens per member attempt, scaled by team size, capped at 16,000,000. ' +
-              'At 80% the lead is warned; at 100% the running member is stopped and no new member starts.'
+              'At 80% the lead is warned; at 100% the running member is stopped and no new member starts. ' +
+              'Pass 0 for UNLIMITED tokens (no token ceiling at all).'
           },
           team_step_budget: {
             type: 'number',
             description:
               'Team step budget (whole team, tool-call steps summed across ALL member attempts — never reset by resume). ' +
-              'Default: 500 steps per member attempt, scaled by team size, capped at 4,000. Same 80% warning / 100% stop as the token budget.'
+              'Default: 500 steps per member attempt, scaled by team size, capped at 4,000. Same 80% warning / 100% stop as the token budget. ' +
+              'Pass 0 for UNLIMITED steps (no step ceiling at all).'
+          },
+          unlimited_team_budget: {
+            type: 'boolean',
+            description:
+              'When true, launch with NO token or step limit at all (overrides team_token_budget / team_step_budget): ' +
+              'members run as long as the goal needs, with no team budget stop. Use only when the owner wants an unbounded run.'
           },
           member_idle_timeout_minutes: {
             type: 'number',
@@ -217,7 +246,9 @@ export function createTeamTools(teams: TeamService): Tool[] {
                 name: { type: 'string' },
                 role: { type: 'string' },
                 owns: { type: 'array', items: { type: 'string' } },
-                task: { type: 'string' }
+                task: { type: 'string' },
+                model: { type: 'string', description: 'Optional exact model id for this area worker.' },
+                reasoning_effort: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] }
               },
               required: ['name', 'owns']
             }
@@ -238,17 +269,22 @@ export function createTeamTools(teams: TeamService): Tool[] {
             workspace: (str(input.__workspace) || 'code') as WorkspaceId,
             title: str(input.title),
             goal: str(input.goal),
+            ...(str(input.default_model) ? { defaultModel: str(input.default_model) } : {}),
+            ...(reasoning(input.default_reasoning_effort) ? { defaultReasoningEffort: reasoning(input.default_reasoning_effort) } : {}),
             mode: 'collaborative',
             isolation: input.isolation === 'shared' ? 'shared' : 'worktree',
             wait: input.wait === true,
             allowUnscopedWrites: input.allow_unscoped_writes === true,
             teamTokenBudget: num(input.team_token_budget),
             teamStepBudget: num(input.team_step_budget),
+            unlimitedBudget: input.unlimited_team_budget === true,
             memberIdleTimeoutMinutes: num(input.member_idle_timeout_minutes),
             agents: areas.map((a) => ({
               name: str(a.name),
               role: str(a.role),
               task: str(a.task) || `Audit and own ${strList(a.owns).join(', ')}`,
+              ...(str(a.model) ? { model: str(a.model) } : {}),
+              ...(reasoning(a.reasoning_effort ?? a.reasoningEffort) ? { reasoningEffort: reasoning(a.reasoning_effort ?? a.reasoningEffort) } : {}),
               owns: strList(a.owns)
             }))
           },
@@ -256,6 +292,66 @@ export function createTeamTools(teams: TeamService): Tool[] {
         )
         if (!res.ok) return { text: res.error, isError: true }
         return { text: res.report, isError: res.team.status === 'failed' }
+      }
+    },
+    {
+      name: 'list_subagent_models',
+      description:
+        "Lead orchestrator only. List the active provider's available chat models before assigning a specific model to a subagent. Returns exact model ids, context windows and known capabilities.",
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Optional text to filter model ids and names.' },
+          limit: { type: 'number', description: 'Maximum matches to return (default 100, maximum 200).' }
+        }
+      },
+      workspaces,
+      destructive: false,
+      parallelSafe: true,
+      async run(input) {
+        const models = await teams.listAvailableModels()
+        if (!models.length) return { text: 'No chat models are currently available from the active provider. Subagents will inherit the orchestrator model unless a model is configured later.', isError: true }
+        const query = str(input.query).toLowerCase()
+        const matches = query ? models.filter((model) => `${model.id} ${model.name}`.toLowerCase().includes(query)) : models
+        const limit = Math.max(1, Math.min(200, Math.floor(num(input.limit) ?? 100)))
+        const selected = matches.slice(0, limit)
+        return {
+          text: `Showing ${selected.length} of ${matches.length} matching chat model(s) (${models.length} available).${matches.length > selected.length ? ' Pass a narrower query or increase limit to see more.' : ''}\n` + selected.map((model) => {
+            const details = [
+              model.contextLength ? `${model.contextLength.toLocaleString()} context` : undefined,
+              model.vision === undefined ? undefined : model.vision ? 'vision' : 'text-only',
+              model.reasoning === undefined ? undefined : model.reasoning ? 'reasoning' : 'no reasoning metadata'
+            ].filter(Boolean).join(' · ')
+            return `- ${model.id} — ${model.name}${details ? ` (${details})` : ''}`
+          }).join('\n')
+        }
+      }
+    },
+    {
+      name: 'set_subagent_model',
+      description:
+        'Lead orchestrator only. Change a running or queued subagent model at any time. Call list_subagent_models first for valid ids; use model "inherit" to return it to the delegated/team/orchestrator default. The change is applied safely at the next generation boundary; the current provider request is never mutated mid-flight.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agent: { type: 'string', description: 'Subagent name, id, or "all".' },
+          model: { type: 'string', description: 'Exact chat model id from listModels, or "inherit".' },
+          reasoning_effort: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional reasoning effort. Omit to keep the current setting.' },
+          team_id: { type: 'string', description: 'Specific team id (optional).' }
+        },
+        required: ['agent', 'model']
+      },
+      workspaces,
+      destructive: false,
+      async run(input) {
+        const res = await teams.setMemberModel(
+          str(input.__scope),
+          str(input.agent),
+          str(input.model),
+          reasoning(input.reasoning_effort),
+          str(input.team_id) || undefined
+        )
+        return { text: res.message, isError: !res.ok }
       }
     },
     {
@@ -329,6 +425,39 @@ export function createTeamTools(teams: TeamService): Tool[] {
       destructive: false,
       async run(input) {
         return { text: teams.leadStop(str(input.__scope), str(input.agent) || undefined, str(input.reason) || undefined, str(input.team_id) || undefined) }
+      }
+    },
+    {
+      name: 'set_team_budget',
+      description:
+        'Lead orchestrator only. Change the token / step budget ceiling of your subagent team at any time, in normal or ' +
+        'collaborative mode: raise it so agents can keep working longer, lower it, or remove the limit entirely with ' +
+        'unlimited: true. When a team ran out of budget, raising the ceiling (or removing the limit) clears the exhausted ' +
+        'state and AUTOMATICALLY resumes the stopped agents in their own sessions from where they left off — all their ' +
+        'gathered context and progress is kept (pass resume: false to only change the ceiling). Ceilings count spend across ' +
+        'ALL member attempts, so the new limit covers the spend already made. 0 also means unlimited for either ceiling.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          team_id: { type: 'string', description: 'Specific team id (optional; omit to apply to every team in this conversation).' },
+          team_token_budget: { type: 'number', description: 'New whole-team token ceiling (non-negative integer; 0 = unlimited). Omit to leave tokens unchanged.' },
+          team_step_budget: { type: 'number', description: 'New whole-team tool-call step ceiling (non-negative integer; 0 = unlimited). Omit to leave steps unchanged.' },
+          unlimited: { type: 'boolean', description: 'When true, remove both ceilings: no token or step limit stops the team (overrides the numeric fields).' },
+          resume: { type: 'boolean', description: 'Default true. When the team was budget-exhausted and the new budget leaves headroom, resume the stopped agents automatically. Pass false to only adjust the ceiling.' }
+        }
+      },
+      workspaces,
+      destructive: false,
+      async run(input) {
+        const text = await teams.leadSetBudget(str(input.__scope), {
+          ...(str(input.team_id) ? { teamIdFilter: str(input.team_id) } : {}),
+          ...(typeof input.team_token_budget === 'number' ? { teamTokenBudget: input.team_token_budget } : {}),
+          ...(typeof input.team_step_budget === 'number' ? { teamStepBudget: input.team_step_budget } : {}),
+          ...(input.unlimited !== undefined ? { unlimited: input.unlimited === true } : {}),
+          ...(input.resume !== undefined ? { resume: input.resume === true } : {})
+        })
+        const failed = /^No subagent teams|must be a non-negative|Provide team_token_budget|still over its ceiling/.test(text)
+        return { text, isError: failed }
       }
     },
     {

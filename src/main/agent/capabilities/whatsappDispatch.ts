@@ -16,7 +16,7 @@
  *
  * Pure: no I/O and no state. The table is pinned by tests.
  */
-import { WA_MASTER_CONVERSATION_ID } from '@shared/waMaster'
+import { isMasterConversation } from '@shared/waMaster'
 import { normalizeJid } from '../../services/waJid'
 
 export interface DispatchDecision {
@@ -111,7 +111,7 @@ const WORKER_CHAT_TARGET_FIELDS: Readonly<Record<string, readonly string[]>> = {
 /** Is this conversation key one WhatsApp chat (a DM or group JID)? */
 export function isChatConversation(conversationId: string | undefined | null): boolean {
   const c = (conversationId ?? '').trim()
-  return c.includes('@') && c !== WA_MASTER_CONVERSATION_ID
+  return c.includes('@') && !isMasterConversation(c)
 }
 
 /**
@@ -130,7 +130,7 @@ export function dispatchDecision(
   if (!name) return { ok: false, reason: 'empty tool name refused' }
   const refuse = (reason: string): DispatchDecision => ({ ok: false, reason })
   const conv = (conversationId ?? '').trim()
-  const isMaster = conv === WA_MASTER_CONVERSATION_ID
+  const isMaster = isMasterConversation(conv)
   const withheld = `tool ${name} is withheld from the WhatsApp surface (owner-only).`
   for (const prefix of WHATSAPP_GLOBALLY_WITHHELD_PREFIXES) {
     if (name === prefix || name.startsWith(prefix)) return refuse(withheld)

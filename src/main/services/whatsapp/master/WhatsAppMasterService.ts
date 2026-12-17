@@ -52,6 +52,7 @@ export interface AdmitRelayInput {
   commId?: string
   idempotencyKey?: string
   approvalPolicy?: 'sensitive' | 'always' | 'never'
+  targetSessionId?: string
 }
 
 /**
@@ -561,6 +562,7 @@ export class WhatsAppMasterService {
       status: 'created',
       createdAt: now,
       updatedAt: now,
+      ...(input.targetSessionId ? { targetSessionId: input.targetSessionId } : {}),
       sends: []
     })
     if (!created) {

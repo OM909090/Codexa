@@ -145,13 +145,16 @@ export function Settings() {
   // natively, and any id can still be entered by hand. Draft-then-commit so a
   // half-typed id is never saved as the active model.
   const modelListId = useId()
+  const subAgentModelListId = useId()
   const [modelDraft, setModelDraft] = useState('')
+  const [subAgentModelDraft, setSubAgentModelDraft] = useState('')
   const [embedTesting, setEmbedTesting] = useState(false)
   const [embedTestResult, setEmbedTestResult] = useState<EmbeddingsTestResult | null>(null)
   const [embedStats, setEmbedStats] = useState<EmbeddingsStats | null>(null)
   const [reindexing, setReindexing] = useState(false)
   const [reindexResult, setReindexResult] = useState<string | null>(null)
   const providerModel = settings?.provider.model
+  const providerSubAgentModel = settings?.provider.subAgentModel
   // The chat/subagent model dropdowns list CHAT models only — a provider like
   // NVIDIA NIM returns embedding/image/rerank models in the same /models list.
   const chatModels = models.filter((m) => (m.kind ?? 'chat') === 'chat')
@@ -295,6 +298,13 @@ export function Settings() {
   useEffect(() => {
     if (providerModel != null) setModelDraft(providerModel)
   }, [providerModel])
+
+  // The delegated-model preference is independent of the main model draft.
+  // Empty means inherit the orchestrator's effective model; exact chat-model ids
+  // are committed immediately when selected from the searchable list.
+  useEffect(() => {
+    if (providerSubAgentModel != null) setSubAgentModelDraft(providerSubAgentModel)
+  }, [providerSubAgentModel])
 
   // Resolves whether the save landed, so a field can put its draft back when it
   // did not (otherwise the box keeps showing a value that was never stored).
@@ -628,6 +638,49 @@ export function Settings() {
                 >
                   {modelsLoading ? <Loader2 size={14} className="cdx-spin" /> : <RefreshCw size={14} />}
                 </button>
+              </div>
+            </Field>
+            <Field
+              label="Delegated model (optional)"
+              hint="Empty inherits the orchestrator's effective model. Choose a chat model to use as the default for new subagents; individual agents can still override it in their Team panel."
+            >
+              <div className="cdx-model-row">
+                <input
+                  className="cdx-input"
+                  list={subAgentModelListId}
+                  value={subAgentModelDraft}
+                  spellCheck={false}
+                  autoComplete="off"
+                  placeholder={chatModels.length > 0 ? 'Inherit orchestrator model' : 'Set API key + Base URL, then Refresh'}
+                  onChange={(e) => {
+                    const v = e.target.value
+                    setSubAgentModelDraft(v)
+                    if (chatModels.some((m) => m.id === v) && v !== settings.provider.subAgentModel) {
+                      void commit({ provider: { subAgentModel: v } })
+                    }
+                  }}
+                  onBlur={() => {
+                    const saved = settings.provider.subAgentModel
+                    const v = subAgentModelDraft.trim()
+                    if (v !== saved) {
+                      void commit({ provider: { subAgentModel: v } })
+                        .then((ok) => { if (!ok) setSubAgentModelDraft(saved) })
+                        .catch((err) => {
+                          swallow(err, 'ui.settings_commit_subagent_model_failed')
+                          setSubAgentModelDraft(saved)
+                        })
+                    }
+                  }}
+                  onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
+                />
+                <datalist id={subAgentModelListId}>
+                  {chatModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.contextLength ? `${Math.round(m.contextLength / 1000)}k` : ''}
+                      {m.vision ? ' · vision' : ''}
+                    </option>
+                  ))}
+                </datalist>
               </div>
             </Field>
             <Field label="API format" hint="How to talk to this provider. Auto picks Anthropic for OpenRouter/Anthropic URLs, OpenAI-compatible otherwise.">

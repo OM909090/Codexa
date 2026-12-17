@@ -309,7 +309,11 @@ describe('Orchestrator monotonic history seam', () => {
   it('rebuildMessages rebuilds full sequential history without mutating an unused mid-turn window pin', () => {
     const orch = src('../main/agent/Orchestrator.ts')
     expect(orch).toContain('const rebuildMessages = (): ChatMessage[] =>')
-    expect(orch).toContain('return [...systemMessages, ...tail, ...promptTurn]')
+    // The request is [stable prompt, volatile blocks, context note, history...].
+    // The context note is a SYSTEM message inserted BETWEEN the prompt and the
+    // history (it tells the agent its own token budget — see contextAwareness.ts),
+    // so the history itself stays contiguous for prompt caching.
+    expect(orch).toContain('return [...systemMessages, ...note, ...tail, ...promptTurn]')
   })
 
   it('compaction ratios are untouched by this batch', () => {

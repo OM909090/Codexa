@@ -14,7 +14,7 @@
  */
 import type { Tool } from '../../types'
 import type { ToolResult } from '../../../contracts'
-import { WA_MASTER_CONVERSATION_ID, type WaWorker, type WaWorkerTask } from '@shared/waMaster'
+import { isMasterConversation, type WaWorker, type WaWorkerTask } from '@shared/waMaster'
 import { authorOf, type WaArchive, type WaStoreHit, type WaStoreSearch } from '../../../services/whatsapp/waStore'
 import type { WhatsAppMasterService } from '../../../services/whatsapp/master/WhatsAppMasterService'
 import { matchChats, type ChatMatch, type ChatNameEntry } from '../../../services/whatsapp/master/chatMatch'
@@ -35,7 +35,7 @@ export interface WaMasterControlPort {
   assignWorkerTask(
     jid: string,
     instruction: string,
-    opts: { origin?: string; priority?: 'low' | 'normal' | 'high' }
+    opts: { origin?: string; priority?: 'low' | 'normal' | 'high'; relayId?: string }
   ): { task: WaWorkerTask; done: Promise<WaWorkerTask | null> }
   cancelWorkerTask(taskId: string): WaWorkerTask | null
   restartWorker(jid: string): WaWorker | null
@@ -143,14 +143,14 @@ function capped(lines: string[]): string {
 
 /** Only the master console may run a master tool. */
 function masterOnly(input: Record<string, unknown>): ToolResult | null {
-  if (String(input.__conversationId ?? '') === WA_MASTER_CONVERSATION_ID) return null
+  if (isMasterConversation(String(input.__conversationId ?? ''))) return null
   return fail('This tool runs only in the WhatsApp master console. A chat\u2019s worker works from its own chat.')
 }
 
 /** The chat a worker turn is bound to, or '' when this is not a chat turn. */
 function chatOf(input: Record<string, unknown>): string {
   const c = String(input.__conversationId ?? '').trim()
-  return c.includes('@') && c !== WA_MASTER_CONVERSATION_ID ? c : ''
+  return c.includes('@') && !isMasterConversation(c) ? c : ''
 }
 
 /** Every chat name the master knows: the workers' names and every named chat in the archive, deduplicated by JID. */
@@ -526,7 +526,8 @@ export function createWhatsAppMasterTools(deps: WaMasterToolDeps): Tool[] {
         to: { type: 'string', description: 'The contact or group (name, number or JID).' },
         instruction: { type: 'string', description: 'What the worker must do, with every fact it needs.' },
         priority: { type: 'string', enum: ['low', 'normal', 'high'] },
-        wait_seconds: { type: 'number' }
+        wait_seconds: { type: 'number' },
+        relay_id: { type: 'string', description: 'When handling a workspace relay, pass the relay id from the request (e.g. rly_…) so the files handed over with it are copied into the chat folder and the instruction paths rewritten safely.' }
       },
       required: ['to', 'instruction']
     },
@@ -540,7 +541,12 @@ export function createWhatsAppMasterTools(deps: WaMasterToolDeps): Tool[] {
       let assigned: { task: WaWorkerTask; done: Promise<WaWorkerTask | null> }
       try {
         const priority = input.priority === 'high' || input.priority === 'low' ? input.priority : 'normal'
-        assigned = deps.control.assignWorkerTask(chat.jid, instruction, { origin: 'master-console', priority })
+        const relayId = typeof input.relay_id === 'string' && input.relay_id.trim() ? input.relay_id.trim() : undefined
+        assigned = deps.control.assignWorkerTask(chat.jid, instruction, {
+          origin: 'master-console',
+          priority,
+          ...(relayId ? { relayId } : {})
+        })
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err))
       }

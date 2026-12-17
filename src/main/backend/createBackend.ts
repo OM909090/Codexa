@@ -1593,7 +1593,9 @@ export async function createBackend(container = new Container()): Promise<Backen
       memory,
       getProjectRoot: () => projectRoot.path,
       homeDir: homeDefault,
+      listModels: () => provider.listModels(),
       maxParallel: () => config.get().limits.subAgentMaxParallel,
+      getSubagentModel: () => config.get().provider.subAgentModel,
       approveVerifyCommand: (command, cwd, { workspace, taskId, toolId, signal }) =>
         approval.request({
           workspace, taskId, toolId, toolName: 'run_command', destructive: true,
@@ -1717,7 +1719,8 @@ export async function createBackend(container = new Container()): Promise<Backen
       // construction never depends on ingestion existing (null-db builds).
       ingestion: container.resolveOptional<IngestionCoordinator>(KEYS.ingestion) ?? undefined,
       memoryBook: container.resolveOptional<MemoryBookService>(KEYS.memoryBook) ?? undefined,
-      master: waMaster ?? undefined
+      master: waMaster ?? undefined,
+      session
     })
   )
   container.registerDisposable('whatsapp', () => whatsapp.stop())
@@ -1838,7 +1841,8 @@ export async function createBackend(container = new Container()): Promise<Backen
     KEYS.agentComm,
     new AgentCommService(chat, bus, () => knowledge, buildAgentCommStore(db), () =>
       (whatsapp?.contacts?.() ?? []).map((c) => ({ jid: c.jid, name: c.name, ...(c.phone ? { phone: c.phone } : {}) })),
-      waRelayGateway ?? undefined
+      waRelayGateway ?? undefined,
+      session
     )
   )
   tools.registerAll(createAgentCommTools(agentComm))
@@ -2379,6 +2383,9 @@ function buildSessionStore(db: DatabaseService | null): SessionPersistence | nul
     childIds: (parentSessionId) => sessions.childIds(parentSessionId),
     latestForWorkspace: (workspace) => sessions.latestForWorkspace(workspace),
     sessionForConversation: (key) => sessions.sessionForConversation(key),
+    conversationForSession: (sessionId) => sessions.conversationForSession(sessionId),
+    listConversationSessions: (workspace, keyPrefix) => sessions.listConversationSessions(workspace, keyPrefix),
+    setTitle: (id, title) => sessions.setTitle(id, title),
     bindConversation: (key, sessionId, workspace) => sessions.bindConversation(key, sessionId, workspace),
     getSession: (id) => sessions.get(id),
     insertMessage: (m) => messages.insert({ ...m, meta: offloadMessageImages(m.meta, attachments) }),

@@ -17,7 +17,7 @@ const log = createLogger('whatsapp:runtime')
  * Bumped whenever the vendored Go/Python source changes so the runtime re-copies
  * the sources into the writable data dir and rebuilds the Go bridge binary.
  */
-const RUNTIME_VERSION = '2026.12-whatsmeow-current-9-auth-hardened'
+const RUNTIME_VERSION = '2026.12-whatsmeow-latest-10-auth-hardened'
 
 /** The stdout sentinel the patched Go bridge prefixes every structured event with. */
 const EVENT_PREFIX = '@@WA_EVT@@ '

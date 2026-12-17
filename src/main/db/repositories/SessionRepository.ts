@@ -53,6 +53,9 @@ export class SessionRepository {
   private readonly renameStmt: Statement
   private readonly setPinnedStmt: Statement
   private readonly setArchivedStmt: Statement
+  private readonly conversationForSessionStmt: Statement
+  private readonly listConversationSessionsStmt: Statement
+  private readonly setTitleStmt: Statement
 
   constructor(db: DatabaseService) {
     this.insertStmt = db.raw.prepare(
@@ -133,6 +136,28 @@ export class SessionRepository {
     this.renameStmt = db.raw.prepare(`UPDATE sessions SET custom_title = ? WHERE id = ?`)
     this.setPinnedStmt = db.raw.prepare(`UPDATE sessions SET pinned = ? WHERE id = ?`)
     this.setArchivedStmt = db.raw.prepare(`UPDATE sessions SET archived = ? WHERE id = ?`)
+    this.conversationForSessionStmt = db.raw.prepare(
+      `SELECT conversation_key AS conversationKey
+       FROM conversation_sessions
+       WHERE session_id = ?
+       ORDER BY updated_at DESC
+       LIMIT 1`
+    )
+    // Sessions bound under a conversation-key prefix for ONE workspace (e.g.
+    // all WhatsApp master sessions under `whatsapp#wa-master`), newest message
+    // activity first. `substr` avoids LIKE escaping surprises on prefixes.
+    this.listConversationSessionsStmt = db.raw.prepare(
+      `SELECT cs.conversation_key AS conversationKey, cs.session_id AS sessionId,
+              cs.workspace AS conversationWorkspace, cs.updated_at AS updatedAt,
+              (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS messageCount,
+              COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.session_id = s.id), s.created_at) AS lastActivityAt,
+              s.id, s.title, s.workspace, s.platform, s.created_at, s.parent_session_id, s.agent_id, s.agent_role, s.custom_title, s.pinned, s.archived
+       FROM conversation_sessions cs
+       JOIN sessions s ON s.id = cs.session_id
+       WHERE cs.workspace = ? AND substr(cs.conversation_key, 1, ?) = ?
+       ORDER BY lastActivityAt DESC, cs.updated_at DESC`
+    )
+    this.setTitleStmt = db.raw.prepare(`UPDATE sessions SET title = ? WHERE id = ?`)
   }
 
   insert(session: NewSession): void {
@@ -183,6 +208,48 @@ export class SessionRepository {
 
   bindConversation(key: string, sessionId: string, workspace: WorkspaceId): void {
     this.bindConversationStmt.run({ key, sessionId, workspace, updatedAt: Date.now() })
+  }
+
+  conversationForSession(sessionId: string): string | undefined {
+    const row = this.conversationForSessionStmt.get(sessionId) as { conversationKey: string } | undefined
+    return row?.conversationKey
+  }
+
+  listConversationSessions(
+    workspace: WorkspaceId,
+    keyPrefix: string
+  ): Array<{
+    conversationKey: string
+    sessionId: string
+    workspace: WorkspaceId
+    updatedAt: number
+    messageCount: number
+    lastActivityAt: number
+    session: SessionEntry
+  }> {
+    if (!keyPrefix) return []
+    type Row = SessionRow & {
+      conversationKey: string
+      sessionId: string
+      conversationWorkspace: string | null
+      updatedAt: number | null
+      messageCount: number | null
+      lastActivityAt: number | null
+    }
+    const rows = this.listConversationSessionsStmt.all(workspace, keyPrefix.length, keyPrefix) as Row[]
+    return rows.map((row) => ({
+      conversationKey: row.conversationKey,
+      sessionId: row.sessionId,
+      workspace: isWorkspaceId(row.conversationWorkspace) ? row.conversationWorkspace : workspace,
+      updatedAt: row.updatedAt ?? row.created_at ?? 0,
+      messageCount: row.messageCount ?? 0,
+      lastActivityAt: row.lastActivityAt ?? row.created_at ?? 0,
+      session: toEntry(row)
+    }))
+  }
+
+  setTitle(id: string, title: string): void {
+    this.setTitleStmt.run(title, id)
   }
 
   /** Delete a session row. Message rows are removed separately (MessageRepository). */

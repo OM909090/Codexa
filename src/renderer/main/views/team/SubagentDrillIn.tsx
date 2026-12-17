@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { ArrowLeft, RotateCcw, Square } from 'lucide-react'
 import type { ContextState, WorkspaceId } from '@shared/types'
+import type { ModelInfo } from '@shared/ipc'
 import { isResumableMemberStatus, type TeamMemberView } from '@shared/team'
 import { codexa, hasBridge } from '../../lib/api'
 import { pushToast } from '../../components/Toast'
@@ -87,12 +88,13 @@ function SessionContextBar({ sessionId }: { sessionId: string }) {
       title={`${state.contextTokens.toLocaleString()} of ${state.usableContext.toLocaleString()} usable tokens. Compacts at ${tick}%.`}
     >
       <span className="cdx-drill__ctx-label">Context</span>
+      {state.model && <span className="cdx-drill__ctx-model" title={`Effective model: ${state.model}`}>{state.model}</span>}
       <span className="cdx-drill__ctx-bar" aria-hidden="true">
         <span className="cdx-drill__ctx-fill" style={{ width: `${pct}%` }} />
         <span className="cdx-drill__ctx-tick" style={{ left: `${tick}%` }} />
       </span>
       <span className="cdx-drill__ctx-num">
-        {tokens(state.contextTokens)} / {tokens(state.usableContext)} · {pct}%
+        {tokens(state.contextTokens)} / {tokens(state.usableContext)} · {pct}% · {tokens(Math.max(0, state.usableContext - state.contextTokens))} usable left · {tokens(Math.max(0, state.compactionThreshold - state.contextTokens))} to compact
       </span>
       {state.compactions > 0 && <span className="cdx-drill__ctx-note">{state.compactions} compaction{state.compactions === 1 ? '' : 's'}</span>}
     </div>
@@ -126,6 +128,15 @@ export function SubagentDrillIn({
   const streamRef = useStickToBottom(tasks, member?.sessionId ?? `${teamId}:${agentId}`)
   const back = (): void => setSubagentFocus(workspace, null)
   const isResumable = Boolean(member && (member.resumable || isResumableMemberStatus(member.status)))
+  const [chatModels, setChatModels] = useState<ModelInfo[]>([])
+  const [modelSaving, setModelSaving] = useState(false)
+  useEffect(() => {
+    let alive = true
+    void codexa.listModels().then((models) => {
+      if (alive) setChatModels(models.filter((m) => !m.kind || m.kind === 'chat'))
+    }).catch(() => undefined)
+    return () => { alive = false }
+  }, [])
 
   const handleResume = async (): Promise<void> => {
     if (!member) return
@@ -137,6 +148,19 @@ export function SubagentDrillIn({
     if (!member) return
     const res = await codexa.teamCancel(teamId, member.agentId)
     pushToast(res.message, res.ok ? 'info' : 'error')
+  }
+
+  const handleModelChange = async (model: string): Promise<void> => {
+    if (!member || modelSaving) return
+    setModelSaving(true)
+    try {
+      const res = await codexa.teamSetModel(teamId, member.agentId, model)
+      pushToast(res.message, res.ok ? 'info' : 'error')
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setModelSaving(false)
+    }
   }
 
   return (
@@ -188,6 +212,20 @@ export function SubagentDrillIn({
           </span>
           <span>{member.files.length} file{member.files.length === 1 ? '' : 's'} changed</span>
           {member.owns.length > 0 && <span title={member.owns.join(', ')}>owns {member.owns.join(', ')}</span>}
+          <label className="cdx-drill__model">
+            <span>Model</span>
+            <select
+              value={member.requestedModel || 'inherit'}
+              disabled={modelSaving || member.status === 'done' || member.status === 'failed' || member.status === 'cancelled'}
+              onChange={(event) => void handleModelChange(event.target.value)}
+              aria-label={`Model for ${member.name}`}
+              title={`Effective model: ${member.effectiveModel || 'provider default'}. Changes apply at the next generation boundary.`}
+            >
+              <option value="inherit">Inherit ({member.effectiveModel || 'orchestrator default'})</option>
+              {chatModels.map((model) => <option key={model.id} value={model.id}>{model.name || model.id}</option>)}
+            </select>
+            {modelSaving && <span>Applying…</span>}
+          </label>
         </div>
       )}
       {member?.sessionId && <SessionContextBar sessionId={member.sessionId} />}

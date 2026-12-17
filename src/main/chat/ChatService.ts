@@ -398,10 +398,30 @@ export class ChatService implements IChatService {
     // Resolve ownership before taking the queue slot so a replacement has
     // the same session id in its queue, memory scope and renderer events.
     if (resolvedSessionId) resolvedSessionId = this.ownedSession(resolvedSessionId, workspace)
-    const key = resolvedSessionId
-      ? this.scopeKeyFor(workspace, resolvedSessionId)
-      : conversationId
-        ? `${workspace}#${conversationId}`
+    // Key derivation:
+    //  • an explicit conversationId (WhatsApp JID, `wa-master:<sid>`, …) is the
+    //    conversation address verbatim;
+    //  • an EXPLICIT sessionId with no conversationId targets THAT session: use
+    //    its durable conversation binding when it has one (the binding preserves
+    //    the channel's conversation tail for tools/events), else a session-scoped
+    //    key for every workspace (not only assistant/code);
+    //  • otherwise keep the existing multi-session / bare-workspace rules.
+    let boundKey: string | undefined
+    if (opts?.sessionId && resolvedSessionId) {
+      try {
+        boundKey = this.session.conversationForSession?.(resolvedSessionId)
+      } catch {
+        boundKey = undefined
+      }
+    }
+    const key = conversationId
+      ? `${workspace}#${conversationId}`
+      : resolvedSessionId
+        ? opts?.sessionId
+          ? boundKey && boundKey.startsWith(`${workspace}#`)
+            ? boundKey
+            : `${workspace}#${resolvedSessionId}`
+          : this.scopeKeyFor(workspace, resolvedSessionId)
         : workspace
     // Take a place in this conversation's start queue NOW, in call order, before
     // any await (see `startQueue`). Attachment prep runs meanwhile; it has no
@@ -486,6 +506,11 @@ export class ChatService implements IChatService {
     // fall back to `latestForWorkspace` and could pick a DIFFERENT session than the
     // key refers to — is skipped entirely.
     let sessionId = this.sessionByKey.get(key)
+    if (sessionId && opts?.sessionId && resolvedSessionId && sessionId !== resolvedSessionId) {
+      // An explicit sessionId is authoritative for this turn: never silently
+      // continue whichever session the conversation key happened to cache.
+      sessionId = this.adoptConversation(key, resolvedSessionId, workspace)
+    }
     if (!sessionId && resolvedSessionId) {
       // ADOPT it: the resolution chain below is skipped on this path, and adoption
       // is what REHYDRATES the persisted transcript into this conversation's live

@@ -650,6 +650,190 @@ describe('Collaborative Mode (Code Workspace Only)', () => {
     expect(councilOrder).toEqual(['squad-planner', 'chair'])
   })
 
+  it('launches collaborative teams with unlimitedBudget and refuses negative budgets', async () => {
+    const svc = new TeamService({
+      bus: bus as unknown as IEventBus,
+      orchestrator: fakeOrchestrator(bus, async (opts) => {
+        if (opts.signal.aborted) return undefined
+        await new Promise<void>((resolve) => opts.signal.addEventListener('abort', () => resolve(), { once: true }))
+        return undefined
+      }),
+      session: fakeSessions(),
+      memory,
+      getProjectRoot: () => project,
+      homeDir: path.join(root, 'home'),
+      workspaceDir: () => path.join(root, 'ws')
+    })
+    const bad = await svc.launchCollaborative({
+      parentRunId: 'parent-1',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'Bad collab budget',
+      goal: 'Should fail validation',
+      teamTokenBudget: -1
+    })
+    expect(bad.ok).toBe(false)
+    if (!bad.ok) expect(bad.error).toContain('non-negative integer')
+
+    const res = await svc.launchCollaborative({
+      parentRunId: 'parent-1',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'Unlimited collab',
+      goal: 'No budget ceiling for collaborative mode',
+      unlimitedBudget: true,
+      wait: false
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.team.budget?.maxTokens).toBe(0)
+    expect(res.team.budget?.maxSteps).toBe(0)
+    expect(res.report).toContain('tokens (unlimited)')
+    svc.cancel(res.team.teamId, undefined, 'test cleanup')
+    svc.dispose()
+  })
+
+  it('restores collaborative holding members and resumes stopped workers after set_team_budget clears an exhausted budget', async () => {
+    let firstRun = true
+    const svc = new TeamService({
+      bus: bus as unknown as IEventBus,
+      orchestrator: fakeOrchestrator(bus, async (opts, emit) => {
+        if (firstRun) {
+          firstRun = false
+          emit({ type: 'usage', taskId: opts.taskId, workspace: 'code', inputTokens: 10, outputTokens: 0 } as AgentEvent)
+          return undefined
+        }
+        if (opts.signal.aborted) return undefined
+        await new Promise<void>((resolve) => opts.signal.addEventListener('abort', () => resolve(), { once: true }))
+        return undefined
+      }),
+      session: fakeSessions(),
+      memory,
+      getProjectRoot: () => project,
+      homeDir: path.join(root, 'home'),
+      workspaceDir: () => path.join(root, 'ws')
+    })
+    const res = await svc.launchCollaborative({
+      parentRunId: 'parent-1',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'Budget revive collab',
+      goal: 'Exhaust then raise budget and continue',
+      teamTokenBudget: 10,
+      teamStepBudget: 1000,
+      wait: false
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    const teamId = res.team.teamId
+    const waitFor = async (fn: () => boolean, ms = 3000): Promise<void> => {
+      const start = Date.now()
+      while (!fn()) {
+        if (Date.now() - start > ms) throw new Error('timed out waiting for condition')
+        await new Promise((r) => setTimeout(r, 10))
+      }
+    }
+    await waitFor(() => {
+      const v = svc.get(teamId)
+      return Boolean(v && v.status !== 'running' && v.budget?.exhausted)
+    })
+    const adjusted = await svc.leadSetBudget('code#ws:code-parent', { unlimited: true })
+    expect(adjusted).toContain('Budget updated')
+    const after = svc.get(teamId)
+    expect(after?.budget?.maxTokens).toBe(0)
+    expect(after?.budget?.maxSteps).toBe(0)
+    expect(after?.budget?.exhausted).toBeFalsy()
+    // Planners that were merely holding before the budget stop are restored to hold
+    // instead of being woken mid-phase.
+    const planners = (after?.members ?? []).filter((m) => m.collabRole === 'planner' || m.collabRole === 'chair')
+    expect(planners.length).toBeGreaterThan(0)
+    expect(planners.every((m) => m.status === 'holding')).toBe(true)
+    // Workers are active again (running or queued behind the parallelism cap).
+    const workers = (after?.members ?? []).filter((m) => m.collabRole === 'worker' || m.collabRole === 'lead')
+    expect(workers.some((m) => m.status === 'running' || m.status === 'pending')).toBe(true)
+    svc.cancel(teamId, undefined, 'test cleanup')
+    svc.dispose()
+  })
+
+  it('includes full deep reports from lead, verifier, and every worker in the collab completion report', () => {
+    const svc = new TeamService({
+      bus: bus as unknown as IEventBus,
+      orchestrator: fakeOrchestrator(bus, async () => 'end_turn'),
+      session: fakeSessions(),
+      memory,
+      getProjectRoot: () => project,
+      homeDir: path.join(root, 'home'),
+      workspaceDir: () => path.join(root, 'ws')
+    })
+    const leadReport = `LEAD-DEEP-${'L'.repeat(20_000)}-LEAD-END`
+    const workerReport = `WORKER-REPORT-${'W'.repeat(5_000)}-WORKER-END`
+    const verdict = `VERDICT-DEEP-${'V'.repeat(6_000)}-VERDICT-END`
+    const rec = {
+      t: {
+        teamId: 'collab-deep',
+        title: 'Deep collab report',
+        goal: 'Deep context',
+        mode: 'collaborative',
+        collabPhase: 'complete',
+        members: [
+          {
+            agentId: 'lead-1',
+            name: 'Lead',
+            role: 'Lead Worker',
+            collabRole: 'lead',
+            status: 'done',
+            owns: [],
+            files: [],
+            tokens: { input: 0, output: 0 },
+            toolCalls: 0,
+            report: leadReport,
+            privateDir: ''
+          },
+          {
+            agentId: 'worker-1',
+            name: 'Worker',
+            role: 'Area Worker',
+            collabRole: 'worker',
+            status: 'done',
+            owns: ['src/**'],
+            files: [],
+            tokens: { input: 0, output: 0 },
+            toolCalls: 0,
+            report: workerReport,
+            dossier: 'WORKER-DOSSIER-DEEP',
+            privateDir: ''
+          },
+          {
+            agentId: 'verifier-1',
+            name: 'Verifier',
+            role: 'Verifier',
+            collabRole: 'verifier',
+            status: 'done',
+            owns: [],
+            files: [],
+            tokens: { input: 0, output: 0 },
+            toolCalls: 0,
+            report: 'VERIFIER-REPORT-DEEP',
+            privateDir: ''
+          }
+        ],
+        budget: { maxTokens: 100_000, maxSteps: 1_000 },
+        integrationBranch: 'collab/deep-integration',
+        verifierVerdict: { passed: true, summary: verdict, checkedAt: 0 }
+      }
+    } as unknown as never
+    const report = (svc as unknown as { collabCompletionReport(r: never): string }).collabCompletionReport(rec)
+    expect(report).toContain('LEAD-DEEP-')
+    expect(report).toContain('-LEAD-END')
+    expect(report).toContain('WORKER-REPORT-')
+    expect(report).toContain('-WORKER-END')
+    expect(report).toContain('WORKER-DOSSIER-DEEP')
+    expect(report).toContain('VERDICT-DEEP-')
+    expect(report).toContain('-VERDICT-END')
+    expect(report).toContain('VERIFIER-REPORT-DEEP')
+    svc.dispose()
+  })
+
   it('wires empty-channel board state, inline confirmations (no window.confirm), integration promotion controls, holding drill-in status, and team:deleted IPC fanout', () => {
     const territory = src('../renderer/main/views/team/AgentTerritory.tsx')
     expect(territory).not.toContain('window.confirm')

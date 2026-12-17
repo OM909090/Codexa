@@ -1,4 +1,5 @@
 import { sessionIdForScopeKey, type ChatMessage, type CompactionReason, type WorkspaceId } from '@shared/types'
+import { isMasterConversation, WA_MASTER_CONVERSATION_ID } from '@shared/waMaster'
 import type {
   IEmbeddingService,
   IEpisodeService,
@@ -67,7 +68,9 @@ function whatsAppChatDir(workspace: WorkspaceId, memKey: string): string | null 
   if (workspace !== 'whatsapp') return null
   const hash = memKey.indexOf('#')
   const conversationId = hash >= 0 ? memKey.slice(hash + 1) : ''
-  const sub = perUserSubdir('whatsapp', conversationId)
+  // Every master session shares the ONE master workspace folder (files, notes,
+  // captures persist across sessions); only the agent CONTEXT is per session.
+  const sub = perUserSubdir('whatsapp', isMasterConversation(conversationId) ? WA_MASTER_CONVERSATION_ID : conversationId)
   return sub ? join(workspaceRootDirs(homedir()).whatsapp, sub) : null
 }
 
@@ -398,6 +401,10 @@ export interface ContextAssemblyInput {
    */
   llmCompaction?: boolean
   workspace: WorkspaceId
+  /** Resolved model for this run; all capacity/vision/compaction sizing uses it. */
+  model?: string
+  /** Agent-selected reasoning effort, passed to the compaction summarizer. */
+  reasoningEffort?: import('@shared/settings').ReasoningEffort
   /** Memory/conversation scope (already resolved from RunOptions.memoryKey). */
   memKey: string
   prompt: string
@@ -527,7 +534,7 @@ export interface ContextAssemblerDeps {
    * what the owner explicitly configured (throughput safety). Optional — when
    * absent the ceiling falls back to its baseline.
    */
-  getVolatileBlockBudgetSum?: () => number
+  getVolatileBlockBudgetSum?: (model?: string) => number
   /**
    * Absolute cap (tokens) on the per-turn VERBATIM history budget
    * (settings.limits.historyTokenBudget). Bounds the conversation re-sent to the
@@ -540,7 +547,7 @@ export interface ContextAssemblerDeps {
    * size the digest is rendered to and the LLM summary is asked to fit. Absent ⇒
    * the window-scaled default. Also the digest's reserved share of the prompt.
    */
-  getDigestTokenBudget?: () => number
+  getDigestTokenBudget?: (model?: string) => number
 }
 
 /** Hard ceiling on the in-seam LLM summary. The turn waits for it (so the very
@@ -571,7 +578,7 @@ export function parseMemoryBookScope(
   if (wa?.[1]) {
     const jid = wa[1].trim()
     if (!jid) return null
-    if (jid === 'wa-master') return { owner: true }
+    if (isMasterConversation(jid)) return { owner: true }
     if (jid.endsWith('@g.us')) return { groupId: jid, owner: false }
     return { contactId: jid, owner: false }
   }
@@ -700,11 +707,11 @@ export class ContextAssembler {
     // every budget below is a fraction of that number. Awaiting the warm makes the
     // budget agree with the provider. It no-ops once warm and never throws, and is
     // bounded so a provider that hangs cannot stall the turn.
-    await warmModelWithin(this.provider)
+    await warmModelWithin(this.provider, input.model)
     const hasWindow = typeof this.provider.contextWindowFor === 'function'
-    const contextWindow = hasWindow ? this.provider.contextWindowFor() : DEFAULT_CONTEXT_WINDOW
+    const contextWindow = hasWindow ? this.provider.contextWindowFor(input.model) : DEFAULT_CONTEXT_WINDOW
     const k = clampCalibration(input.calibration)
-    const vision = this.provider.modelVision()
+    const vision = this.provider.modelVision(input.model)
     // Effective tool root FOR THIS WORKSPACE — the same resolver the file/
     // shell/search tools use (resolveWorkspaceRoot). Passing raw projectRoot
     // here made the prompt claim every workspace resolves relative to the open
@@ -727,7 +734,7 @@ export class ContextAssembler {
     const compactPrompt = needsCompactPrompt(contextWindow)
     // Measure the prompt WITHOUT any memory so the volatile allowance is enforced
     // against a real number rather than a guess.
-    const isWaMaster = workspace === 'whatsapp' && (memKey === 'whatsapp#wa-master' || memKey.endsWith('#wa-master'))
+    const isWaMaster = workspace === 'whatsapp' && isMasterConversation(memKey.includes('#') ? memKey.slice(memKey.indexOf('#') + 1) : '')
     const ownerPrivileged = Boolean(input.ownerRelay || isWaMaster)
     const basePromptTokens = this.tokens.countText(
       composeSystemPrompt({
@@ -747,16 +754,16 @@ export class ContextAssembler {
         ...(input.lazyGroups ? { lazyGroups: input.lazyGroups } : {})
       }).stable
     )
-    const blockBudgetSum = this.deps.getVolatileBlockBudgetSum?.() ?? 0
+    const blockBudgetSum = this.deps.getVolatileBlockBudgetSum?.(input.model) ?? 0
     const minCeiling = blockBudgetSum > 0 ? blockBudgetSum + VOLATILE_UNBUDGETED_HEADROOM : 0
     const volatileBudget = volatileAllowanceFor(contextWindow, basePromptTokens, minCeiling)
-    const digestBudget = Math.max(1, Math.floor(this.deps.getDigestTokenBudget?.() ?? digestBudgetFor(contextWindow, 0)))
+    const digestBudget = Math.max(1, Math.floor(this.deps.getDigestTokenBudget?.(input.model) ?? digestBudgetFor(contextWindow, 0)))
     // The EXACT fitting reserve both wire builders use (incl. the OpenAI 8192
     // fallback and native thinking headroom), falling back to `outputReserveFor`
     // for lightweight provider doubles that lack it.
     const outputReserve =
-      (typeof this.provider.fitReserveFor === 'function' ? this.provider.fitReserveFor() : undefined) ??
-      this.provider.outputReserveFor?.() ??
+      (typeof this.provider.fitReserveFor === 'function' ? this.provider.fitReserveFor(input.model, input.reasoningEffort) : undefined) ??
+      this.provider.outputReserveFor?.(input.model) ??
       0
     const toolReserve = Math.max(0, Math.floor(input.toolReserve ?? 0))
     // The meter's denominator and its 85% tick — ONE pair, shared by the gauge,
@@ -792,7 +799,10 @@ export class ContextAssembler {
     // Team/Collaborative subagents receive an explicit task brief + workspace tree +
     // working memory; skip harvesting heavy owner-wide KG/profile/skills/recipes/embeddings.
     const skipHeavyOwnerRecall = trivial || isTeamSubagent
-    const memoryBookBlock = isTeamSubagent ? '' : this.memoryBookIndexFor(memKey, effectiveWs, trivial, ownerPrivileged)
+    // Keep the owner's curated Memory Book index visible to team members. Heavy
+    // owner-wide semantic retrieval remains disabled for subagents, but the
+    // index is small and tells them which durable knowledge already exists.
+    const memoryBookBlock = this.memoryBookIndexFor(memKey, effectiveWs, trivial, ownerPrivileged)
     const sharedProxyBlock = this.sharedProxyFor(externalSurface, trivial)
     const semanticWorkspace = (workspace !== 'whatsapp' || ownerPrivileged) && !isTeamSubagent
     const queryVector =
@@ -1053,7 +1063,14 @@ export class ContextAssembler {
           compaction.summaryDeferred = true
         } else if (llmOn) {
           const outcome = await this.summarizeBounded(
-            { priorDigest: result.priorDigest ?? '', evicted: evictedTurns, targetTokens: digestBudget, contextWindow },
+            {
+              priorDigest: result.priorDigest ?? '',
+              evicted: evictedTurns,
+              targetTokens: digestBudget,
+              contextWindow,
+              ...(input.model ? { model: input.model } : {}),
+              ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {})
+            },
             input.signal
           )
           if (outcome.ok) {
